@@ -1,0 +1,306 @@
+"""Isolated tests for the private Hermes Bot Hub bridge.
+
+No network, no real profile, no Hermes source import: every profile lives in a temp
+directory and every gateway response is mocked. Run with:
+    .venv/bin/python -m unittest -v test_bridge
+"""
+import asyncio
+import json
+import os
+import stat
+import tempfile
+import types
+import unittest
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from unittest import mock
+
+import bridge as b
+
+
+class FakeResponse:
+    def __init__(self, status=200, payload=None, text=""):
+        self.status_code = status
+        self._payload = payload
+        self.text = text
+
+    def json(self):
+        if self._payload is None:
+            raise ValueError("not json")
+        return self._payload
+
+
+class FakeClient:
+    def __init__(self, handler):
+        self.handler = handler
+        self.calls = handler.calls
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *exc):
+        return False
+
+    async def request(self, method, url, headers=None, params=None, json=None):
+        self.calls.append({
+            "method": method, "url": url, "headers": dict(headers or {}),
+            "params": dict(params or {}), "json": json,
+        })
+        return self.handler(method, url, params or {}, json)
+
+
+class Handler:
+    def __init__(self, routes):
+        self.routes = routes
+        self.calls = []
+
+    def __call__(self, method, url, params, payload):
+        path = url.split("127.0.0.1:8642", 1)[1]
+        for (want_method, want_path), response in self.routes:
+            if method == want_method and path == want_path:
+                return response(params, payload) if callable(response) else response
+        return FakeResponse(404, {"error": {"message": f"no mock for {method} {path}", "code": "mock_missing"}})
+
+
+class BridgeTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="hermes-bridge-test-"))
+        self.profiles = self.tmp / "profiles"
+        self.profiles.mkdir()
+        self._saved = (b.PROFILES, b.BASE, b.GATEWAY_STATE)
+        b.PROFILES = self.profiles
+        b.BASE = self.tmp / "bridge"
+        b.GATEWAY_STATE = self.tmp / "gateway_state.json"
+
+    def tearDown(self):
+        b.PROFILES, b.BASE, b.GATEWAY_STATE = self._saved
+
+    def profile(self, name, env=None, markers=("config.yaml",)):
+        home = self.profiles / name
+        home.mkdir(parents=True)
+        for marker in markers:
+            (home / marker).write_text("x")
+        if env is not None:
+            (home / ".env").write_text(env)
+            os.chmod(home / ".env", 0o600)
+        return home
+
+    # -- discovery ---------------------------------------------------------------
+
+    def test_list_bots_discovers_only_valid_local_profiles(self):
+        self.profile("alpha", env="FOO=1\n")
+        self.profile("beta", markers=("state.db",))
+        (self.profiles / "ghost").mkdir()
+        (self.profiles / "ghost" / "cron").mkdir()
+        real = self.profile("real")
+        os.symlink(real, self.profiles / "linked")
+        tomb = self.profile("gone")
+        (self.profiles / ".deleted").mkdir()
+        (self.profiles / ".deleted" / "gone").write_text("1")
+        self.assertIsNotNone(tomb)
+
+        names = [row["name"] for row in b.list_bots()["bots"]]
+        self.assertEqual(names, ["alpha", "beta", "real"])  # "real" is the symlink target
+        self.assertTrue(all(row["approved"] for row in b.list_bots()["bots"]))
+
+    def test_list_bots_never_provisions_and_never_prints_a_key(self):
+        home = self.profile("alpha")
+        before = sorted(p.name for p in home.iterdir())
+        roster = b.list_bots()
+        self.assertFalse((home / ".env").exists())
+        self.assertEqual(sorted(p.name for p in home.iterdir()), before)
+        self.assertNotIn("API_SERVER_KEY", json.dumps(roster))
+        self.assertIs(roster["bots"][0]["api_key_configured"], False)
+
+    def test_served_hint_is_read_only(self):
+        self.profile("alpha", env="FOO=1\n")
+        b.GATEWAY_STATE.write_text(json.dumps({"served_profiles": ["default", "alpha"]}))
+        self.assertTrue(b.list_bots()["bots"][0]["served"])
+
+    def test_rejects_bad_names_and_escapes(self):
+        self.profile("alpha")
+        for bad in ("../alpha", "alpha/beta", "", "default", "Alpha Beta", "a" * 65):
+            with self.assertRaises(b.BridgeError):
+                b._profile_home(bad)
+        with self.assertRaises(b.BridgeError):
+            b._profile_home("missing")
+
+    def test_rejects_symlinked_profile_dir(self):
+        real = self.profile("real")
+        os.symlink(real, self.profiles / "alias")
+        with self.assertRaises(b.BridgeError):
+            b._profile_home("alias")
+
+    # -- key provisioning --------------------------------------------------------
+
+    def test_generates_key_0600_named_and_idempotent(self):
+        home = self.profile("alpha")
+        key = b.api_key("alpha")
+        self.assertGreaterEqual(len(key), 32)
+        self.assertRegex(key, r"^[A-Za-z0-9_-]+$")
+        env = home / ".env"
+        self.assertEqual(stat.S_IMODE(env.stat().st_mode), 0o600)
+        self.assertEqual(env.read_text(), f"API_SERVER_KEY={key}\n")
+        self.assertEqual(b.api_key("alpha"), key)
+        self.assertEqual(env.read_text().count("API_SERVER_KEY="), 1)
+
+    def test_preserves_existing_key_and_every_other_line(self):
+        original = "# keep me\nFOO=bar\nAPI_SERVER_KEY=existing-key-0123456789\nBAZ=qux\n"
+        home = self.profile("alpha", env=original)
+        self.assertEqual(b.api_key("alpha"), "existing-key-0123456789")
+        self.assertEqual((home / ".env").read_text(), original)
+        self.assertEqual(stat.S_IMODE((home / ".env").stat().st_mode), 0o600)
+
+    def test_fills_empty_key_preserving_other_lines(self):
+        home = self.profile("alpha", env="FOO=bar\nAPI_SERVER_KEY=\nBAZ=qux\n")
+        key = b.api_key("alpha")
+        text = (home / ".env").read_text()
+        self.assertIn("FOO=bar\n", text)
+        self.assertIn("BAZ=qux\n", text)
+        self.assertIn(f"API_SERVER_KEY={key}\n", text)
+        self.assertEqual(text.count("API_SERVER_KEY="), 1)
+
+    def test_rejects_weak_existing_key_without_overwrite(self):
+        weak = "sk-weak"
+        original = f"API_SERVER_KEY={weak}\n"
+        home = self.profile("alpha", env=original)
+        with self.assertRaises(b.BridgeError) as ctx:
+            b.api_key("alpha")
+        self.assertNotIn(weak, str(ctx.exception))
+        self.assertEqual((home / ".env").read_text(), original)
+
+    def test_rejects_symlinked_env(self):
+        home = self.profile("alpha")
+        target = self.tmp / "elsewhere.env"
+        target.write_text("API_SERVER_KEY=existing-key-0123456789\n")
+        os.symlink(target, home / ".env")
+        with self.assertRaises(b.BridgeError):
+            b.api_key("alpha")
+        self.assertEqual(target.read_text(), "API_SERVER_KEY=existing-key-0123456789\n")
+
+    def test_concurrent_provisioning_creates_one_key(self):
+        home = self.profile("alpha")
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            keys = list(pool.map(lambda _: b.api_key("alpha"), range(4)))
+        self.assertEqual(len(set(keys)), 1)
+        self.assertEqual((home / ".env").read_text().count("API_SERVER_KEY="), 1)
+        self.assertEqual(sorted(p.name for p in home.iterdir()), [".env", "config.yaml"])
+
+    # -- gateway call harness ----------------------------------------------------
+
+    def _patch(self, routes):
+        handler = Handler(routes)
+        shim = types.SimpleNamespace(
+            AsyncClient=lambda **kwargs: FakeClient(handler),
+            TimeoutException=Exception,
+            RequestError=Exception,
+        )
+        patcher = mock.patch.object(b, "httpx", shim)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return handler
+
+    def _run(self, coro):
+        return asyncio.run(coro)
+
+    # -- list_conversations ------------------------------------------------------
+
+    def test_list_is_blocked_without_api_or_provisioning(self):
+        home = self.profile("alpha")
+        with mock.patch.object(b, "_api", side_effect=AssertionError("network called")):
+            for kwargs in ({}, {"title": "Bot Chat"}):
+                with self.assertRaises(b.BridgeError):
+                    self._run(b.list_conversations("alpha", **kwargs))
+            self.assertEqual(self._run(b.list_conversations("alpha", include_hidden=True))["code"], "unsupported")
+        self.assertFalse((home / ".env").exists())
+
+    def test_status_does_not_provision_or_send(self):
+        home = self.profile("alpha")
+        with mock.patch.object(b, "_api", side_effect=AssertionError("network called")):
+            status = b.get_bot_status("alpha")
+        self.assertEqual(status["credential_state"], "missing")
+        self.assertEqual(status["admission"], "unknown")
+        self.assertFalse((home / ".env").exists())
+
+    def test_selected_send_is_blocked_without_dispatch(self):
+        self.profile("alpha")
+        with mock.patch.object(b, "_api", side_effect=AssertionError("network called")):
+            result = self._run(b.send_to_conversation("alpha", "session1", "hello", "retry-1"))
+        self.assertEqual(result["status"], "blocked")
+        self.assertEqual(result["session_id"], "session1")
+
+    def test_list_conversations_rejects_bad_paging(self):
+        self.profile("alpha")
+        for kwargs in ({"limit": 0}, {"limit": 201}, {"offset": -1}):
+            with self.assertRaises(b.BridgeError):
+                self._run(b.list_conversations("alpha", **kwargs))
+
+    # -- read_conversation -------------------------------------------------------
+
+    def test_read_is_blocked_without_api_or_provisioning(self):
+        home = self.profile("alpha")
+        with mock.patch.object(b, "_api", side_effect=AssertionError("network called")):
+            with self.assertRaises(b.BridgeError):
+                self._run(b.read_conversation("alpha", "valid-session"))
+        self.assertFalse((home / ".env").exists())
+
+    def test_read_rejects_invalid_bot_and_session(self):
+        self.profile("alpha")
+        with self.assertRaises(b.BridgeError):
+            self._run(b.read_conversation("alpha", "../bad"))
+        with self.assertRaises(b.BridgeError):
+            self._run(b.read_conversation("missing", "valid-session"))
+
+    # -- ask_bot -----------------------------------------------------------------
+
+    def test_default_ask_is_blocked_before_lookup_or_dispatch(self):
+        self.profile("alpha")
+        with mock.patch.object(b, "_api", side_effect=AssertionError("network called")), \
+             mock.patch.object(b, "_canonical_bot_chat", side_effect=AssertionError("lookup called")):
+            result = self._run(b.ask_bot("alpha", "hello", request_id="retry-1"))
+        self.assertEqual(result["status"], "blocked")
+        self.assertEqual(result["code"], "unsafe_operation_blocked")
+
+    def test_hidden_request_is_explicitly_blocked_without_api(self):
+        self.profile("alpha")
+        with mock.patch.object(b, "_api", side_effect=AssertionError("network called")):
+            result = self._run(b.list_conversations("alpha", include_hidden=True))
+        self.assertEqual(result["code"], "unsupported")
+
+    def test_ask_bot_explicit_session_cannot_bypass_block(self):
+        self.profile("alpha")
+        with mock.patch.object(b, "_api", side_effect=AssertionError("network called")):
+            result = self._run(b.ask_bot("alpha", "hi", request_id="req-1", session_id="desktop-owned"))
+        self.assertEqual(result["status"], "blocked")
+        self.assertEqual(result["code"], "unsafe_operation_blocked")
+
+    def test_get_bot_run_surfaces_legacy_bot_chat_hint(self):
+        self.profile("alpha", env="API_SERVER_KEY=existing-key-0123456789\n")
+        self._patch([
+            (("GET", "/p/alpha/v1/runs/run_legacy"),
+             FakeResponse(200, {"run_id": "run_legacy", "status": "failed",
+                                "reason": "bot_chat_not_local"})),
+        ])
+        result = self._run(b.get_bot_run("alpha", "run_legacy"))
+        self.assertEqual(result["status"], "failed")
+        self.assertIn("will not delete, rename, or replace", result["hint"])
+
+    def test_401_hint_does_not_echo_key(self):
+        self.profile("alpha", env="API_SERVER_KEY=existing-key-0123456789\n")
+        self._patch([
+            (("GET", "/p/alpha/v1/runs/x"),
+             FakeResponse(401, {"error": {"message": "Invalid gateway API key", "code": "gateway_auth_failed"}})),
+        ])
+        result = self._run(b.get_bot_run("alpha", "x"))
+        self.assertEqual(result["http_status"], 401)
+        self.assertNotIn("existing-key", json.dumps(result))
+
+    # -- syntax/source hygiene ---------------------------------------------------
+
+    def test_compile(self):
+        source = Path(b.__file__).read_text()
+        compile(source, b.__file__, "exec")
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
