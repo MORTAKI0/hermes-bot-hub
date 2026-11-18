@@ -304,3 +304,178 @@ class BridgeTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
+
+
+class BotProfileTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="hermes-profile-test-"))
+        self.profiles = self.tmp / "profiles"
+        self.profiles.mkdir()
+        self._saved = (b.PROFILES,)
+        os.environ["HERMES_BOT_HUB_TEST"] = "1"
+        b.PROFILES = self.profiles
+
+    def tearDown(self):
+        b.PROFILES = self._saved[0]
+        os.environ.pop("HERMES_BOT_HUB_TEST", None)
+
+    def test_create_read_update_roundtrip(self):
+        created = b.create_bot("demo-bot", "Demo Title", description="desc", soul="be helpful", model="m1")
+        self.assertTrue(created["created"])
+        profile = b.get_bot_profile("demo-bot")
+        self.assertEqual(profile["title"], "Demo Title")
+        self.assertEqual(profile["description"], "desc")
+        self.assertEqual(profile["soul"], "be helpful")
+        self.assertEqual(profile["model"], "m1")
+        updated = b.update_bot("demo-bot", title="New Title", model="")
+        self.assertTrue(updated["updated"])
+        self.assertIn("title", updated["applied"])
+        self.assertIn("model", updated["applied"])
+        reread = b.get_bot_profile("demo-bot")
+        self.assertEqual(reread["title"], "New Title")
+        self.assertIsNone(reread["model"])
+
+    def test_duplicate_profile_rejected(self):
+        b.create_bot("dup", "First")
+        with self.assertRaises(b.BridgeError):
+            b.create_bot("dup", "Second")
+
+    def test_symlinked_soul_is_rejected(self):
+        b.create_bot("safe", "Safe", soul="secret")
+        soul = self.profiles / "safe" / "SOUL.md"
+        soul.unlink()
+        target = self.tmp / "secret.txt"
+        target.write_text("TOP SECRET")
+        os.symlink(target, soul)
+        with self.assertRaises(b.BridgeError):
+            b.get_bot_profile("safe")
+
+    def test_scalar_model_configuration_is_preserved(self):
+        home = self.profiles / "scalar"
+        home.mkdir()
+        (home / "profile.yaml").write_text("ui_meta:\n  hermes-bots:\n    title: Scalar\n")
+        (home / "config.yaml").write_text("model: legacy-model\nother: keep\n")
+        result = b.update_bot("scalar", model="new-model")
+        self.assertTrue(result["updated"])
+        config = (home / "config.yaml").read_text()
+        self.assertIn("other: keep", config)
+        self.assertIn("new-model", config)
+
+
+class BotProfileSecondReviewTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="hermes-profile-review-"))
+        self.profiles = self.tmp / "profiles"
+        self.profiles.mkdir()
+        self._saved = (b.PROFILES,)
+        os.environ["HERMES_BOT_HUB_TEST"] = "1"
+        b.PROFILES = self.profiles
+
+    def tearDown(self):
+        b.PROFILES = self._saved[0]
+        os.environ.pop("HERMES_BOT_HUB_TEST", None)
+
+    def test_model_clear_removes_both_representations(self):
+        home = self.profiles / "both"
+        home.mkdir()
+        (home / "profile.yaml").write_text("ui_meta:\n  hermes-bots:\n    title: Both\n")
+        (home / "config.yaml").write_text("model:\n  default: old-default\n  model: old-model\nother: keep\n")
+        result = b.update_bot("both", model="")
+        self.assertTrue(result["updated"])
+        config = (home / "config.yaml").read_text()
+        self.assertIn("other: keep", config)
+        self.assertNotIn("old-default", config)
+        self.assertNotIn("old-model", config)
+
+    def test_malformed_profile_yaml_is_not_replaced(self):
+        home = self.profiles / "bad"
+        home.mkdir()
+        (home / "profile.yaml").write_text("- not a mapping\n")
+        (home / "config.yaml").write_text("model: x\n")
+        with self.assertRaises(b.BridgeError):
+            b.update_bot("bad", description="changed")
+        self.assertEqual((home / "profile.yaml").read_text(), "- not a mapping\n")
+
+
+class BotProfileThirdReviewTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="hermes-profile-third-"))
+        self.profiles = self.tmp / "profiles"
+        self.profiles.mkdir()
+        self._saved = (b.PROFILES,)
+        os.environ["HERMES_BOT_HUB_TEST"] = "1"
+        b.PROFILES = self.profiles
+
+    def tearDown(self):
+        b.PROFILES = self._saved[0]
+        os.environ.pop("HERMES_BOT_HUB_TEST", None)
+
+    def test_combined_four_field_update_succeeds(self):
+        b.create_bot("combo", "Old Title", description="old desc", soul="old soul", model="old-model")
+        result = b.update_bot("combo", title="New Title", description="new desc", soul="new soul", model="new-model")
+        self.assertTrue(result["updated"])
+        self.assertEqual(set(result["applied"]), {"title", "description", "soul", "model"})
+        profile = b.get_bot_profile("combo")
+        self.assertEqual(profile["title"], "New Title")
+        self.assertEqual(profile["description"], "new desc")
+        self.assertEqual(profile["soul"], "new soul")
+        self.assertEqual(profile["model"], "new-model")
+
+    def test_seed_model_false_does_not_inherit_provider_config(self):
+        b.create_bot("isolated", "Isolated")
+        profile = b.get_bot_profile("isolated")
+        self.assertIsNone(profile["model"])
+        config = (self.profiles / "isolated" / "config.yaml").read_text()
+        self.assertNotIn("base_url", config)
+        self.assertNotIn("api_key", config)
+
+
+class BotProfileFinalAcceptanceTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="hermes-profile-final-"))
+        self.profiles = self.tmp / "profiles"
+        self.profiles.mkdir()
+        self._saved = (b.PROFILES,)
+        b.PROFILES = self.profiles
+        os.environ["HERMES_BOT_HUB_TEST"] = "1"
+
+    def tearDown(self):
+        b.PROFILES = self._saved[0]
+        os.environ.pop("HERMES_BOT_HUB_TEST", None)
+
+    def test_subprocess_exception_after_publication_is_uncertain(self):
+        def fake_run(code, payload, timeout=None):
+            if "content" in (payload or {}):
+                return {}
+            home = self.profiles / payload["name"]
+            home.mkdir(exist_ok=True)
+            (home / "config.yaml").write_text("{}\n")
+            raise b.BridgeError("simulated timeout")
+        with mock.patch.object(b, "_run_hermes", side_effect=fake_run):
+            result = b.create_bot("uncertain", "Title")
+        self.assertIsNone(result["created"])
+        self.assertEqual(result["code"], "creation_uncertain")
+        self.assertTrue((self.profiles / "uncertain").is_dir())
+
+    def test_structured_duplicate_result_raises_duplicate(self):
+        def fake_run(code, payload, timeout=None):
+            if "content" in (payload or {}):
+                return {}
+            return {"ok": False, "error": "race lost", "duplicate": True}
+        with mock.patch.object(b, "_run_hermes", side_effect=fake_run):
+            with self.assertRaises(b.BridgeError) as ctx:
+                b.create_bot("duplicate", "Title")
+        self.assertIn("already exists", str(ctx.exception))
+
+    def test_unstructured_failure_after_publication_is_uncertain(self):
+        def fake_run(code, payload, timeout=None):
+            if "content" in (payload or {}):
+                return {}
+            home = self.profiles / payload["name"]
+            home.mkdir(exist_ok=True)
+            (home / "config.yaml").write_text("{}\n")
+            return {"ok": False, "error": "partial publication"}
+        with mock.patch.object(b, "_run_hermes", side_effect=fake_run):
+            result = b.create_bot("uncertain2", "Title")
+        self.assertIsNone(result["created"])
+        self.assertEqual(result["code"], "creation_uncertain")
