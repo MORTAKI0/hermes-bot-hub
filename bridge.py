@@ -16,12 +16,15 @@ import re
 import secrets
 import sqlite3
 import stat
+import subprocess
+import threading
 import sys
 import tempfile
 import uuid
 from datetime import datetime, timezone
 from contextlib import contextmanager
 from pathlib import Path
+from typing import Optional
 from urllib.parse import quote
 
 import httpx
@@ -637,6 +640,202 @@ def _continuation(db, session_id):
 
 
 # --------------------------------------------------------------------------------------
+# Bot profile management (V1)
+# --------------------------------------------------------------------------------------
+
+_RESERVED_PROFILE_NAMES = frozenset({"hermes", "default", "test", "tmp", "root", "sudo"})
+MAX_TITLE_CHARS = 64
+MAX_DESCRIPTION_CHARS = 10000
+MAX_SOUL_CHARS = 200000
+MAX_MODEL_CHARS = 200
+
+
+def _trusted_read_text(path, allow_missing=True):
+    if not path.exists():
+        if allow_missing:
+            return None
+        raise BridgeError(f"{path.name} is unavailable")
+    try:
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    except OSError as exc:
+        raise BridgeError(f"Cannot read {path.name}: {exc.strerror or 'I/O error'}") from None
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_nlink != 1:
+            raise BridgeError(f"Refusing {path.name}: untrusted file")
+        chunks = []
+        while True:
+            data = os.read(fd, 65536)
+            if not data:
+                break
+            chunks.append(data)
+    finally:
+        os.close(fd)
+    return b"".join(chunks).decode("utf-8", "surrogateescape")
+
+
+def _run_hermes(code, payload=None, timeout=30):
+    if not HERMES_PYTHON.is_file():
+        raise BridgeError("Hermes runtime Python is unavailable")
+    env = os.environ.copy()
+    existing_pythonpath = env.get("PYTHONPATH", "")
+    env["PYTHONPATH"] = str(HERMES_AGENT) + (os.pathsep + existing_pythonpath if existing_pythonpath else "")
+    env["PROFILES_ROOT"] = str(PROFILES)
+    env["HERMES_AGENT"] = str(HERMES_AGENT)
+    try:
+        proc = subprocess.run(
+            [str(HERMES_PYTHON), "-c", code],
+            input=(json.dumps(payload) if payload is not None else None),
+            text=True,
+            capture_output=True,
+            env=env,
+            timeout=timeout,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise BridgeError(f"Hermes profile operation failed: {exc}") from None
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout or "").strip()[:500]
+        raise BridgeError(f"Hermes profile operation failed: {detail or 'unknown error'}")
+    try:
+        return json.loads(proc.stdout)
+    except json.JSONDecodeError:
+        raise BridgeError("Hermes profile operation returned invalid JSON")
+
+
+HERMES_PYTHON = Path("/home/ubuntu/.hermes/hermes-agent/venv/bin/python")
+HERMES_AGENT = Path("/home/ubuntu/.hermes/hermes-agent")
+
+
+def _yaml_load(path):
+    if not path.exists():
+        return {}
+    content = _trusted_read_text(path, allow_missing=False)
+    result = _run_hermes(
+        "import json, sys\nimport hermes_yaml as yaml\n"
+        "payload = json.load(sys.stdin)\n"
+        "data = yaml.safe_load(payload['content'])\n"
+        "if data is None:\n    data = {}\n"
+        "if not isinstance(data, dict):\n    raise ValueError('YAML top level must be a mapping')\n"
+        "print(json.dumps(data))",
+        {"content": content},
+    )
+    if not isinstance(result, dict):
+        raise BridgeError(f"Cannot read {path.name}: invalid response")
+    return result
+
+
+def _atomic_write_text(path, content, mode=None):
+    if path.exists():
+        try:
+            info = path.lstat()
+        except OSError as exc:
+            raise BridgeError(f"Cannot inspect {path.name}: {exc.strerror or 'I/O error'}") from None
+        if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_nlink != 1:
+            raise BridgeError(f"Refusing {path.name}: untrusted file")
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.bridge-", dir=str(path.parent))
+    tmp = Path(tmp_name)
+    try:
+        if mode is not None:
+            os.fchmod(fd, mode)
+        with os.fdopen(fd, "w", encoding="utf-8", closefd=True) as handle:
+            handle.write(content)
+            handle.flush()
+            os.fsync(handle.fileno())
+        if mode is not None:
+            os.chmod(tmp, mode)
+        os.replace(tmp, path)
+        dir_fd = os.open(path.parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+        try:
+            os.fsync(dir_fd)
+        finally:
+            os.close(dir_fd)
+    except BaseException:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        raise
+
+
+def _profile_fields(home):
+    meta = _yaml_load(home / "profile.yaml")
+    title = None
+    ui_meta = meta.get("ui_meta")
+    if isinstance(ui_meta, dict):
+        bots = ui_meta.get("hermes-bots")
+        if isinstance(bots, dict):
+            candidate = bots.get("title")
+            if isinstance(candidate, str) and candidate.strip():
+                title = candidate.strip()
+    if title is None:
+        candidate = meta.get("display_name")
+        if isinstance(candidate, str) and candidate.strip():
+            title = candidate.strip()
+    description = meta.get("description")
+    if not isinstance(description, str):
+        description = None
+    else:
+        description = description.strip()
+    soul = _trusted_read_text(home / "SOUL.md", allow_missing=True)
+    config = _yaml_load(home / "config.yaml")
+    model = None
+    raw_model = config.get("model")
+    if isinstance(raw_model, str):
+        model = raw_model.strip() or None
+    elif isinstance(raw_model, dict):
+        for key in ("default", "model"):
+            value = raw_model.get(key)
+            if isinstance(value, str) and value.strip():
+                model = value.strip()
+                break
+    return title, description, soul, model
+
+
+def _new_profile_id(bot):
+    if not isinstance(bot, str):
+        raise BridgeError('Bot ID must be a string')
+    name = bot.strip().lower()
+    if not PROFILE_ID.fullmatch(name):
+        raise BridgeError('Invalid bot ID. Use a Hermes profile id: lowercase letters, digits, "-" or "_" (1-64 characters).')
+    if name == 'default' or name in _RESERVED_PROFILE_NAMES:
+        raise BridgeError(f'Reserved or invalid bot ID: {name}')
+    return name
+
+def _validate_profile_fields(title, description, soul, model, *, title_required=False):
+    if title_required:
+        if not isinstance(title, str) or not title.strip():
+            raise BridgeError("title is required")
+        if len(title.strip()) > MAX_TITLE_CHARS:
+            raise BridgeError(f"title must be at most {MAX_TITLE_CHARS} characters")
+    elif title is not None:
+        if not isinstance(title, str):
+            raise BridgeError("title must be a string")
+        if title.strip() and len(title.strip()) > MAX_TITLE_CHARS:
+            raise BridgeError(f"title must be at most {MAX_TITLE_CHARS} characters")
+    if description is not None:
+        if not isinstance(description, str):
+            raise BridgeError("description must be a string")
+        if len(description) > MAX_DESCRIPTION_CHARS:
+            raise BridgeError(f"description must be at most {MAX_DESCRIPTION_CHARS} characters")
+    if soul is not None:
+        if not isinstance(soul, str):
+            raise BridgeError("soul must be a string")
+        if len(soul) > MAX_SOUL_CHARS:
+            raise BridgeError(f"soul must be at most {MAX_SOUL_CHARS} characters")
+    if model is not None:
+        if not isinstance(model, str):
+            raise BridgeError("model must be a string")
+        if model.strip() == "":
+            return
+        if len(model.strip()) > MAX_MODEL_CHARS or "\n" in model:
+            raise BridgeError("model must be a single-line identifier")
+
+
+def _staging_path(home):
+    return home.parent / f".{home.name}.staging-{os.getpid()}-{uuid.uuid4().hex}"
+
+
+# --------------------------------------------------------------------------------------
 # MCP tools
 # --------------------------------------------------------------------------------------
 
@@ -828,6 +1027,521 @@ async def get_bot_run(bot: str, run_id: str) -> dict:
     return _run_hint(result)
 
 
+
+
+CREATE_PROFILE_CODE = r'''
+import errno, json, os, stat, sys
+from pathlib import Path
+sys.path.insert(0, os.environ["HERMES_AGENT"])
+profiles_root = Path(os.environ["PROFILES_ROOT"])
+import hermes_cli.profiles as profiles_mod
+profiles_mod._get_profiles_root = lambda: profiles_root
+profiles_mod._get_default_hermes_home = lambda: profiles_root.parent
+payload = json.load(sys.stdin)
+name = payload["name"]
+title = payload.get("title")
+description = payload.get("description")
+soul = payload.get("soul")
+model = payload.get("model")
+
+home = profiles_root / name
+tombstone = profiles_root / ".deleted" / name
+if home.exists() or home.is_symlink():
+    print(json.dumps({"ok": False, "error": f"Hermes profile already exists: {name}"}))
+    raise SystemExit(0)
+if tombstone.exists():
+    print(json.dumps({"ok": False, "error": f"Refusing {name}: the profile was deleted"}))
+    raise SystemExit(0)
+
+if os.environ.get("HERMES_BOT_HUB_TEST") == "1":
+    profiles_mod._notify_multiplexer = lambda canon: None
+try:
+    profile_dir = profiles_mod.create_profile(
+        name,
+        no_alias=True,
+        description=description,
+        soul=soul,
+        seed_model=False,
+    )
+except Exception as exc:
+    duplicate = isinstance(exc, FileExistsError) or getattr(exc, "errno", None) in (errno.EEXIST, errno.ENOTEMPTY)
+    print(json.dumps({"ok": False, "error": str(exc), "duplicate": duplicate}))
+    raise SystemExit(0)
+
+config_path = profile_dir / "config.yaml"
+if not config_path.exists():
+    config_path.write_text("{}\n", encoding="utf-8")
+
+errors = []
+if title is not None and str(title).strip():
+    try:
+        import hermes_yaml as yaml
+        from utils import atomic_yaml_write
+        meta_path = profile_dir / "profile.yaml"
+        meta = yaml.safe_load(meta_path.read_text(encoding="utf-8")) if meta_path.exists() else {}
+        if not isinstance(meta, dict):
+            meta = {}
+        ui_meta = meta.get("ui_meta")
+        if not isinstance(ui_meta, dict):
+            ui_meta = {}
+        bots = ui_meta.get("hermes-bots")
+        if not isinstance(bots, dict):
+            bots = {}
+        bots["title"] = str(title).strip()
+        ui_meta["hermes-bots"] = bots
+        meta["ui_meta"] = ui_meta
+        atomic_yaml_write(meta_path, meta, sort_keys=False)
+    except Exception as exc:
+        errors.append(f"profile.yaml: {exc}")
+
+if model is not None and str(model).strip():
+    try:
+        from hermes_cli.config import atomic_config_replace, read_user_config_raw
+        config_path = profile_dir / "config.yaml"
+        cfg = read_user_config_raw(config_path) if config_path.exists() else {}
+        if not isinstance(cfg, dict):
+            raise ValueError("config.yaml must contain a mapping")
+        existing = cfg.get("model")
+        if existing is not None and not isinstance(existing, (str, dict)):
+            raise ValueError("unsupported model configuration")
+        if not isinstance(cfg.get("model"), dict):
+            cfg["model"] = {}
+        cfg["model"]["default"] = str(model).strip()
+        atomic_config_replace(config_path, cfg)
+    except Exception as exc:
+        errors.append(f"config.yaml: {exc}")
+
+meta = {}
+try:
+    import hermes_yaml as yaml
+    meta_path = profile_dir / "profile.yaml"
+    meta = yaml.safe_load(meta_path.read_text(encoding="utf-8")) if meta_path.exists() else {}
+    if not isinstance(meta, dict):
+        meta = {}
+except Exception:
+    meta = {}
+ui_meta = meta.get("ui_meta") if isinstance(meta.get("ui_meta"), dict) else {}
+bots = ui_meta.get("hermes-bots") if isinstance(ui_meta.get("hermes-bots"), dict) else {}
+final_title = bots.get("title") if isinstance(bots.get("title"), str) and bots.get("title").strip() else meta.get("display_name")
+if not (isinstance(final_title, str) and final_title.strip()):
+    final_title = None
+final_description = meta.get("description")
+if not isinstance(final_description, str):
+    final_description = None
+final_soul = None
+soul_path = profile_dir / "SOUL.md"
+if soul_path.exists():
+    try:
+        final_soul = soul_path.read_text(encoding="utf-8")
+    except OSError:
+        final_soul = None
+from hermes_cli.profiles import _read_config_model
+final_model, _ = _read_config_model(profile_dir)
+if isinstance(final_model, str):
+    final_model = final_model.strip() or None
+else:
+    final_model = None
+
+print(json.dumps({
+    "ok": True,
+    "errors": errors,
+    "profile": str(profile_dir),
+    "title": final_title,
+    "description": final_description,
+    "soul": final_soul,
+    "model": final_model,
+}))
+'''
+
+UPDATE_PROFILE_CODE = r'''
+import json, os, stat, sys
+from pathlib import Path
+sys.path.insert(0, os.environ["HERMES_AGENT"])
+profiles_root = Path(os.environ["PROFILES_ROOT"])
+payload = json.load(sys.stdin)
+profile_dir = Path(payload["profile_path"])
+title = payload.get("title")
+description = payload.get("description")
+soul = payload.get("soul")
+model = payload.get("model")
+
+def trusted_existing(path):
+    try:
+        st = path.lstat()
+    except FileNotFoundError:
+        return
+    if stat.S_ISLNK(st.st_mode):
+        raise ValueError(f"untrusted profile file: {path}")
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        raise ValueError(f"untrusted profile file: {path}")
+    if st.st_uid != os.getuid() or st.st_nlink != 1:
+        raise ValueError(f"untrusted profile file: {path}")
+
+for managed in (profile_dir / "profile.yaml", profile_dir / "config.yaml", profile_dir / "SOUL.md"):
+    trusted_existing(managed)
+
+import hermes_yaml as yaml
+from utils import atomic_yaml_write
+
+applied = []
+errors = []
+
+meta_path = profile_dir / "profile.yaml"
+meta = yaml.safe_load(meta_path.read_text(encoding="utf-8")) if meta_path.exists() else {}
+if meta is None:
+    meta = {}
+if not isinstance(meta, dict):
+    raise ValueError("profile.yaml must contain a mapping")
+
+# Conflict detection: capture file mtimes before any write.
+_initial = {}
+for _managed in (meta_path, profile_dir / "config.yaml", profile_dir / "SOUL.md"):
+    try:
+        _initial[str(_managed)] = _managed.stat().st_mtime_ns
+    except FileNotFoundError:
+        _initial[str(_managed)] = None
+
+def _unchanged():
+    for _managed, _mtime in _initial.items():
+        _path = Path(_managed)
+        _current = _path.stat().st_mtime_ns if _path.exists() else None
+        if _current != _mtime:
+            raise ValueError("profile changed concurrently; refusing to overwrite")
+
+def _refresh(*paths):
+    targets = paths if paths else (meta_path, profile_dir / "config.yaml", profile_dir / "SOUL.md")
+    for _managed in targets:
+        _managed = Path(_managed)
+        try:
+            _initial[str(_managed)] = _managed.stat().st_mtime_ns
+        except FileNotFoundError:
+            _initial[str(_managed)] = None
+
+# Validate model shape before any write.
+if model is not None and str(model).strip() != "":
+    from hermes_cli.config import read_user_config_raw
+    config_path = profile_dir / "config.yaml"
+    cfg = read_user_config_raw(config_path) if config_path.exists() else {}
+    if not isinstance(cfg, dict):
+        raise ValueError("config.yaml must contain a mapping")
+    existing = cfg.get("model")
+    if existing is not None and not isinstance(existing, (str, dict)):
+        raise ValueError("unsupported model configuration")
+
+profile_changed = False
+if title is not None:
+    ui_meta = meta.get("ui_meta")
+    if not isinstance(ui_meta, dict):
+        ui_meta = {}
+    bots = ui_meta.get("hermes-bots")
+    if not isinstance(bots, dict):
+        bots = {}
+    if str(title).strip():
+        bots["title"] = str(title).strip()
+    else:
+        bots.pop("title", None)
+    ui_meta["hermes-bots"] = bots
+    meta["ui_meta"] = ui_meta
+    profile_changed = True
+if description is not None:
+    meta["description"] = str(description).strip()
+    profile_changed = True
+_unchanged()
+if profile_changed:
+    try:
+        atomic_yaml_write(meta_path, meta, sort_keys=False)
+        _refresh(meta_path)
+        if title is not None:
+            applied.append("title")
+        if description is not None:
+            applied.append("description")
+    except Exception as exc:
+        errors.append(f"profile.yaml: {exc}")
+
+if soul is not None:
+    try:
+        _unchanged()
+        import tempfile
+        soul_path = profile_dir / "SOUL.md"
+        fd, tmp_name = tempfile.mkstemp(prefix=".SOUL.md.", dir=str(profile_dir))
+        tmp = Path(tmp_name)
+        try:
+            os.fchmod(fd, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8", closefd=True) as handle:
+                handle.write(str(soul))
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(tmp, soul_path)
+            _refresh(soul_path)
+            applied.append("soul")
+        except BaseException:
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+            raise
+    except Exception as exc:
+        errors.append(f"SOUL.md: {exc}")
+
+if model is not None:
+    try:
+        _unchanged()
+        from hermes_cli.config import atomic_config_replace, read_user_config_raw
+        config_path = profile_dir / "config.yaml"
+        cfg = read_user_config_raw(config_path) if config_path.exists() else {}
+        if not isinstance(cfg, dict):
+            raise ValueError("config.yaml must contain a mapping")
+        existing = cfg.get("model")
+        if str(model).strip() == "":
+            if isinstance(existing, dict):
+                existing.pop("default", None)
+                existing.pop("model", None)
+                if not existing:
+                    cfg.pop("model", None)
+            elif isinstance(existing, str):
+                cfg.pop("model", None)
+        else:
+            if isinstance(existing, str):
+                cfg["model"] = str(model).strip()
+            else:
+                if not isinstance(cfg.get("model"), dict):
+                    cfg["model"] = {}
+                cfg["model"].pop("model", None)
+                cfg["model"]["default"] = str(model).strip()
+        atomic_config_replace(config_path, cfg)
+        _refresh(config_path)
+        applied.append("model")
+    except Exception as exc:
+        errors.append(f"config.yaml: {exc}")
+
+meta = yaml.safe_load(meta_path.read_text(encoding="utf-8")) if meta_path.exists() else {}
+if not isinstance(meta, dict):
+    meta = {}
+ui_meta = meta.get("ui_meta") if isinstance(meta.get("ui_meta"), dict) else {}
+bots = ui_meta.get("hermes-bots") if isinstance(ui_meta.get("hermes-bots"), dict) else {}
+final_title = bots.get("title") if isinstance(bots.get("title"), str) and str(bots.get("title")).strip() else None
+if final_title is None:
+    candidate = meta.get("display_name")
+    if isinstance(candidate, str) and candidate.strip():
+        final_title = candidate.strip()
+final_description = meta.get("description")
+if not isinstance(final_description, str):
+    final_description = None
+else:
+    final_description = final_description.strip()
+final_soul = None
+soul_path = profile_dir / "SOUL.md"
+if soul_path.exists():
+    try:
+        final_soul = soul_path.read_text(encoding="utf-8")
+    except OSError:
+        final_soul = None
+from hermes_cli.profiles import _read_config_model
+final_model, _ = _read_config_model(profile_dir)
+if isinstance(final_model, str):
+    final_model = final_model.strip() or None
+else:
+    final_model = None
+
+print(json.dumps({
+    "ok": True,
+    "applied": applied,
+    "errors": errors,
+    "title": final_title,
+    "description": final_description,
+    "soul": final_soul,
+    "model": final_model,
+}))
+'''
+
+_profile_locks = {}
+_profile_locks_guard = threading.Lock()
+
+
+@contextmanager
+def _profile_write_lock(home):
+    lock_path = home / ".bridge.lock"
+    fd = os.open(lock_path, os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+
+def _profile_lock(home):
+    key = str(home)
+    with _profile_locks_guard:
+        lock = _profile_locks.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _profile_locks[key] = lock
+        return lock
+
+
+@mcp.tool()
+def get_bot_profile(bot: str) -> dict:
+    """Read a local Hermes bot profile's five V1 fields.
+
+    Returns explicit null values for missing title, description, SOUL.md, or model.
+    Reads only; no credential is generated and no conversation data is changed.
+    """
+    name, home = _profile_home(bot)
+    title, description, soul, model = _profile_fields(home)
+    return {
+        "bot": name,
+        "id": name,
+        "title": title,
+        "description": description,
+        "soul": soul,
+        "model": model,
+    }
+
+
+@mcp.tool()
+def create_bot(
+    bot_id: str,
+    title: str,
+    description: Optional[str] = None,
+    soul: Optional[str] = None,
+    model: Optional[str] = None,
+) -> dict:
+    """Create a new isolated Hermes bot profile without cloning sessions or credentials.
+
+    The profile ID is immutable. Metadata, SOUL.md, and model are applied after native
+    profile initialization. No gateway is activated and no conversation is started.
+    """
+    name = _new_profile_id(bot_id)
+    _validate_profile_fields(title, description, soul, model, title_required=True)
+    if isinstance(title, str):
+        title = title.strip()
+    if isinstance(description, str):
+        description = description.strip()
+    if isinstance(model, str):
+        model = model.strip() or None
+
+    root = PROFILES
+    try:
+        root.mkdir(parents=True, exist_ok=True)
+        root.resolve(strict=True)
+    except OSError as exc:
+        raise BridgeError(f"Cannot access profiles directory: {exc.strerror or 'I/O error'}") from None
+    home = root / name
+    tombstone = _tombstone(home)
+    existed_before = home.exists() or home.is_symlink()
+    if existed_before:
+        raise BridgeError(f"Hermes profile already exists: {name}")
+    if tombstone.exists():
+        raise BridgeError(f"Refusing {name}: the profile was deleted")
+
+    try:
+        result = _run_hermes(CREATE_PROFILE_CODE, {
+            "name": name,
+            "title": title,
+            "description": description,
+            "soul": soul,
+            "model": model,
+        }, timeout=120)
+    except BridgeError as exc:
+        message = str(exc)
+        if "already exists" in message.lower() or existed_before:
+            raise BridgeError(f"Hermes profile already exists: {name}") from None
+        if home.exists() or home.is_symlink():
+            final_title, final_description, final_soul, final_model = _profile_fields(home)
+            return {
+                "bot": name,
+                "id": name,
+                "created": None,
+                "title": final_title,
+                "description": final_description,
+                "soul": final_soul,
+                "model": final_model,
+                "errors": [message],
+                "code": "creation_uncertain",
+            }
+        raise
+    if not isinstance(result, dict) or not result.get("ok"):
+        message = str(result.get("error") if isinstance(result, dict) else "Profile creation failed")
+        if (isinstance(result, dict) and result.get("duplicate") is True) or "already exists" in message.lower() or existed_before:
+            raise BridgeError(f"Hermes profile already exists: {name}") from None
+        if home.exists() or home.is_symlink():
+            final_title, final_description, final_soul, final_model = _profile_fields(home)
+            return {
+                "bot": name,
+                "id": name,
+                "created": None,
+                "title": final_title,
+                "description": final_description,
+                "soul": final_soul,
+                "model": final_model,
+                "errors": [message],
+                "code": "creation_uncertain",
+            }
+        raise BridgeError(message)
+    final_home = home
+    title, description, soul, model = _profile_fields(final_home)
+    response = {
+        "bot": name,
+        "id": name,
+        "created": True,
+        "title": title,
+        "description": description,
+        "soul": soul,
+        "model": model,
+    }
+    if result.get("errors"):
+        response["errors"] = result["errors"]
+        response["code"] = "partial_failure"
+    return response
+
+
+@mcp.tool()
+def update_bot(
+    bot: str,
+    title: Optional[str] = None,
+    description: Optional[str] = None,
+    soul: Optional[str] = None,
+    model: Optional[str] = None,
+) -> dict:
+    """Patch an existing Hermes bot profile without changing its ID or unrelated settings.
+
+    Omitted fields are not changed. Empty strings clear the corresponding field where
+    supported. Partial write failures are reported in ``errors``.
+    """
+    _validate_profile_fields(title, description, soul, model)
+    name, home = _profile_home(bot)
+    if isinstance(title, str):
+        title = title.strip() if title.strip() else ""
+    if isinstance(description, str):
+        description = description.strip()
+    if isinstance(model, str):
+        model = model.strip() if model.strip() else ""
+    with _profile_write_lock(home):
+        result = _run_hermes(UPDATE_PROFILE_CODE, {
+            "profile_path": str(home),
+            "title": title,
+            "description": description,
+            "soul": soul,
+            "model": model,
+        }, timeout=120)
+    if not isinstance(result, dict) or not result.get("ok"):
+        raise BridgeError(str(result.get("error") if isinstance(result, dict) else "Profile update failed"))
+    response = {
+        "bot": name,
+        "id": name,
+        "updated": not bool(result.get("errors")),
+        "applied": result.get("applied", []),
+        "title": result.get("title"),
+        "description": result.get("description"),
+        "soul": result.get("soul"),
+        "model": result.get("model"),
+    }
+    if result.get("errors"):
+        response["errors"] = result["errors"]
+        response["code"] = "partial_failure"
+    return response
 if __name__ == "__main__":
     if len(sys.argv) == 2 and sys.argv[1] == "--check":
         print(json.dumps(list_bots(), indent=2))
