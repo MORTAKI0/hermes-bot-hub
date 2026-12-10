@@ -1,8 +1,8 @@
 """Private Hermes Bot Hub bridge for MCP clients.
 
 Trust model: this process runs on the Hermes host as the profile owner. Every valid,
-locally-owned Hermes profile directory is therefore trusted; there is no per-bot
-allowlist and no per-bot approval step. The only credentials involved are the
+locally-owned Hermes profile directory is trusted by default. Optional policy.json
+restricts bot and action access. The only credentials involved are the
 per-profile Hermes API_SERVER_KEY values, which stay in each profile's private .env.
 
 Hermes owns conversation data. Reads use a profile-scoped read-only SQLite connection;
@@ -37,6 +37,12 @@ GATEWAY_STATE = HOME / ".hermes" / "gateway_state.json"
 API = "http://127.0.0.1:8642"
 
 mcp = FastMCP("Hermes Bot Hub")
+POLICY_PATH = None
+import wave1
+wave1.b = sys.modules[__name__]
+_govern = wave1.govern
+_profile_revision = wave1.profile_revision
+_record_audit = wave1.record_audit
 
 # Hermes canonical profile-id grammar (hermes_constants.PROFILE_ID_RE).
 PROFILE_ID = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}\Z")
@@ -363,7 +369,13 @@ def _decode_response(response):
 
 async def _api(bot, method, path, params=None, payload=None, request_id="", timeout=20.0):
     """Call the profile-scoped Hermes API. Returns a JSON dict; HTTP failures are returned."""
-    key = api_key(bot)
+    if method.upper() == "GET":
+        _, home = _profile_home(bot)
+        key = _existing_key(home)
+        if not _usable_key(key):
+            return {"error": "A usable existing API key is required", "code": "credential_unavailable"}
+    else:
+        key = api_key(bot)
     headers = {"Authorization": f"Bearer {key}"}
     if request_id:
         headers["Idempotency-Key"] = request_id
@@ -558,7 +570,12 @@ async def _probe_admission(bot, result):
 @contextmanager
 def _read_store(bot):
     name, home = _profile_home(bot)
-    path = home / "state.db"
+    with _read_sqlite(home / "state.db") as db:
+        yield name, db
+
+
+@contextmanager
+def _read_sqlite(path):
     try:
         fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
         try:
@@ -585,7 +602,7 @@ def _read_store(bot):
             db.execute("PRAGMA query_only=ON")
             db.row_factory = sqlite3.Row
             db.execute("BEGIN")
-            yield name, db
+            yield db
         finally:
             db.close()
     except FileNotFoundError:
@@ -840,15 +857,20 @@ def _staging_path(home):
 # --------------------------------------------------------------------------------------
 
 @mcp.tool()
+@_govern("read")
 def list_bots() -> dict:
     """Discover local Hermes bots.
 
-    Every valid, locally-owned Hermes profile is trusted by this private bridge; there
-    are no per-bot approvals. A key is generated only when a tool first uses that bot.
+    Valid locally-owned profiles are visible unless restricted by policy.json.
+    This read never generates a credential.
     """
     served = _served_profiles()
     bots = []
     for name in _discovered_names():
+        try:
+            wave1.authorize(name, "read")
+        except BridgeError:
+            continue
         home = PROFILES / name
         try:
             configured = bool(_existing_key(home))
@@ -865,6 +887,7 @@ def list_bots() -> dict:
 
 
 @mcp.tool()
+@_govern("read")
 async def list_conversations(
     bot: str,
     limit: int = 50,
@@ -900,6 +923,7 @@ async def list_conversations(
 
 
 @mcp.tool()
+@_govern("read")
 async def read_conversation(
     bot: str,
     session_id: str,
@@ -948,6 +972,7 @@ async def read_conversation(
 
 
 @mcp.tool()
+@_govern("operate")
 async def ask_bot(
     bot: str,
     message: str,
@@ -983,6 +1008,7 @@ async def ask_bot(
 
 
 @mcp.tool()
+@_govern("operate")
 async def send_to_conversation(bot: str, session_id: str, message: str, request_id: str = "") -> dict:
     """Selected-session sending is blocked until Hermes can guarantee the target is preserved."""
     _profile_home(bot)
@@ -996,31 +1022,9 @@ async def send_to_conversation(bot: str, session_id: str, message: str, request_
 
 
 @mcp.tool()
-def get_bot_status(bot: str) -> dict:
-    """Return local discovery and credential configuration facts without provisioning or sending."""
-    name, home = _profile_home(bot)
-    try:
-        key = _existing_key(home)
-        auth = "configured" if _usable_key(key) else ("invalid" if key else "missing")
-    except (BridgeError, OSError):
-        auth = "unknown"
-    try:
-        state = json.loads(GATEWAY_STATE.read_text(encoding="utf-8"))
-        served = state.get("served_profiles")
-        served = name in served if isinstance(served, list) else None
-    except (OSError, ValueError, AttributeError):
-        served = None
-    return {"bot": name, "discovered": True, "trusted": True, "served": served,
-            "credential_state": auth, "gateway_reachable": None, "admission": "unknown",
-            "status": "unknown",
-            "observed_at": datetime.now(timezone.utc).isoformat(),
-            "sources": {"discovery": "local profile", "served": "gateway state file (may be stale)", "credential_state": "profile configuration"},
-            "note": "This snapshot does not predict whether a future send will be admitted."}
-
-
-@mcp.tool()
+@_govern("read")
 async def get_bot_run(bot: str, run_id: str) -> dict:
-    """Get an existing run; first authorized API use may create a profile API key."""
+    """Get an existing run using a usable existing profile API key; never provisions."""
     if not isinstance(run_id, str) or not RUN_ID.fullmatch(run_id.strip()):
         raise BridgeError("Invalid run ID")
     result = await _api(bot, "GET", f"/v1/runs/{quote(run_id.strip(), safe='')}")
@@ -1382,6 +1386,7 @@ def _profile_lock(home):
 
 
 @mcp.tool()
+@_govern("read")
 def get_bot_profile(bot: str) -> dict:
     """Read a local Hermes bot profile's five V1 fields.
 
@@ -1397,10 +1402,13 @@ def get_bot_profile(bot: str) -> dict:
         "description": description,
         "soul": soul,
         "model": model,
+        "revision": _profile_revision(home),
+        "provider": wave1.route(home)['provider'],
     }
 
 
 @mcp.tool()
+@_govern("admin")
 def create_bot(
     bot_id: str,
     title: str,
@@ -1414,6 +1422,8 @@ def create_bot(
     profile initialization. No gateway is activated and no conversation is started.
     """
     name = _new_profile_id(bot_id)
+    if model is not None and not wave1.model_allowed(name, '', model):
+        raise BridgeError("Policy denies this model; create without a model then use set_bot_model")
     _validate_profile_fields(title, description, soul, model, title_required=True)
     if isinstance(title, str):
         title = title.strip()
@@ -1498,12 +1508,15 @@ def create_bot(
 
 
 @mcp.tool()
+@_govern("admin")
 def update_bot(
     bot: str,
     title: Optional[str] = None,
     description: Optional[str] = None,
     soul: Optional[str] = None,
     model: Optional[str] = None,
+    expected_revision: str = "",
+    provider: Optional[str] = None,
 ) -> dict:
     """Patch an existing Hermes bot profile without changing its ID or unrelated settings.
 
@@ -1519,18 +1532,48 @@ def update_bot(
     if isinstance(model, str):
         model = model.strip() if model.strip() else ""
     with _profile_write_lock(home):
+        mismatch = wave1.conflict(home, expected_revision)
+        if mismatch:
+            return mismatch
+        configured = wave1.route(home)
+        if model is not None and configured['provider'] and provider is None:
+            raise BridgeError("Pass provider with model, or use set_bot_model for a provider-pinned profile")
+        prepared = None
+        if provider is not None:
+            selected = model if model is not None else configured['model']
+            if not wave1.model_allowed(name, provider, selected):
+                raise BridgeError("Policy denies this provider/model")
+            prepared = wave1.prepare_model(home, provider, selected, '')
+            effective = wave1.config_route(wave1.parse_config(prepared))
+            if not wave1.model_allowed(name, effective['provider'], effective['model']):
+                raise BridgeError('Policy denies the validated provider/model')
+        elif model is not None and not wave1.model_allowed(name, configured['provider'], model):
+            raise BridgeError("Policy denies this provider/model")
+        previous = wave1.snapshot(home)
         result = _run_hermes(UPDATE_PROFILE_CODE, {
             "profile_path": str(home),
             "title": title,
             "description": description,
             "soul": soul,
-            "model": model,
+            "model": None if prepared is not None else model,
         }, timeout=120)
+        if prepared is not None and isinstance(result, dict) and result.get('ok'):
+            _atomic_write_text(home / 'config.yaml', prepared, 0o600)
+            effective = wave1.route(home)
+            result['model'] = effective['model']
+            result['provider'] = effective['provider']
+            result.setdefault('applied', []).extend(['provider', 'model'])
+        current_revision = _profile_revision(home)
+        _record_audit(name, 'update_bot', 'admin', current_revision, previous, current_revision,
+                      outcome='partial_failure' if not isinstance(result, dict) or result.get('errors') or not result.get('ok') else 'success')
     if not isinstance(result, dict) or not result.get("ok"):
         raise BridgeError(str(result.get("error") if isinstance(result, dict) else "Profile update failed"))
     response = {
         "bot": name,
         "id": name,
+        "revision": current_revision,
+        "previous_revision": previous,
+        "provider": wave1.route(home)['provider'],
         "updated": not bool(result.get("errors")),
         "applied": result.get("applied", []),
         "title": result.get("title"),
@@ -1542,6 +1585,16 @@ def update_bot(
         response["errors"] = result["errors"]
         response["code"] = "partial_failure"
     return response
+
+
+for _tool_name, _tier in (
+    ('get_audit_log', 'read'), ('list_bot_models', 'read'),
+    ('set_bot_model', 'operate'), ('rollback_bot_profile', 'operate'),
+    ('get_gateway_health', 'read'), ('get_bot_status', 'read'),
+    ('list_bot_jobs', 'read'), ('get_job_delivery', 'read'),
+):
+    globals()[_tool_name] = mcp.tool()(_govern(_tier)(getattr(wave1, _tool_name)))
+
 if __name__ == "__main__":
     if len(sys.argv) == 2 and sys.argv[1] == "--check":
         print(json.dumps(list_bots(), indent=2))

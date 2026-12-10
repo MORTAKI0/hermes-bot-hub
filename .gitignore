@@ -24,3 +24,8 @@ rollback/
 *backup*
 runtime/
 state/
+
+# Private bridge policy, receipts and profile snapshots
+policy.json
+audit.jsonl
+revisions/

@@ -65,6 +65,12 @@ class Handler:
 class BridgeTest(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp(prefix="hermes-bridge-test-"))
+        self.home_patch = mock.patch.object(b, "HOME", self.tmp)
+        self.home_patch.start()
+        self.addCleanup(self.home_patch.stop)
+        self.base_patch = mock.patch.object(b, "BASE", self.tmp / "bridge")
+        self.base_patch.start()
+        self.addCleanup(self.base_patch.stop)
         self.profiles = self.tmp / "profiles"
         self.profiles.mkdir()
         self._saved = (b.PROFILES, b.BASE, b.GATEWAY_STATE)
@@ -309,6 +315,12 @@ if __name__ == "__main__":
 class BotProfileTests(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp(prefix="hermes-profile-test-"))
+        self.home_patch = mock.patch.object(b, "HOME", self.tmp)
+        self.home_patch.start()
+        self.addCleanup(self.home_patch.stop)
+        self.base_patch = mock.patch.object(b, "BASE", self.tmp / "bridge")
+        self.base_patch.start()
+        self.addCleanup(self.base_patch.stop)
         self.profiles = self.tmp / "profiles"
         self.profiles.mkdir()
         self._saved = (b.PROFILES,)
@@ -365,6 +377,12 @@ class BotProfileTests(unittest.TestCase):
 class BotProfileSecondReviewTests(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp(prefix="hermes-profile-review-"))
+        self.home_patch = mock.patch.object(b, "HOME", self.tmp)
+        self.home_patch.start()
+        self.addCleanup(self.home_patch.stop)
+        self.base_patch = mock.patch.object(b, "BASE", self.tmp / "bridge")
+        self.base_patch.start()
+        self.addCleanup(self.base_patch.stop)
         self.profiles = self.tmp / "profiles"
         self.profiles.mkdir()
         self._saved = (b.PROFILES,)
@@ -400,6 +418,12 @@ class BotProfileSecondReviewTests(unittest.TestCase):
 class BotProfileThirdReviewTests(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp(prefix="hermes-profile-third-"))
+        self.home_patch = mock.patch.object(b, "HOME", self.tmp)
+        self.home_patch.start()
+        self.addCleanup(self.home_patch.stop)
+        self.base_patch = mock.patch.object(b, "BASE", self.tmp / "bridge")
+        self.base_patch.start()
+        self.addCleanup(self.base_patch.stop)
         self.profiles = self.tmp / "profiles"
         self.profiles.mkdir()
         self._saved = (b.PROFILES,)
@@ -433,6 +457,12 @@ class BotProfileThirdReviewTests(unittest.TestCase):
 class BotProfileFinalAcceptanceTests(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp(prefix="hermes-profile-final-"))
+        self.home_patch = mock.patch.object(b, "HOME", self.tmp)
+        self.home_patch.start()
+        self.addCleanup(self.home_patch.stop)
+        self.base_patch = mock.patch.object(b, "BASE", self.tmp / "bridge")
+        self.base_patch.start()
+        self.addCleanup(self.base_patch.stop)
         self.profiles = self.tmp / "profiles"
         self.profiles.mkdir()
         self._saved = (b.PROFILES,)
