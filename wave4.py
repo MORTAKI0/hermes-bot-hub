@@ -224,7 +224,7 @@ def get_alert_delivery_readiness() -> dict:
     path = b.BASE / 'incidents.db'
     if path.exists():
         try:
-            with b._read_sqlite(path) as db:
+            with b._read_sqlite(path, allow_closed_wal=True) as db:
                 rows = db.execute('SELECT bot,state FROM incidents').fetchall()
                 count = sum(r['state'] == 'open' and (not r['bot'] or v.allowed(r['bot'])) for r in rows)
                 cursor = max((r['cursor'] for r in db.execute('SELECT bot,cursor FROM incident_events') if not r['bot'] or v.allowed(r['bot'])), default=0)

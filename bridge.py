@@ -582,7 +582,7 @@ def _read_store(bot):
 
 
 @contextmanager
-def _read_sqlite(path):
+def _read_sqlite(path, allow_closed_wal: bool = False):
     try:
         fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
         try:
@@ -594,18 +594,39 @@ def _read_sqlite(path):
             os.close(fd)
         if len(header) < 100 or not header.startswith(b"SQLite format 3\x00"):
             raise BridgeError("Profile database has an unsupported SQLite header")
-        # Avoid SQLite creating WAL sidecars; active WAL requires both existing files.
+        # Closed ledgers can be read immutably; state.db still requires active WAL.
+        sidecars = [Path(str(path) + suffix) for suffix in ("-wal", "-shm")]
+        closed_wal = False
         if header[18:20] == b"\x02\x02":
-            for suffix in ("-wal", "-shm"):
-                side = Path(str(path) + suffix).lstat()
+            present = []
+            for sidecar in sidecars:
+                try:
+                    side = sidecar.lstat()
+                except FileNotFoundError:
+                    present.append(False)
+                    continue
                 if not stat.S_ISREG(side.st_mode) or side.st_uid != os.getuid() or side.st_nlink != 1:
                     raise BridgeError("Untrusted SQLite WAL sidecar")
+                present.append(True)
+            if not all(present):
+                if any(present) or not allow_closed_wal:
+                    raise BridgeError("Profile database or required WAL sidecar is unavailable")
+                closed_wal = True
         uri = "file:" + quote(str(path), safe="/") + "?mode=ro"
+        if closed_wal:
+            uri += "&immutable=1"
         db = sqlite3.connect(uri, uri=True, timeout=2)
         try:
             after = path.lstat()
             if (after.st_dev, after.st_ino) != (info.st_dev, info.st_ino) or not stat.S_ISREG(after.st_mode):
                 raise BridgeError("Profile database changed while opening")
+            if closed_wal:
+                for sidecar in sidecars:
+                    try:
+                        sidecar.lstat()
+                    except FileNotFoundError:
+                        continue
+                    raise BridgeError("SQLite WAL sidecar appeared while opening")
             db.execute("PRAGMA query_only=ON")
             db.row_factory = sqlite3.Row
             db.execute("BEGIN")

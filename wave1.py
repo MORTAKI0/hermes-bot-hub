@@ -375,10 +375,12 @@ async def list_bot_models(bot: str, refresh: bool = False) -> dict:
     rows = list(rows) if isinstance(rows, list) else []
     for provider_row in options.get('providers', []):
         provider_id = provider_row.get('provider', provider_row.get('id', provider_row.get('slug', '')))
+        unavailable = set(provider_row.get('unavailable_models') or ())
         for model_id in provider_row.get('models', []):
             item = dict(model_id) if isinstance(model_id, dict) else {'model': model_id}
             item.setdefault('provider', provider_id)
-            item.setdefault('available', provider_row.get('authenticated', False))
+            item['available'] = bool(provider_row.get('authenticated', False))
+            item['unavailable'] = item.get('model', item.get('id')) in unavailable
             for hint in ('capabilities', 'pricing'):
                 hints = provider_row.get(hint, {})
                 if isinstance(hints, dict):
@@ -393,7 +395,7 @@ async def list_bot_models(bot: str, refresh: bool = False) -> dict:
         model = item.get('model', item.get('id', ''))
         if isinstance(provider, str) and isinstance(model, str) and model_allowed(name, provider, model):
             entry = {k: item[k] for k in ('capabilities', 'pricing', 'context_length', 'name') if k in item}
-            entry.update(provider=provider, model=model, availability='available' if item.get('available', True) else 'configured_only')
+            entry.update(provider=provider, model=model, availability='unavailable' if item.get('unavailable') else ('available' if item.get('available', True) else 'configured_only'))
             result['models'].append(entry)
     result['availability'] = 'available' if any(x['availability'] == 'available' for x in result['models']) else 'configured_only'
     return result
@@ -489,7 +491,7 @@ def ledger(home, filename, table):
     if not path.exists():
         return []
     # Reuse the audited SQLite opener, including ownership, WAL sidecar and inode checks.
-    with b._read_sqlite(path) as db:
+    with b._read_sqlite(path, allow_closed_wal=True) as db:
         try:
             return [dict(row) for row in db.execute('SELECT * FROM ' + table)]
         except sqlite3.Error:

@@ -1,5 +1,7 @@
 """Regression coverage for review findings using isolated profiles and transport."""
 import json
+import sqlite3
+from pathlib import Path
 from unittest import mock
 import bridge as b
 import wave1 as w
@@ -13,6 +15,63 @@ class ReviewFixTests(Wave1Tests):
     def setUp(self):
         super().setUp()
         (self.home / '.env').write_text('API_SERVER_KEY=existing-key-0123456789\n')
+
+    def closed_wal(self, path, ddl):
+        db = sqlite3.connect(path)
+        db.execute('PRAGMA journal_mode=WAL')
+        db.executescript(ddl)
+        db.close()
+        self.assertEqual(path.read_bytes()[18:20], b'\x02\x02')
+        for suffix in ('-wal', '-shm'):
+            self.assertFalse(Path(str(path) + suffix).exists())
+
+    def test_closed_wal_job_ledgers_create_no_sidecars(self):
+        (self.home / 'cron' / 'jobs.json').write_text(json.dumps([{'id': 'job'}]))
+        self.closed_wal(self.home / 'cron' / 'executions.db',
+                        "CREATE TABLE executions (id TEXT, job_id TEXT, claimed_at TEXT);"
+                        "INSERT INTO executions VALUES ('execution', 'job', '2026-01-01');")
+        self.closed_wal(self.home / 'cron' / 'deliveries.db',
+                        "CREATE TABLE deliveries (execution_id TEXT, status TEXT);"
+                        "INSERT INTO deliveries VALUES ('execution', 'delivered');"
+                        "CREATE TABLE delivery_tombstones (execution_id TEXT, terminal_status TEXT);")
+        before = {p.name: p.read_bytes() for p in (self.home / 'cron').iterdir()}
+        self.assertEqual(b.list_bot_jobs('alpha')['jobs'][0]['delivery_status'], 'delivered')
+        self.assertEqual(before, {p.name: p.read_bytes() for p in (self.home / 'cron').iterdir()})
+        for filename in ('executions.db', 'deliveries.db'):
+            for suffix in ('-wal', '-shm'):
+                with self.subTest(filename=filename, suffix=suffix):
+                    sidecar = self.home / 'cron' / (filename + suffix)
+                    sidecar.touch()
+                    try:
+                        with self.assertRaises(b.BridgeError):
+                            b.list_bot_jobs('alpha')
+                    finally:
+                        sidecar.unlink()
+
+    def test_closed_wal_sidecar_appearing_during_open_fails_closed(self):
+        path = self.home / 'cron' / 'executions.db'
+        self.closed_wal(path, 'CREATE TABLE executions (id TEXT);')
+        connect = sqlite3.connect
+        def opening(*args, **kwargs):
+            db = connect(*args, **kwargs)
+            Path(str(path) + '-wal').touch()
+            return db
+        with mock.patch.object(b.sqlite3, 'connect', side_effect=opening):
+            with self.assertRaises(b.BridgeError):
+                with b._read_sqlite(path, allow_closed_wal=True):
+                    self.fail('racing WAL accepted')
+
+    def test_models_respect_tier_unavailability(self):
+        for unavailable in (['locked'], {'locked': 'tier required'}):
+            for authenticated in (True, False):
+                with self.subTest(unavailable=unavailable, authenticated=authenticated):
+                    options = {'providers': [{'provider': 'nous', 'authenticated': authenticated,
+                                             'models': ['locked', 'allowed'], 'unavailable_models': unavailable}]}
+                    with mock.patch.object(b, '_api', new_callable=mock.AsyncMock, return_value=options):
+                        result = self.call(b.list_bot_models('alpha'))
+                    availability = {row['model']: row['availability'] for row in result['models']}
+                    self.assertEqual(availability['locked'], 'unavailable')
+                    self.assertEqual(availability['allowed'], 'available' if authenticated else 'configured_only')
 
     def test_nested_session_and_extended_timeout_and_whitespace(self):
         with mock.patch.object(b, '_api', new_callable=mock.AsyncMock, side_effect=[

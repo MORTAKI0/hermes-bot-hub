@@ -324,7 +324,7 @@ class Wave1Tests(unittest.TestCase):
             db.execute('DELETE FROM delivery_tombstones')
         self.assertEqual(b.list_bot_jobs('alpha')['jobs'][0]['delivery_status'], 'unverified')
 
-    def test_ledger_symlink_and_wal_missing_sidecars_fail_closed(self):
+    def test_ledger_symlink_and_half_present_wal_fail_closed(self):
         self.jobs()
         self.make_ledgers()
         dbpath = self.home / 'cron' / 'executions.db'
@@ -337,6 +337,8 @@ class Wave1Tests(unittest.TestCase):
         other.rename(dbpath)
         with sqlite3.connect(dbpath) as db:
             db.execute('PRAGMA journal_mode=WAL')
+        db.close()
+        Path(str(dbpath) + '-wal').touch()
         with self.assertRaises(b.BridgeError):
             b.list_bot_jobs('alpha')
 

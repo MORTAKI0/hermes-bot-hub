@@ -324,7 +324,7 @@ def activity(bot, home):
     note = {}
     if (b.BASE / 'operations.db').exists():
         try:
-            with b._read_sqlite(b.BASE / 'operations.db') as db:
+            with b._read_sqlite(b.BASE / 'operations.db', allow_closed_wal=True) as db:
                 operations = [dict(r) for r in db.execute("SELECT request_id,run_id,status FROM operations WHERE bot=? AND status NOT IN ('completed','failed','cancelled')", (bot,))]
         except b.BridgeError:
             note['activity_note'] = 'In-flight operations could not be verified'
