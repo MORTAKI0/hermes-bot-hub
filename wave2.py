@@ -110,7 +110,7 @@ async def ask_bot(bot: str, message: str, request_id: str = '', session_id: str 
     if not isinstance(session_id, str):
         raise b.BridgeError('Invalid session_id')
     if session_id:
-        return dict(bot=bot, status='blocked', code='unsafe_operation_blocked', error='Existing-session sends remain blocked')
+        return await b.wave4.send_to_conversation(bot, session_id, message, request_id, provider, model, strict_model_lock)
     if request_id and (not isinstance(request_id, str) or len(request_id) > 255 or any(ord(c) < 33 or ord(c) > 126 for c in request_id)):
         raise b.BridgeError('request_id must be 1-255 visible ASCII characters')
     request_id = request_id or 'hermes-bridge-' + uuid.uuid4().hex

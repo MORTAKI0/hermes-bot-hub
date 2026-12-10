@@ -41,6 +41,8 @@ POLICY_PATH = None
 import wave1
 import wave2
 import wave3
+import wave4
+wave4.b = sys.modules[__name__]
 wave3.b = sys.modules[__name__]
 wave2.b = sys.modules[__name__]
 wave1.b = sys.modules[__name__]
@@ -975,20 +977,6 @@ async def read_conversation(
                 "note": "Raw active stored rows in insertion order; compression copies may repeat and Hermes display deduplication is not applied."}
 
 
-@mcp.tool()
-@_govern("operate")
-async def send_to_conversation(bot: str, session_id: str, message: str, request_id: str = "") -> dict:
-    """Selected-session sending is blocked until Hermes can guarantee the target is preserved."""
-    _profile_home(bot)
-    if not isinstance(session_id, str) or not SESSION_ID.fullmatch(session_id.strip()):
-        raise BridgeError("Invalid session_id")
-    if not isinstance(message, str) or not message.strip() or len(message) > 12000:
-        raise BridgeError("Message must contain 1-12000 characters")
-    if request_id and (not isinstance(request_id, str) or len(request_id) > 255 or any(ord(ch) < 33 or ord(ch) > 126 for ch in request_id)):
-        raise BridgeError("request_id must be 1-255 visible ASCII characters")
-    return {"bot": bot, "session_id": session_id.strip(), "status": "blocked", "code": "unsafe_operation_blocked", "error": "Installed Hermes admission may retarget or alter the selected conversation; no run started."}
-
-
 CREATE_PROFILE_CODE = r'''
 import errno, json, os, stat, sys
 from pathlib import Path
@@ -1565,6 +1553,13 @@ for _tool_name, _tier in (
     ('pause_bot', 'operate'), ('resume_bot', 'operate'), ('archive_bot', 'admin'),
 ):
     globals()[_tool_name] = mcp.tool()(_govern(_tier)(getattr(wave3, _tool_name)))
+
+for _tool_name, _tier in (
+    ('send_to_conversation', 'operate'), ('set_session_model', 'operate'),
+    ('plan_hermes_upgrade', 'admin'), ('verify_hermes_upgrade', 'read'),
+    ('get_alert_delivery_readiness', 'read'),
+):
+    globals()[_tool_name] = mcp.tool()(_govern(_tier)(getattr(wave4, _tool_name)))
 
 if __name__ == "__main__":
     if len(sys.argv) == 2 and sys.argv[1] == "--check":
