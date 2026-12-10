@@ -1,4 +1,5 @@
 """Regression coverage for review findings using isolated profiles and transport."""
+import asyncio
 import json
 import sqlite3
 from pathlib import Path
@@ -159,6 +160,31 @@ class ReviewFixTests(Wave1Tests):
         self.assertNotIn('global-receipt', [r['action'] for r in b.get_audit_log('alpha')['receipts']])
         self.policy(allowed_tiers=[], bots={'alpha': {'allowed_tiers': ['read']}})
         self.assertNotIn('global-receipt', [r['action'] for r in b.get_audit_log()['receipts']])
+
+    def test_runs_started_status_and_terminal_sync(self):
+        (self.home / '.env').write_text('API_SERVER_KEY=valid-key-0123456789\n')
+        started = {'run_id': 'run_live_1', 'status': 'started'}
+        completed = {
+            'run_id': 'run_live_1',
+            'session_id': 'run_live_1',
+            'status': 'completed',
+            'model': 'deepseek-v4.1-flash',
+            'runtime': {'provider': '', 'model': ''},
+            'output': 'CANARY_OK',
+        }
+        with mock.patch.object(b, '_api', new_callable=mock.AsyncMock, side_effect=[started, completed]) as api:
+            first = asyncio.run(b.ask_bot('alpha', 'say ok', request_id='req-live-1', provider='opencode-go', model='deepseek-v4.1-flash'))
+            self.assertEqual(first['status'], 'running')
+            self.assertFalse(first['reconcile_required'])
+            polled = asyncio.run(b.get_bot_run('alpha', 'run_live_1'))
+            self.assertEqual(polled['status'], 'completed')
+            replayed = asyncio.run(b.ask_bot('alpha', 'say ok', request_id='req-live-1', provider='opencode-go', model='deepseek-v4.1-flash'))
+        self.assertEqual(api.await_count, 2)
+        self.assertTrue(replayed['replayed'])
+        self.assertEqual(replayed['status'], 'completed')
+        self.assertEqual(replayed['session_id'], 'run_live_1')
+        self.assertEqual(replayed['actual_model'], 'deepseek-v4.1-flash')
+        self.assertEqual(replayed['result'], 'CANARY_OK')
 
 
 class ConversationTimeoutTests(Wave4Tests):

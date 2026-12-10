@@ -78,11 +78,18 @@ def project(data):
     runtime = data.get('runtime') or {}
     status = data.get('status', 'unknown')
     if status not in TERMINAL | {'pending', 'running', 'unknown'}:
-        status = 'running' if status in ('queued', 'stopping', 'waiting_approval') else 'unknown'
-    return dict(status=status, actual_provider=runtime.get('provider', data.get('provider')),
-                actual_model=runtime.get('model', data.get('model')), model_lock=runtime.get('model_lock', data.get('model_lock')),
-                result=json.dumps(w.redact(data.get('result', data.get('output', data.get('response', (data.get('message') or {}).get('content')))))),
-                error=short(data.get('error')))
+        status = 'running' if status in ('started', 'accepted', 'queued', 'stopping', 'waiting_approval') else 'unknown'
+    out = dict(
+        status=status,
+        actual_provider=runtime.get('provider') or data.get('provider') or None,
+        actual_model=runtime.get('model') or data.get('model') or None,
+        model_lock=runtime.get('model_lock') or data.get('model_lock') or None,
+        result=json.dumps(w.redact(data.get('result', data.get('output', data.get('response', (data.get('message') or {}).get('content')))))),
+        error=short(data.get('error')),
+    )
+    if data.get('session_id'):
+        out['session_id'] = data['session_id']
+    return out
 
 
 async def reconcile(row):
@@ -153,6 +160,8 @@ async def ask_bot(bot: str, message: str, request_id: str = '', session_id: str 
             payload.update({k: v for k, v in dict(provider=provider, model=model).items() if v})
             data = await api(bot, 'POST', '/v1/runs', payload=payload, request_id=request_id)
         fields = project(data)
+        if strict_model_lock:
+            fields.pop('session_id', None)
         for field in ('run_id', 'session_id'):
             if data.get(field) and not (strict_model_lock and field == 'session_id'):
                 fields[field] = data[field]
