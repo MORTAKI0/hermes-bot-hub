@@ -1,0 +1,543 @@
+"""Policy, revision operations and read-only operational evidence for the bridge."""
+import functools
+import hashlib
+import inspect
+import json
+import os
+import re
+import sqlite3
+import stat
+from datetime import datetime, timezone
+from fnmatch import fnmatchcase
+from pathlib import Path
+
+b = None
+FILES = ('profile.yaml', 'config.yaml', 'SOUL.md')
+
+
+def now():
+    return datetime.now(timezone.utc).isoformat()
+
+
+def policy():
+    path = Path(b.POLICY_PATH or os.environ.get('HERMES_BRIDGE_POLICY') or b.BASE / 'policy.json')
+    if not path.exists() and not path.is_symlink():
+        return None
+    try:
+        data = json.loads(b._trusted_read_text(path, False))
+        if not isinstance(data, dict) or not isinstance(data.get('allowed_bots'), list):
+            raise ValueError()
+        for key in ('allowed_tiers', 'allowed_models', 'allowed_destinations'):
+            if key in data and not isinstance(data[key], (list, dict)):
+                raise ValueError()
+        if not all(isinstance(x, str) and b.PROFILE_ID.fullmatch(x) for x in data['allowed_bots']):
+            raise ValueError()
+        if not isinstance(data.get('bots', {}), dict):
+            raise ValueError()
+        for key in ('allowed_tiers', 'allowed_models', 'allowed_destinations'):
+            values = data.get(key, [])
+            lists = values.values() if isinstance(values, dict) else [values]
+            if any(not isinstance(items, list) or not all(isinstance(x, str) for x in items) for items in lists):
+                raise ValueError()
+        tier_lists = data.get('allowed_tiers', [])
+        tier_lists = tier_lists.values() if isinstance(tier_lists, dict) else [tier_lists]
+        if any(not set(items) <= {'read', 'operate', 'admin'} for items in tier_lists):
+            raise ValueError()
+        for entry in data.get('bots', {}).values():
+            if not isinstance(entry, dict):
+                raise ValueError()
+            for key in ('allowed_tiers', 'allowed_models', 'allowed_destinations'):
+                if key in entry and (not isinstance(entry[key], list) or not all(isinstance(x, str) for x in entry[key])):
+                    raise ValueError()
+            if not set(entry.get('allowed_tiers', [])) <= {'read', 'operate', 'admin'}:
+                raise ValueError()
+        return data
+    except (ValueError, OSError):
+        raise b.BridgeError('Invalid policy file; access denied') from None
+
+
+def scope(p, key, bot, default):
+    value = p.get(key, default)
+    if isinstance(value, dict):
+        value = value.get(bot, value.get('*', default))
+    per_bot = p.get('bots', {}).get(bot, {})
+    return per_bot.get(key, value)
+
+
+def authorize(bot='', tier='read'):
+    p = policy()
+    if p is None:
+        return
+    if bot and bot not in p['allowed_bots']:
+        raise b.BridgeError('Policy denies access to this bot')
+    if not bot and tier == 'read' and any(tier in scope(p, 'allowed_tiers', name, []) for name in p['allowed_bots']):
+        return
+    tiers = scope(p, 'allowed_tiers', bot, [])
+    if not isinstance(tiers, list) or tier not in tiers:
+        raise b.BridgeError('Policy denies the requested tier: ' + tier)
+
+
+def model_allowed(bot, provider, model):
+    p = policy()
+    if p is None:
+        return True
+    patterns = scope(p, 'allowed_models', bot, [])
+    return isinstance(patterns, list) and any(isinstance(x, str) and fnmatchcase(provider + '/' + model, x) for x in patterns)
+
+
+def redact(value):
+    if isinstance(value, dict):
+        return {k: '[REDACTED]' if re.search(r'key|token|secret|authorization|password', k, re.I) else redact(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [redact(v) for v in value]
+    if isinstance(value, str):
+        value = re.sub(r'(?i)Bearer\s+[^\s,;"\']+', 'Bearer [REDACTED]', value)
+        value = re.sub(r'sk-[A-Za-z0-9_-]+', '[REDACTED]', value)
+        value = re.sub(r'''(?i)((?:[a-z_]*key|[a-z_]*token|secret|password)[\"']?\s*[=:]\s*[\"']?)[^\s,;\"']+''', r'\1[REDACTED]', value)
+    return value
+
+
+def record_audit(bot='', action='', tier='read', revision='', before_hash='', after_hash='', outcome='success', error=''):
+    b.BASE.mkdir(parents=True, exist_ok=True, mode=0o700)
+    receipt = redact(dict(ts=now(), actor='uid:' + str(os.getuid()), bot=bot, action=action, tier=tier,
+                          revision=revision, before_hash=before_hash, after_hash=after_hash, outcome=outcome, error=error))
+    fd = os.open(b.BASE / 'audit.jsonl', os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, 'O_NOFOLLOW', 0), 0o600)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_nlink != 1:
+            raise b.BridgeError('Untrusted audit file')
+        b.fcntl.flock(fd, b.fcntl.LOCK_EX)
+        os.write(fd, (json.dumps(receipt) + '\n').encode())
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def govern(tier):
+    def decorate(func):
+        signature = inspect.signature(func)
+        def bot_argument(args, kwargs):
+            bound = signature.bind(*args, **kwargs)
+            bot = bound.arguments.get('bot', bound.arguments.get('bot_id', ''))
+            return bot.strip().lower() if isinstance(bot, str) else bot
+        def check(args, kwargs):
+            bot = bot_argument(args, kwargs)
+            authorize(bot, tier)
+            return bot
+        def failure(args, kwargs, exc):
+            if tier != 'read':
+                record_audit(bot=str(bot_argument(args, kwargs)), action=func.__name__, tier=tier,
+                             outcome='error', error=str(exc))
+        def finish(result):
+            if isinstance(result, dict):
+                result['policy_active'] = policy() is not None
+            return result
+        if inspect.iscoroutinefunction(func):
+            @functools.wraps(func)
+            async def wrapped(*args, **kwargs):
+                try:
+                    check(args, kwargs)
+                    return finish(await func(*args, **kwargs))
+                except Exception as exc:
+                    failure(args, kwargs, exc)
+                    raise
+        else:
+            @functools.wraps(func)
+            def wrapped(*args, **kwargs):
+                try:
+                    bot = check(args, kwargs)
+                    result = finish(func(*args, **kwargs))
+                    if tier != 'read' and result.get('code') == 'revision_conflict':
+                        record_audit(bot, func.__name__, tier, revision=result.get('revision', ''), outcome='revision_conflict')
+                    if func.__name__ == 'create_bot':
+                        record_audit(bot, func.__name__, tier, outcome='success' if result.get('created') else 'uncertain')
+                    return result
+                except Exception as exc:
+                    failure(args, kwargs, exc)
+                    raise
+        return wrapped
+    return decorate
+
+
+def contents(home):
+    return {name: b._trusted_read_text(home / name) for name in FILES}
+
+
+def revision_for(files):
+    return hashlib.sha256(json.dumps(files, sort_keys=True, ensure_ascii=True).encode()).hexdigest()
+
+
+def profile_revision(home):
+    return revision_for(contents(home))
+
+
+def snapshot(home):
+    files = contents(home)
+    rev = revision_for(files)
+    directory = b.BASE / 'revisions' / home.name
+    directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+    path = directory / (rev + '.json')
+    # Refresh save order when identical content is encountered again.
+    b._atomic_write_text(path, json.dumps(dict(revision=rev, saved_at=now(), files=files)), 0o600)
+    return rev
+
+
+def conflict(home, expected):
+    rev = profile_revision(home)
+    if expected and expected != rev:
+        return dict(code='revision_conflict', error='Profile changed; refresh the revision before retrying', revision=rev, applied=False)
+
+
+def parse_config(content):
+    return b._run_hermes("import json, sys\nimport hermes_yaml as yaml\np = json.load(sys.stdin)\nprint(json.dumps(yaml.safe_load(p['content']) or {}))", {'content': content or '{}'})
+
+
+def config_route(config):
+    model = config.get('model') or {}
+    if isinstance(model, str):
+        return dict(provider='', model=model, base_url='')
+    return dict(provider=model.get('provider') or '', model=model.get('default', model.get('model', '')) or '', base_url=model.get('base_url') or '')
+
+
+def route(home):
+    return config_route(b._yaml_load(home / 'config.yaml'))
+
+
+MODEL_CODE = '''import json, sys, os
+import hermes_yaml as yaml
+p = json.load(sys.stdin)
+os.environ['HERMES_HOME'] = p['home']
+from hermes_cli.model_assignment import validated_main_model_selection, apply_main_model_assignment
+cfg = yaml.safe_load(p['content']) or {}
+selection = validated_main_model_selection(cfg, p['provider'], p['model'], p['base_url'])
+cfg['model'] = apply_main_model_assignment(cfg.get('model'), selection)
+print(json.dumps({'content': yaml.safe_dump(cfg, sort_keys=False)}))
+'''
+
+
+def validate_route(provider, model, base_url):
+    if not all(isinstance(x, str) for x in (provider, model, base_url)) or not provider.strip() or not model.strip():
+        raise b.BridgeError('provider and model are required')
+    b._validate_profile_fields(None, None, None, model)
+    if any(c in provider + base_url for c in '\r\n\x00'):
+        raise b.BridgeError('Invalid model route')
+
+
+def prepare_model(home, provider, model, base_url):
+    validate_route(provider, model, base_url)
+    # Tests stub this boundary; native validation errors always fail closed.
+    return b._run_hermes(MODEL_CODE, dict(home=str(home), content=b._trusted_read_text(home / 'config.yaml') or '{}',
+                                        provider=provider, model=model, base_url=base_url))['content']
+
+
+def cron_home(home):
+    path = home / 'cron'
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return path
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid():
+        raise b.BridgeError('Untrusted cron directory')
+    return path
+
+
+def jobs_raw(home):
+    raw = b._trusted_read_text(cron_home(home) / 'jobs.json')
+    data = json.loads(raw) if raw else []
+    rows = data.get('jobs', []) if isinstance(data, dict) else data
+    if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
+        raise b.BridgeError('Invalid jobs file')
+    return rows
+
+
+def affected(home):
+    return [dict(id=j.get('id'), name=j.get('name'), enabled=j.get('enabled', True)) for j in jobs_raw(home) if not j.get('model')]
+
+
+def set_bot_model(bot: str, provider: str, model: str, base_url: str = '', expected_revision: str = '', dry_run: bool = True) -> dict:
+    """Preview or apply a validated provider/model route with optimistic concurrency."""
+    name, home = b._profile_home(bot)
+    validate_route(provider, model, base_url)
+    if not model_allowed(name, provider, model):
+        raise b.BridgeError('Policy denies this provider/model')
+    mismatch = conflict(home, expected_revision)
+    if mismatch:
+        return mismatch
+    before = route(home)
+    rev = profile_revision(home)
+    after = dict(provider=provider, model=model, base_url=base_url)
+    result = dict(bot=name, before=before, after=after, revision=rev, affected_jobs=affected(home), applied=False)
+    # Preview avoids native credential/catalog validation, which may refresh credentials.
+    if dry_run:
+        return result
+    with b._profile_write_lock(home):
+        mismatch = conflict(home, expected_revision or rev)
+        if mismatch:
+            return mismatch
+        content = prepare_model(home, provider, model, base_url)
+        effective = config_route(parse_config(content))
+        if not model_allowed(name, effective['provider'], effective['model']):
+            raise b.BridgeError('Policy denies the validated provider/model')
+        mismatch = conflict(home, expected_revision or rev)
+        if mismatch:
+            return mismatch
+        result['after'] = effective
+        previous = snapshot(home)
+        b._atomic_write_text(home / 'config.yaml', content, 0o600)
+        result.update(applied=True, after=route(home), previous_revision=previous, revision=profile_revision(home))
+        record_audit(name, 'set_bot_model', 'operate', result['revision'], previous, result['revision'])
+    return result
+
+
+def rollback_bot_profile(bot: str, target_revision: str = '', expected_revision: str = '', dry_run: bool = True) -> dict:
+    """Restore a saved profile snapshot, retaining the current state in history."""
+    name, home = b._profile_home(bot)
+    directory = b.BASE / 'revisions' / name
+    if target_revision and not re.fullmatch(r'[a-f0-9]{64}', target_revision):
+        raise b.BridgeError('Invalid revision')
+    paths = sorted(directory.glob('*.json'), key=lambda p: p.stat().st_mtime_ns) if directory.exists() else []
+    path = directory / (target_revision + '.json') if target_revision else (paths[-1] if paths else None)
+    if path is None or not path.exists():
+        raise b.BridgeError('Saved revision not found')
+    saved = json.loads(b._trusted_read_text(path, False))
+    files = saved.get('files', {})
+    if set(files) != set(FILES) or revision_for(files) != saved.get('revision') or path.stem != saved['revision']:
+        raise b.BridgeError('Invalid revision snapshot')
+    if policy() is not None:
+        restored = config_route(parse_config(files['config.yaml']))
+        if not model_allowed(name, restored['provider'], restored['model']):
+            raise b.BridgeError('Policy denies the saved provider/model')
+    mismatch = conflict(home, expected_revision)
+    if mismatch:
+        return mismatch
+    rev = profile_revision(home)
+    result = dict(bot=name, revision=rev, target_revision=saved['revision'], before=redact(contents(home)), after=redact(files), applied=False)
+    if dry_run:
+        return result
+    with b._profile_write_lock(home):
+        mismatch = conflict(home, expected_revision or rev)
+        if mismatch:
+            return mismatch
+        previous = snapshot(home)
+        for filename, content in files.items():
+            # Validate all destinations before writing any file.
+            b._trusted_read_text(home / filename)
+        for filename, content in files.items():
+            if content is None:
+                (home / filename).unlink(missing_ok=True)
+            else:
+                b._atomic_write_text(home / filename, content, 0o600)
+        result.update(applied=True, previous_revision=previous, revision=profile_revision(home))
+        record_audit(name, 'rollback_bot_profile', 'operate', result['revision'], previous, result['revision'])
+    return result
+
+
+def get_audit_log(bot: str = '', limit: int = 50) -> dict:
+    """Read redacted receipts, restricted to the permitted bot scope."""
+    if not isinstance(limit, int) or not 1 <= limit <= 1000:
+        raise b.BridgeError('limit must be between 1 and 1000')
+    p = policy()
+    raw = b._trusted_read_text(b.BASE / 'audit.jsonl') or ''
+    rows = []
+    for line in raw.splitlines():
+        try:
+            row = json.loads(line)
+        except ValueError:
+            continue
+        if bot and row.get('bot') != bot:
+            continue
+        if p and row.get('bot') not in p['allowed_bots'] and not (not bot and row.get('bot') == '' and 'read' in scope(p, 'allowed_tiers', '', [])):
+            continue
+        if p:
+            try:
+                authorize(row.get('bot', ''), 'read')
+            except b.BridgeError:
+                continue
+        rows.append(redact(row))
+    return dict(receipts=rows[-limit:], count=len(rows[-limit:]))
+
+
+async def list_bot_models(bot: str, refresh: bool = False) -> dict:
+    """Read profile-scoped model options using existing credentials only."""
+    name, home = b._profile_home(bot)
+    configured = route(home)
+    key = b._existing_key(home)
+    auth = 'configured' if b._usable_key(key) else ('invalid' if key else 'missing')
+    result = dict(bot=name, **configured, current=configured, revision=profile_revision(home), credential_state=auth,
+                  observed_at=now(), availability='unknown', models=[])
+    if auth != 'configured':
+        return result
+    options = await b._api(name, 'GET', '/api/model/options', params={'refresh': str(bool(refresh)).lower()})
+    if options.get('error'):
+        result['error'] = redact(options['error'])
+        return result
+    rows = options.get('models', options.get('options', []))
+    rows = list(rows) if isinstance(rows, list) else []
+    for provider_row in options.get('providers', []):
+        provider_id = provider_row.get('provider', provider_row.get('id', provider_row.get('slug', '')))
+        unavailable = set(provider_row.get('unavailable_models') or ())
+        for model_id in provider_row.get('models', []):
+            item = dict(model_id) if isinstance(model_id, dict) else {'model': model_id}
+            item.setdefault('provider', provider_id)
+            item['available'] = bool(provider_row.get('authenticated', False))
+            item['unavailable'] = item.get('model', item.get('id')) in unavailable
+            for hint in ('capabilities', 'pricing'):
+                hints = provider_row.get(hint, {})
+                if isinstance(hints, dict):
+                    value = hints.get(item.get('model', item.get('id')))
+                    if value is not None:
+                        item.setdefault(hint, value)
+            rows.append(item)
+    for item in rows:
+        if not isinstance(item, dict):
+            continue
+        provider = item.get('provider', '')
+        model = item.get('model', item.get('id', ''))
+        if isinstance(provider, str) and isinstance(model, str) and model_allowed(name, provider, model):
+            entry = {k: item[k] for k in ('capabilities', 'pricing', 'context_length', 'name') if k in item}
+            entry.update(provider=provider, model=model, availability='unavailable' if item.get('unavailable') else ('available' if item.get('available', True) else 'configured_only'))
+            result['models'].append(entry)
+    result['availability'] = 'available' if any(x['availability'] == 'available' for x in result['models']) else 'configured_only'
+    return result
+
+
+def epoch(value):
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        try:
+            return datetime.fromisoformat(value.replace('Z', '+00:00')).timestamp()
+        except (ValueError, TypeError, AttributeError):
+            return None
+
+
+def gateway_state():
+    try:
+        state = json.loads(b._trusted_read_text(b.GATEWAY_STATE, False))
+        return state if isinstance(state, dict) else {}
+    except (b.BridgeError, OSError, ValueError):
+        return {}
+
+
+def get_gateway_health(stale_after_seconds: int = 120) -> dict:
+    """Report gateway liveness from current PID and heartbeat evidence."""
+    if stale_after_seconds < 1:
+        raise b.BridgeError('stale_after_seconds must be positive')
+    state = gateway_state()
+    heartbeat = state
+    for field in ('platforms', 'api_server', 'metrics', 'last_heartbeat'):
+        heartbeat = heartbeat.get(field) if isinstance(heartbeat, dict) else None
+    stamp = epoch(heartbeat)
+    age = datetime.now(timezone.utc).timestamp() - stamp if stamp is not None else None
+    pid = state.get('pid')
+    alive = isinstance(pid, int) and pid > 0 and Path('/proc', str(pid)).is_dir()
+    fresh = age is not None and -5 <= age <= stale_after_seconds
+    channel = state.get('update_channel')
+    config_path = b.HOME / '.hermes' / 'config.yaml'
+    if channel is None and config_path.is_file():
+        try:
+            cfg = b._yaml_load(config_path)
+            update = cfg.get('update', {})
+            install_id = hashlib.sha256(str(b.HERMES_AGENT.resolve()).encode()).hexdigest()[:16]
+            installs = update.get('installs', {}) if isinstance(update, dict) else {}
+            record = installs.get(install_id, {}) if isinstance(installs, dict) else {}
+            channel = record.get('channel') if isinstance(record, dict) else None
+        except (b.BridgeError, OSError, ValueError):
+            pass
+    def visible(names):
+        if not isinstance(names, (list, dict)):
+            return []
+        result = []
+        for name in names:
+            try:
+                authorize(name, 'read')
+            except b.BridgeError:
+                continue
+            result.append(name)
+        return result
+    return dict(status='healthy' if state and alive and fresh else 'unknown', pid=pid, pid_alive=alive,
+                code_version=state.get('code_version'), code_sha=state.get('code_sha'), updated_at=state.get('updated_at'),
+                served_profiles=visible(state.get('served_profiles', [])), parked_profiles=visible(state.get('parked_profiles', [])),
+                heartbeat_age_seconds=age, heartbeat_fresh=fresh, gateway_reachable=None,
+                update_channel=channel, observed_at=now(), sources=['gateway_state.json', '/proc'])
+
+
+def get_bot_status(bot: str, stale_after_seconds: int = 120) -> dict:
+    """Return profile and live gateway evidence without provisioning credentials."""
+    name, home = b._profile_home(bot)
+    health = get_gateway_health(stale_after_seconds)
+    try:
+        key = b._existing_key(home)
+        auth = 'configured' if b._usable_key(key) else ('invalid' if key else 'missing')
+    except (b.BridgeError, OSError):
+        auth = 'unknown'
+    state = gateway_state()
+    served = name in state['served_profiles'] if isinstance(state.get('served_profiles'), list) else None
+    parked_names = state.get('parked_profiles')
+    parked = (isinstance(parked_names, (list, dict)) and name in parked_names) or (home / 'gateway.parked').exists()
+    try:
+        configured = route(home)
+    except b.BridgeError:
+        configured = dict(provider=None, model=None, base_url=None)
+    return dict(bot=name, discovered=True, trusted=True, served=served, parked=parked, credential_state=auth,
+                **configured, gateway_reachable=health['gateway_reachable'], heartbeat_fresh=health['heartbeat_fresh'],
+                admission='unknown', status='unknown' if health['status'] == 'unknown' else ('healthy' if served and not parked and auth == 'configured' else 'degraded'),
+                observed_at=now(), sources={'gateway': 'gateway_state.json and /proc', 'profile': 'local profile configuration'},
+                note='Gateway evidence does not predict admission of a future send.')
+
+
+def ledger(home, filename, table):
+    path = cron_home(home) / filename
+    if not path.exists():
+        return []
+    # Reuse the audited SQLite opener, including ownership, WAL sidecar and inode checks.
+    with b._read_sqlite(path, allow_closed_wal=True) as db:
+        try:
+            return [dict(row) for row in db.execute('SELECT * FROM ' + table)]
+        except sqlite3.Error:
+            return []
+
+
+def list_bot_jobs(bot: str) -> dict:
+    """Read schedules and separate execution and delivery evidence without scheduler writes."""
+    name, home = b._profile_home(bot)
+    configured = route(home)
+    executions = ledger(home, 'executions.db', 'executions')
+    deliveries = ledger(home, 'deliveries.db', 'deliveries')
+    tombstones = ledger(home, 'deliveries.db', 'delivery_tombstones')
+    rows = []
+    for job in jobs_raw(home):
+        jid = job.get('id')
+        history = sorted([e for e in executions if e.get('job_id') == jid], key=lambda e: str(e.get('claimed_at', '')))
+        latest = history[-1] if history else {}
+        receipt = next((d for d in deliveries + tombstones if d.get('execution_id') == latest.get('id')), {}) if latest else {}
+        delivery = receipt.get('status', receipt.get('terminal_status', 'unverified' if latest else 'unknown'))
+        delivery = 'pending' if delivery == 'delivering' else delivery
+        if delivery not in ('delivered', 'failed', 'unverified', 'pending', 'unknown'):
+            delivery = 'unknown'
+        if not receipt and job.get('last_delivery_error'):
+            delivery = 'unverified' if job.get('last_delivery_unverified') else 'failed'
+        next_time = epoch(job.get('next_run_at'))
+        missed = bool(job.get('enabled', True) and next_time is not None and next_time < datetime.now(timezone.utc).timestamp())
+        row = {key: job.get(key) for key in ('id', 'name', 'state', 'schedule', 'schedule_display', 'timezone', 'next_run_at', 'last_run_at', 'deliver')}
+        if not row['schedule_display']:
+            schedule = row['schedule']
+            row['schedule_display'] = next((schedule[k] for k in ('display', 'value', 'expr', 'run_at') if schedule.get(k)), '') if isinstance(schedule, dict) else schedule
+        row['state'] = row['state'] or ('scheduled' if job.get('enabled', True) else 'paused')
+        pin = job.get('model')
+        row.update(enabled=job.get('enabled', True), missed=missed, missed_runs=1 if missed else 0,
+                   last_successful_execution_at=next((e.get('finished_at') for e in reversed(history) if e.get('status') == 'completed'), None),
+                   execution_status=latest.get('status', 'unknown'), delivery_status=delivery,
+                   last_delivery_error=redact(receipt.get('error') or job.get('last_delivery_error')), effective_model=dict(provider=job.get('provider') or '', model=pin, base_url=job.get('base_url') or '') if pin else configured, model_source='job_pin' if pin else 'bot_default')
+        rows.append(row)
+    markers = {}
+    for marker in ('ticker_heartbeat', 'ticker_last_success'):
+        markers[marker] = b._trusted_read_text(home / 'cron' / marker)
+    return dict(bot=name, jobs=rows, observed_at=now(), **markers)
+
+
+def get_job_delivery(bot: str, job_id: str) -> dict:
+    """Read the latest execution and delivery disposition for a job."""
+    result = list_bot_jobs(bot)
+    row = next((row for row in result['jobs'] if row['id'] == job_id), None)
+    return dict(bot=bot, job=row, observed_at=result['observed_at'], **({} if row else {'code': 'job_not_found'}))

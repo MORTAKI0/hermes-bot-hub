@@ -14,9 +14,15 @@ class SQLiteReadTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(prefix='hermes-readonly-')
         self.root = Path(self.temp.name)
+        base_patch = mock.patch.object(b, "BASE", self.root / "bridge")
+        base_patch.start()
+        self.addCleanup(base_patch.stop)
         self.old = b.PROFILES
         b.PROFILES = self.root
-        schema = Path('/home/ubuntu/.hermes/hermes-agent/hermes_state_common.py').read_text()
+        schema_path = Path('/home/ubuntu/.hermes/hermes-agent/persistence/sqlite/_schema_ddl.py')
+        if not schema_path.exists():
+            schema_path = Path('/home/ubuntu/.hermes/hermes-agent/hermes_state_common.py')
+        schema = schema_path.read_text()
         self.ddl = [re.search(r'CREATE TABLE IF NOT EXISTS '+t+r'\s*\(.*?\n\s*\);', schema, re.S).group() for t in ('sessions','messages')]
         self.db = self.profile('alpha')
         self.session('root', title='Bot Chat', hidden=1, end_reason='compression')
