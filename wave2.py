@@ -307,8 +307,10 @@ def list_incidents(bot: str = '', state: str = 'open', since_cursor: int = 0, li
     return dict(incidents=incidents, events=events, next_cursor=events[-1]['cursor'] if events else since_cursor, count=len(incidents))
 
 
-def evaluate_alerts(bots: list[str] | None = None, stale_after_seconds: int = 120) -> dict:
-    """Persist health and job transitions; healthy polling emits no events."""
+def evaluate_alerts(bots: list[str] | None = None, stale_after_seconds: int = 120, dry_run: bool = False) -> dict:
+    """Evaluate health and job transitions. Preview without advancing incident state."""
+    if type(dry_run) is not bool:
+        raise b.BridgeError('dry_run must be a boolean')
     if stale_after_seconds < 1:
         raise b.BridgeError('stale_after_seconds must be positive')
     names = bots if bots is not None else b._discovered_names()
@@ -349,4 +351,6 @@ def evaluate_alerts(bots: list[str] | None = None, stale_after_seconds: int = 12
         events = [dict(r) for r in db.execute('SELECT * FROM incident_events WHERE cursor>? ORDER BY cursor', (before,)) if allowed(r['bot'])]
         count = sum(1 for r in db.execute("SELECT bot FROM incidents WHERE state='open'") if allowed(r['bot']))
         cursor = db.execute('SELECT COALESCE(MAX(cursor),0) FROM incident_events').fetchone()[0]
+        if dry_run:
+            db.rollback()
     return dict(new_events=events, open_count=count, next_cursor=cursor, checked_at=w.now())

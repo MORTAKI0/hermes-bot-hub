@@ -42,6 +42,12 @@ Wave 6 adds saved profile controls for memory, skills, toolsets, MCP servers, an
 
 Writes default to preview and use the operate tier. Supply the revision from the corresponding read to guard against stale edits. Applied writes save private snapshots and record audit receipts. These tools work on saved profile files and perform no gateway reload.
 
+Wave 7 adds read-only `list_kanban_cards` and `get_kanban_card` with assignee policy, redaction, and bounded history. `create_kanban_card` and `update_kanban_card` require operate access and preview by default. Updates can reassign, comment, block, promote to ready, or archive using Hermes transitions. Hermes represents cancellation as `archived`, which can terminate a running worker and clean up its workspace. Multi-step updates follow native commits. If a later step fails, re-read the card before retrying.
+
+`list_bot_loops` reads saved loop state. `control_bot_loop` previews pause, resume, and stop operations and applies them through Hermes when explicitly requested. Stopped loops appear as `cleared`. Skill listings read basic YAML frontmatter without starting a Hermes subprocess.
+
+Run `python alert_pusher.py --once` on a scheduler to send newly opened and recovered incidents to `HERMES_ALERT_WEBHOOK_URL` as Discord messages or generic JSON. A healthy poll sends no incident messages. Set `HERMES_DEADMAN_URL` to ping an external monitor after a completed poll. Use `--dry-run` to preview the event count without sending requests or advancing incident state. Delivery failures appear as error codes in the JSON summary and a nonzero exit code. The incident ledger retains the events for cursor polling, but the runner does not retry failed deliveries.
+
 Reply request IDs share `operations.db` with fresh tasks. Reusing an ID with a different target or payload conflicts. Completed replies return cached receipts; uncertain replies remain `unknown` and never resend automatically. Existing transcript content cannot establish completion of a particular reply. A retargeted response is flagged `target_retargeted` while preserving the requested session ID. Operator investigation is required for uncertain outcomes.
 
 Upgrade plans are private JSON in `BASE/upgrade_plans`. The default probe reads only local git refs, with bounded subprocess calls; it never fetches, updates, runs a shell or restarts services. Cached refs do not prove current upstream state. Plans require operator approval, backups, an isolated ARM64 test and explicit manual execution. If no candidate SHA resolves, obtain a verified candidate and replan before execution. The manual channel command can move beyond a pinned SHA: compare upstream with the plan immediately before running and replan on drift. Verification reads heartbeat/version/SHA, served profiles and optional canary job receipts; stale heartbeat always yields `UNKNOWN`. A matching fresh canary is needed for `VERIFIED`; no canary task is launched by verification.
@@ -53,7 +59,7 @@ SQLite reads use read-only connections. Listings contain stored rows, and hidden
 Run the bridge test suite on the VM with existing dependencies:
 
 ```sh
-/home/ubuntu/.local/share/hermes-mcp-bridge/.venv/bin/python -m unittest -v test_bridge test_readonly_sqlite test_wave1 test_wave2 test_wave3 test_wave4 test_review_fixes test_wave5 test_wave6
+/home/ubuntu/.local/share/hermes-mcp-bridge/.venv/bin/python -m unittest -v test_bridge test_readonly_sqlite test_wave1 test_wave2 test_wave3 test_wave4 test_review_fixes test_wave5 test_wave6 test_wave7
 ```
 
 The SQLite tests read schema text from the installed Hermes source at `/home/ubuntu/.hermes/hermes-agent/persistence/sqlite/_schema_ddl.py` (falling back to the legacy `hermes_state_common.py`); all test databases and profiles are temporary. `test_hermes_synthetic.py` is an integration experiment importing Hermes internals; do not run it without separately establishing that imports cannot prepare dependencies or affect runtime state.

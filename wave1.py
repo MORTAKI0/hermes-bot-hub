@@ -113,7 +113,7 @@ def record_audit(bot='', action='', tier='read', revision='', before_hash='', af
         os.close(fd)
 
 
-def govern(tier):
+def govern(tier, *, scoped=False):
     def decorate(func):
         signature = inspect.signature(func)
         def bot_argument(args, kwargs):
@@ -123,7 +123,8 @@ def govern(tier):
             return bot.strip().lower() if isinstance(bot, str) else bot
         def check(args, kwargs):
             bot = bot_argument(args, kwargs)
-            authorize(bot, tier)
+            if not scoped:
+                authorize(bot, tier)
             return bot
         def failure(args, kwargs, exc):
             if tier != 'read':

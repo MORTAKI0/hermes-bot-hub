@@ -31,6 +31,7 @@ import httpx
 from mcp.server.fastmcp import FastMCP
 
 HOME = Path.home()
+KANBAN_DB = HOME / ".hermes" / "kanban.db"
 PROFILES = HOME / ".hermes" / "profiles"
 BASE = HOME / ".local" / "share" / "hermes-mcp-bridge"
 GATEWAY_STATE = HOME / ".hermes" / "gateway_state.json"
@@ -46,6 +47,8 @@ import wave5
 wave5.b = sys.modules[__name__]
 import wave6
 wave6.b = sys.modules[__name__]
+import wave7
+wave7.b = sys.modules[__name__]
 wave4.b = sys.modules[__name__]
 wave3.b = sys.modules[__name__]
 wave2.b = sys.modules[__name__]
@@ -1602,6 +1605,15 @@ for _tool_name, _tier in (
     ('set_bot_auxiliary_model', 'operate'),
 ):
     globals()[_tool_name] = mcp.tool()(_govern(_tier)(getattr(wave6, _tool_name)))
+
+for _tool_name, _tier in (
+    ('list_kanban_cards', 'read'), ('get_kanban_card', 'read'),
+    ('create_kanban_card', 'operate'), ('update_kanban_card', 'operate'),
+    ('list_bot_loops', 'read'), ('control_bot_loop', 'operate'),
+):
+    globals()[_tool_name] = mcp.tool()(
+        _govern(_tier, scoped=_tool_name.endswith(('_card', '_cards')))(getattr(wave7, _tool_name))
+    )
 
 if __name__ == "__main__":
     if len(sys.argv) == 2 and sys.argv[1] == "--check":

@@ -145,13 +145,22 @@ def skill_metadata(content):
     lines = content.splitlines()
     if lines and lines[0] == '---' and '---' in lines[1:]:
         end = lines.index('---', 1)
-        try:
-            fields = w.parse_config('\n'.join(lines[1:end]))
-        except (ValueError, OSError):
-            fields = {}
-        if isinstance(fields, dict):
-            metadata = {key: w.redact(fields[key]) for key in ('name', 'description')
-                        if isinstance(fields.get(key), str)}
+        field = None
+        fields = {}
+        for line in lines[1:end]:
+            match = re.fullmatch(r'(name|description):[ \t]*(.*)', line)
+            if match:
+                field, value = match.groups()
+                fields[field] = [] if re.fullmatch(r'[|>][+-]?', value.strip()) else [value]
+            elif field and line.startswith((' ', '\t')):
+                fields[field].append(line.strip())
+            elif line.strip():
+                field = None
+        for field, parts in fields.items():
+            value = ' '.join(' '.join(parts).split())
+            if len(value) >= 2 and value[0] in ('"', "'") and value[-1] == value[0]:
+                value = value[1:-1].strip()
+            metadata[field] = w.redact(value)
         lines = lines[end + 1:]
     heading = next((line.lstrip('# ').strip() for line in lines if re.match(r'^#{1,6}\s', line)), None)
     if heading and 'name' not in metadata:
