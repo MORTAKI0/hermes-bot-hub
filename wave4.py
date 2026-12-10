@@ -91,7 +91,7 @@ async def send_to_conversation(bot: str, session_id: str, message: str, request_
     if strict_model_lock:
         payload['require_model_lock'] = True
     try:
-        data = await v.api(bot, 'POST', '/api/sessions/' + quote(sid, safe='') + '/chat', payload=payload, request_id=request_id)
+        data = await v.api(bot, 'POST', '/api/sessions/' + quote(sid, safe='') + '/chat', payload=payload, request_id=request_id, timeout=b.CHAT_TIMEOUT_SECONDS)
         if data.get('session_id') and data['session_id'] != sid:
             result = v.save(bot, request_id, status='unknown', error='target_retargeted')
             result['code'] = 'target_retargeted'

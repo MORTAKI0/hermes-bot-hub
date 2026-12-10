@@ -67,6 +67,7 @@ ENV_KEY_LINE = re.compile(r"^[ \t]*(?:export[ \t]+)?API_SERVER_KEY[ \t]*=(.*)$")
 MIN_KEY_LENGTH = 16  # Hermes api_server startup guard: has_usable_secret(min_length=16).
 
 BOT_CHAT_TITLE = "Bot Chat"
+CHAT_TIMEOUT_SECONDS = 120.0
 MAX_MESSAGE_CHARS = 8000
 MAX_TOTAL_MESSAGE_CHARS = 60000
 MAX_PREVIEW_CHARS = 500

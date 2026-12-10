@@ -93,7 +93,7 @@ async def reconcile(row):
             return save(bot, row['request_id'], **project(data))
     elif row['mode'] == 'session_lock' and row['session_id']:
         data = await api(bot, 'GET', '/api/sessions/' + quote(row['session_id'], safe='') + '/messages')
-        messages = data.get('messages', [])
+        messages = data.get('data') if isinstance(data.get('data'), list) else data.get('messages', [])
         # Only a persisted assistant turn proves completion; an empty transcript is ambiguous.
         final = next((m for m in reversed(messages) if m.get('role') == 'assistant' and m.get('content')), None)
         if final and not data.get('error'):
@@ -109,6 +109,7 @@ async def ask_bot(bot: str, message: str, request_id: str = '', session_id: str 
         raise b.BridgeError('Message must contain 1-12000 characters')
     if not isinstance(session_id, str):
         raise b.BridgeError('Invalid session_id')
+    session_id = session_id.strip()
     if session_id:
         return await b.wave4.send_to_conversation(bot, session_id, message, request_id, provider, model, strict_model_lock)
     if request_id and (not isinstance(request_id, str) or len(request_id) > 255 or any(ord(c) < 33 or ord(c) > 126 for c in request_id)):
@@ -138,13 +139,13 @@ async def ask_bot(bot: str, message: str, request_id: str = '', session_id: str 
     try:
         if strict_model_lock:
             created = await api(bot, 'POST', '/api/sessions', payload=dict(title='Bridge task ' + request_id[:64], source='api_server'))
-            sid = created.get('session_id') or created.get('id')
+            sid = created.get('session_id') or created.get('id') or (created.get('session') or {}).get('id')
             if not sid:
                 w.record_audit(bot, 'ask_bot', 'operate', outcome='unknown', error=short(created.get('error')))
                 return save(bot, request_id, status='unknown', error=short(created.get('error', 'Session creation unconfirmed')))
             save(bot, request_id, session_id=sid, status='running')
             data = await api(bot, 'POST', '/api/sessions/' + quote(sid, safe='') + '/chat',
-                             payload=dict(message=message, provider=provider, model=model, require_model_lock=True))
+                             payload=dict(message=message, provider=provider, model=model, require_model_lock=True), timeout=b.CHAT_TIMEOUT_SECONDS)
             if not data.get('error') and ('response' in data or 'result' in data or 'message' in data):
                 data = dict(data, status='completed')
         else:
@@ -277,7 +278,7 @@ def evaluate_alerts(bots: list[str] | None = None, stale_after_seconds: int = 12
                 markers = [r for r in native if str(r.get('job_id')) == jid and r.get('state') != 'resolved']
                 delivery_markers = [r for r in markers if 'delivery' in r.get('failure_type', '') or 'missed' in r.get('failure_type', '')]
                 delivery = job.get('delivery_status')
-                failed = delivery == 'failed' or job.get('missed_runs', 0) > 0 or bool(delivery_markers)
+                failed = delivery == 'failed' or bool(job.get('missed')) or job.get('missed_runs', 0) > 0 or bool(delivery_markers)
                 if delivery == 'delivered' or failed:
                     transition(db, bot, 'job_delivery', bot + ':delivery:' + jid, delivery == 'delivered',
                                job.get('last_delivery_error') or (delivery_markers[0].get('error') if delivery_markers else 'Missed or failed delivery'),

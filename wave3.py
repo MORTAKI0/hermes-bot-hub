@@ -10,6 +10,18 @@ import wave2 as v
 b = None
 
 
+YAML_DUMP_CODE = """
+import json, sys
+sys.dont_write_bytecode = True
+import hermes_yaml as yaml
+print(json.dumps({'content': yaml.safe_dump(json.load(sys.stdin)['data'], sort_keys=False)}))
+"""
+
+
+def dump_yaml(data):
+    return b._run_hermes(YAML_DUMP_CODE, {'data': data})['content']
+
+
 def destination_allowed(bot, destination):
     if not isinstance(destination, str) or not destination.strip():
         raise b.BridgeError('Destination must be a nonempty string')
@@ -274,7 +286,7 @@ def create_bot_from_template(template: str, bot_id: str, title: str = '', provid
     b._validate_profile_fields(result['title'], result['description'], result['soul'], None, title_required=True)
     if dry_run:
         return result
-    created = b.create_bot(bot_id, result['title'], result['description'], result['soul'])
+    created = b.create_bot.__wrapped__(bot_id, result['title'], result['description'], result['soul'])
     if not created.get('created'):
         return dict(result, code='creation_uncertain', creation=created)
     _, home = b._profile_home(bot_id)
@@ -283,14 +295,14 @@ def create_bot_from_template(template: str, bot_id: str, title: str = '', provid
         b._atomic_write_text(home / 'gateway.parked', 'Template draft\n', 0o600)
         config = b._yaml_load(home / 'config.yaml')
         config['enabled_toolsets'] = tools
-        b._atomic_write_text(home / 'config.yaml', json.dumps(config, indent=2) + '\n', 0o600)
+        b._atomic_write_text(home / 'config.yaml', dump_yaml(config), 0o600)
     if provider:
-        selected = b.set_bot_model(bot_id, provider, model, dry_run=False)
+        selected = w.set_bot_model(bot_id, provider, model, dry_run=False)
         if not selected.get('applied'):
             return audit(bot_id, 'create_bot_from_template', dict(result, code='model_configuration_failed', draft_parked=True), 'admin')
     if enabled:
         with b._profile_write_lock(home):
-            (home / 'gateway.parked').unlink()
+            (home / 'gateway.parked').unlink(missing_ok=True)
     return audit(bot_id, 'create_bot_from_template', dict(result, applied=True, staged_schedule=dict(schedule=schedule, timezone=timezone, deliver=destination) if schedule else None), 'admin')
 
 
@@ -309,10 +321,14 @@ def preview_bot_update(bot: str, title: str | None = None, description: str | No
 def activity(bot, home):
     state = w.gateway_state()
     operations = []
+    note = {}
     if (b.BASE / 'operations.db').exists():
-        with b._read_sqlite(b.BASE / 'operations.db') as db:
-            operations = [dict(r) for r in db.execute("SELECT request_id,run_id,status FROM operations WHERE bot=? AND status NOT IN ('completed','failed','cancelled')", (bot,))]
-    return dict(gateway_state=w.redact(state), in_flight=operations, enabled_jobs=[j.get('id') for j in w.jobs_raw(home) if j.get('enabled', True)])
+        try:
+            with b._read_sqlite(b.BASE / 'operations.db') as db:
+                operations = [dict(r) for r in db.execute("SELECT request_id,run_id,status FROM operations WHERE bot=? AND status NOT IN ('completed','failed','cancelled')", (bot,))]
+        except b.BridgeError:
+            note['activity_note'] = 'In-flight operations could not be verified'
+    return dict(**note, gateway_state=w.redact(state), in_flight=operations, enabled_jobs=[j.get('id') for j in w.jobs_raw(home) if j.get('enabled', True)])
 
 
 def lifecycle(bot, action, reason, dry_run):
@@ -330,9 +346,13 @@ def lifecycle(bot, action, reason, dry_run):
             b._atomic_write_text(marker, json.dumps(dict(reason=reason, at=w.now())) + '\n', 0o600)
         if action == 'archive':
             meta = b._yaml_load(home / 'profile.yaml')
-            ui = meta.setdefault('ui_meta', {}).setdefault('hermes-bots', {})
+            if not isinstance(meta.get('ui_meta'), dict):
+                meta['ui_meta'] = {}
+            if not isinstance(meta['ui_meta'].get('hermes-bots'), dict):
+                meta['ui_meta']['hermes-bots'] = {}
+            ui = meta['ui_meta']['hermes-bots']
             ui.update(archived=True, archived_at=w.now(), archived_reason=reason)
-            b._atomic_write_text(home / 'profile.yaml', json.dumps(meta, indent=2) + '\n', 0o600)
+            b._atomic_write_text(home / 'profile.yaml', dump_yaml(meta), 0o600)
     return audit(bot, action + '_bot', dict(result, applied=True, previous_revision=previous, revision=w.profile_revision(home)), 'admin' if action == 'archive' else 'operate')
 
 

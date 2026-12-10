@@ -137,7 +137,7 @@ class Wave3Tests(Wave1Tests):
             self.assertFalse((b.PROFILES / name).exists())
             self.assertFalse(preview['clones_credentials'])
             self.assertFalse(preview['clones_sessions'])
-            with mock.patch.object(b, 'create_bot', side_effect=create):
+            with mock.patch.object(b.create_bot, '__wrapped__', side_effect=create):
                 result = b.create_bot_from_template(name, name, provider='new', model='m1', allowed_toolsets=['web'], schedule='daily', dry_run=False)
             home = b.PROFILES / name
             self.assertTrue(result['applied'])
@@ -213,7 +213,7 @@ class Wave3Tests(Wave1Tests):
         def create(name, *args):
             self.profile(name)
             return dict(created=True)
-        with mock.patch.object(b, 'create_bot', side_effect=create), mock.patch.object(b, 'set_bot_model', side_effect=b.BridgeError('validation failed')):
+        with mock.patch.object(b.create_bot, '__wrapped__', side_effect=create), mock.patch.object(w, 'set_bot_model', side_effect=b.BridgeError('validation failed')):
             with self.assertRaises(b.BridgeError):
                 b.create_bot_from_template('mail-radar', 'draft', provider='new', model='m1', enabled=True, dry_run=False)
         self.assertTrue((b.PROFILES / 'draft' / 'gateway.parked').exists())

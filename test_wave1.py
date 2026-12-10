@@ -50,15 +50,26 @@ class Wave1Tests(unittest.TestCase):
         return home
 
     def load(self, path):
-        return json.loads(path.read_text()) if path.exists() else {}
+        if not path.exists():
+            return {}
+        try:
+            return json.loads(path.read_text())
+        except ValueError:
+            return self.yaml_native({'content': path.read_text()})
+
+    def yaml_native(self, payload):
+        code = "import json,sys; import hermes_yaml as y; p=json.load(sys.stdin); print(json.dumps({'content': y.safe_dump(p['data'], sort_keys=False)} if 'data' in p else y.safe_load(p['content'])))"
+        return json.loads(subprocess.check_output([str(b.HERMES_PYTHON), '-B', '-c', code], input=json.dumps(payload).encode(), cwd=b.HERMES_AGENT))
 
     def native(self, code, payload=None, **kwargs):
+        if payload and set(payload) == {'data'}:
+            return self.yaml_native(payload)
         if code == w.MODEL_CODE:
-            cfg = json.loads(payload['content'])
+            cfg = self.yaml_native({'content': payload['content']})
             cfg['model'] = dict(provider=payload['provider'], default=payload['model'], base_url=payload['base_url'])
-            return {'content': json.dumps(cfg)}
+            return self.yaml_native({'data': cfg})
         if payload and set(payload) == {'content'}:
-            return json.loads(payload['content'])
+            return self.yaml_native({'content': payload['content']})
         if code == b.UPDATE_PROFILE_CODE:
             home = Path(payload['profile_path'])
             if payload.get('soul') is not None:

@@ -70,7 +70,7 @@ def authorize(bot='', tier='read'):
         return
     if bot and bot not in p['allowed_bots']:
         raise b.BridgeError('Policy denies access to this bot')
-    if not bot and any(tier in scope(p, 'allowed_tiers', name, []) for name in p['allowed_bots']):
+    if not bot and tier == 'read' and any(tier in scope(p, 'allowed_tiers', name, []) for name in p['allowed_bots']):
         return
     tiers = scope(p, 'allowed_tiers', bot, [])
     if not isinstance(tiers, list) or tier not in tiers:
@@ -346,7 +346,7 @@ def get_audit_log(bot: str = '', limit: int = 50) -> dict:
             continue
         if bot and row.get('bot') != bot:
             continue
-        if p and row.get('bot') not in p['allowed_bots']:
+        if p and row.get('bot') not in p['allowed_bots'] and not (not bot and row.get('bot') == '' and 'read' in scope(p, 'allowed_tiers', '', [])):
             continue
         if p:
             try:
@@ -429,7 +429,7 @@ def get_gateway_health(stale_after_seconds: int = 120) -> dict:
     age = datetime.now(timezone.utc).timestamp() - stamp if stamp is not None else None
     pid = state.get('pid')
     alive = isinstance(pid, int) and pid > 0 and Path('/proc', str(pid)).is_dir()
-    fresh = age is not None and 0 <= age <= stale_after_seconds
+    fresh = age is not None and -5 <= age <= stale_after_seconds
     channel = state.get('update_channel')
     config_path = b.HOME / '.hermes' / 'config.yaml'
     if channel is None and config_path.is_file():
@@ -443,7 +443,7 @@ def get_gateway_health(stale_after_seconds: int = 120) -> dict:
         except (b.BridgeError, OSError, ValueError):
             pass
     def visible(names):
-        if not isinstance(names, list):
+        if not isinstance(names, (list, dict)):
             return []
         result = []
         for name in names:
@@ -471,7 +471,8 @@ def get_bot_status(bot: str, stale_after_seconds: int = 120) -> dict:
         auth = 'unknown'
     state = gateway_state()
     served = name in state['served_profiles'] if isinstance(state.get('served_profiles'), list) else None
-    parked = name in (state.get('parked_profiles') or [])
+    parked_names = state.get('parked_profiles')
+    parked = (isinstance(parked_names, (list, dict)) and name in parked_names) or (home / 'gateway.parked').exists()
     try:
         configured = route(home)
     except b.BridgeError:
@@ -512,17 +513,20 @@ def list_bot_jobs(bot: str) -> dict:
         delivery = 'pending' if delivery == 'delivering' else delivery
         if delivery not in ('delivered', 'failed', 'unverified', 'pending', 'unknown'):
             delivery = 'unknown'
+        if not receipt and job.get('last_delivery_error'):
+            delivery = 'unverified' if job.get('last_delivery_unverified') else 'failed'
         next_time = epoch(job.get('next_run_at'))
+        missed = bool(job.get('enabled', True) and next_time is not None and next_time < datetime.now(timezone.utc).timestamp())
         row = {key: job.get(key) for key in ('id', 'name', 'state', 'schedule', 'schedule_display', 'timezone', 'next_run_at', 'last_run_at', 'deliver')}
         if not row['schedule_display']:
             schedule = row['schedule']
             row['schedule_display'] = next((schedule[k] for k in ('display', 'value', 'expr', 'run_at') if schedule.get(k)), '') if isinstance(schedule, dict) else schedule
         row['state'] = row['state'] or ('scheduled' if job.get('enabled', True) else 'paused')
         pin = job.get('model')
-        row.update(enabled=job.get('enabled', True), missed=bool(job.get('enabled', True) and next_time is not None and next_time < datetime.now(timezone.utc).timestamp()),
+        row.update(enabled=job.get('enabled', True), missed=missed, missed_runs=1 if missed else 0,
                    last_successful_execution_at=next((e.get('finished_at') for e in reversed(history) if e.get('status') == 'completed'), None),
                    execution_status=latest.get('status', 'unknown'), delivery_status=delivery,
-                   last_delivery_error=redact(receipt.get('error')), effective_model=dict(provider=job.get('provider') or '', model=pin, base_url=job.get('base_url') or '') if pin else configured, model_source='job_pin' if pin else 'bot_default')
+                   last_delivery_error=redact(receipt.get('error') or job.get('last_delivery_error')), effective_model=dict(provider=job.get('provider') or '', model=pin, base_url=job.get('base_url') or '') if pin else configured, model_source='job_pin' if pin else 'bot_default')
         rows.append(row)
     markers = {}
     for marker in ('ticker_heartbeat', 'ticker_last_success'):
