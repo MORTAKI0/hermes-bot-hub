@@ -42,6 +42,8 @@ import wave1
 import wave2
 import wave3
 import wave4
+import wave5
+wave5.b = sys.modules[__name__]
 wave4.b = sys.modules[__name__]
 wave3.b = sys.modules[__name__]
 wave2.b = sys.modules[__name__]
@@ -266,24 +268,25 @@ def _atomic_install_key(home, key):
         raise
 
 
-def _provision_key(name, home):
+def _provision_key(name, home, *, require_missing=False):
     """Return a usable API_SERVER_KEY, generating one atomically if absent.
 
     Existing keys and every other .env line are preserved. Concurrent bridge processes
     serialize on the profile directory, and each re-reads after locking, so a key is
     generated once and never duplicated. The value is never logged or included in errors.
+    With require_missing, reject empty assignments and return None for an existing usable key.
     """
     dir_fd = os.open(home, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0))
     try:
         fcntl.flock(dir_fd, fcntl.LOCK_EX)
         value = _existing_key(home)
-        if value is not None and value != "":
+        if value is not None and (value != "" or require_missing):
             if not _usable_key(value):
                 raise BridgeError(
                     f"{ENV_NAME} has an API_SERVER_KEY that Hermes will reject (too short or a "
                     "placeholder). The bridge does not overwrite an existing key. Replace it with "
                     "a strong secret, then retry.")
-            return value
+            return None if require_missing else value
         key = secrets.token_urlsafe(32)
         _atomic_install_key(home, key)
         installed = _existing_key(home)
@@ -1582,6 +1585,11 @@ for _tool_name, _tier in (
     ('get_alert_delivery_readiness', 'read'),
 ):
     globals()[_tool_name] = mcp.tool()(_govern(_tier)(getattr(wave4, _tool_name)))
+
+for _tool_name, _tier in (
+    ('get_fleet_overview', 'read'), ('provision_bot_api_key', 'admin'), ('get_bot_usage', 'read'),
+):
+    globals()[_tool_name] = mcp.tool()(_govern(_tier)(getattr(wave5, _tool_name)))
 
 if __name__ == "__main__":
     if len(sys.argv) == 2 and sys.argv[1] == "--check":

@@ -1,4 +1,5 @@
 """Durable fresh task dispatch, run controls and incident transitions."""
+import asyncio
 from contextlib import contextmanager
 import hashlib
 import json
@@ -11,6 +12,7 @@ import wave1 as w
 
 b = None
 TERMINAL = {'completed', 'failed', 'cancelled'}
+POLL_INTERVAL_SECONDS = 0.5
 
 
 @contextmanager
@@ -108,9 +110,52 @@ async def reconcile(row):
     return save(bot, row['request_id'], status='unknown')
 
 
+async def wait_for_run(result, wait_seconds):
+    loop = asyncio.get_running_loop()
+    start = loop.time()
+    deadline = start + wait_seconds
+    bot, request_id = result['bot'], result['request_id']
+    path = '/v1/runs/' + quote(result['run_id'], safe='')
+    while (remaining := deadline - loop.time()) > 0:
+        try:
+            data = await asyncio.wait_for(api(bot, 'GET', path, timeout=remaining), timeout=remaining)
+        except asyncio.TimeoutError:
+            break
+        except (b.BridgeError, OSError):
+            # Read failures leave the last confirmed run state intact.
+            data = {}
+        fields = project(data)
+        if fields['status'] in TERMINAL | {'pending', 'running'}:
+            for field in ('actual_provider', 'actual_model', 'model_lock'):
+                if not fields[field]:
+                    fields.pop(field)
+            if fields['status'] in TERMINAL:
+                result = save(bot, request_id, **fields)
+                return dict(result, waited_seconds=round(loop.time() - start, 3))
+            fields['result'] = json.loads(fields['result'])
+            result = dict(result, **fields)
+        await asyncio.sleep(max(0, min(POLL_INTERVAL_SECONDS, deadline - loop.time())))
+
+    # Another tool may have reconciled or stopped this run while we were polling.
+    with database('operations') as db:
+        row = db.execute('SELECT * FROM operations WHERE bot=? AND request_id=?', (bot, request_id)).fetchone()
+    waited = dict(waited_seconds=round(loop.time() - start, 3))
+    if row['status'] in TERMINAL:
+        return dict(receipt(row), **waited)
+    return dict(result, status='running', timed_out_waiting=True, reconcile_required=False, **waited)
+
+
+def can_wait(result, seconds):
+    return (seconds and result['mode'] == 'runs' and result['run_id']
+            and result['status'] in ('pending', 'running'))
+
+
 async def ask_bot(bot: str, message: str, request_id: str = '', session_id: str = '',
-                  provider: str = '', model: str = '', strict_model_lock: bool = False) -> dict:
-    """Start one fresh task; retry only reconciles an existing durable operation."""
+                  provider: str = '', model: str = '', strict_model_lock: bool = False,
+                  wait_seconds: int = 0) -> dict:
+    """Start a fresh task, optionally waiting up to 45 seconds for its run result."""
+    if type(wait_seconds) is not int or not 0 <= wait_seconds <= 45:
+        raise b.BridgeError('wait_seconds must be an integer between 0 and 45')
     bot, home = b._profile_home(bot)
     if not isinstance(message, str) or not message.strip() or len(message) > 12000:
         raise b.BridgeError('Message must contain 1-12000 characters')
@@ -141,6 +186,8 @@ async def ask_bot(bot: str, message: str, request_id: str = '', session_id: str 
                        (bot, request_id, digest, 'session_lock' if strict_model_lock else 'runs', '', '', provider, model,
                         '', '', '', 'pending', None, '', stamp, stamp))
     if row:
+        if can_wait(row, wait_seconds):
+            return dict(await wait_for_run(receipt(row), wait_seconds), replayed=True)
         result = receipt(row) if row['status'] in TERMINAL else await reconcile(row)
         return dict(result, replayed=True)
     try:
@@ -168,6 +215,8 @@ async def ask_bot(bot: str, message: str, request_id: str = '', session_id: str 
         result = save(bot, request_id, **fields)
     except Exception as exc:
         result = save(bot, request_id, status='unknown', error=short(exc))
+    if can_wait(result, wait_seconds):
+        result = await wait_for_run(result, wait_seconds)
     w.record_audit(bot, 'ask_bot', 'operate', outcome=result['status'], error=result.get('error', ''))
     result['audit'] = dict(action='ask_bot', outcome=result['status'], request_id=request_id)
     return result

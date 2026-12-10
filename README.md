@@ -28,6 +28,12 @@ Templates (`mail-radar`, `t3-work-coach`, `release-watcher`) create isolated pro
 
 Wave 4 adds `send_to_conversation` and `set_session_model` (`operate`), `plan_hermes_upgrade` (`admin`), and `verify_hermes_upgrade` / `get_alert_delivery_readiness` (`read`). Existing-session replies (including `ask_bot` with `session_id`) require a readable local row with `source=api_server`, visible/unarchived flags, and a title other than `Bot Chat`. Foreign or unverifiable sessions fail closed before HTTP. Session model changes default to preview and require both provider and model; sends support optional `strict_model_lock=True`. All dispatch uses existing profile keys and model policy. The gateway must support the session chat/model endpoints and lock fields; local tests use mocks and do not establish live lock support.
 
+Wave 5 adds bounded waiting to fresh, unlocked `ask_bot` runs. Set `wait_seconds` from 1 to 45 to receive a terminal result in the same call when available. If the wait expires, use the returned run ID with `get_bot_run` or reuse the request ID to reconcile. Waiting defaults to 0 and does not change request identity.
+
+- `get_fleet_overview` (`read`) summarizes gateway health, visible bot status, jobs, delivery failures, and open incidents.
+- `provision_bot_api_key` (`admin`) previews by default. Apply creates a missing key with 0600 permissions and returns a credential status. A served profile may require a gateway reload or profile refresh.
+- `get_bot_usage` (`read`) reports cron and session token counts for a 1–90 day window, with cron breakdowns by model and job. Session counts use session start time. Cron, session, and daily gateway counts are separate sources and may overlap.
+
 Reply request IDs share `operations.db` with fresh tasks. Reusing an ID with a different target or payload conflicts. Completed replies return cached receipts; uncertain replies remain `unknown` and never resend automatically. Existing transcript content cannot establish completion of a particular reply. A retargeted response is flagged `target_retargeted` while preserving the requested session ID. Operator investigation is required for uncertain outcomes.
 
 Upgrade plans are private JSON in `BASE/upgrade_plans`. The default probe reads only local git refs, with bounded subprocess calls; it never fetches, updates, runs a shell or restarts services. Cached refs do not prove current upstream state. Plans require operator approval, backups, an isolated ARM64 test and explicit manual execution. If no candidate SHA resolves, obtain a verified candidate and replan before execution. The manual channel command can move beyond a pinned SHA: compare upstream with the plan immediately before running and replan on drift. Verification reads heartbeat/version/SHA, served profiles and optional canary job receipts; stale heartbeat always yields `UNKNOWN`. A matching fresh canary is needed for `VERIFIED`; no canary task is launched by verification.
@@ -36,10 +42,10 @@ Alert readiness reports `hermes-tunnel` stdio request/response polling, not unpr
 
 SQLite reads use read-only connections. Listings contain stored rows, and hidden Bot Chat rows are candidates rather than verified canonical ownership. Pages can shift during concurrent changes. Reads return raw active rows; compression copies can repeat, display deduplication and compacted history are unsupported, and ambiguous lineage fails closed. SQLite schema and WAL availability affect reads.
 
-Run focused synthetic tests on the VM with existing dependencies:
+Run the bridge test suite on the VM with existing dependencies:
 
 ```sh
-/home/ubuntu/.local/share/hermes-mcp-bridge/.venv/bin/python -m unittest -v test_bridge test_readonly_sqlite test_wave1 test_wave2 test_wave3 test_wave4
+/home/ubuntu/.local/share/hermes-mcp-bridge/.venv/bin/python -m unittest -v test_bridge test_readonly_sqlite test_wave1 test_wave2 test_wave3 test_wave4 test_review_fixes test_wave5
 ```
 
 The SQLite tests read schema text from the installed Hermes source at `/home/ubuntu/.hermes/hermes-agent/persistence/sqlite/_schema_ddl.py` (falling back to the legacy `hermes_state_common.py`); all test databases and profiles are temporary. `test_hermes_synthetic.py` is an integration experiment importing Hermes internals; do not run it without separately establishing that imports cannot prepare dependencies or affect runtime state.
