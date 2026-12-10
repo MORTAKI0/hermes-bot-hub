@@ -2,9 +2,9 @@
 
 Hermes Bot Hub is a private MCP bridge connecting ChatGPT → MCP bridge → Hermes on the host. It discovers local bot profiles, reads conversations directly from profile SQLite databases, and queries existing runs through the Hermes gateway. The bridge trusts locally owned profiles by default; an optional local policy restricts access.
 
-The original tools remain available. Wave 1 adds `get_audit_log`, `list_bot_models`, `set_bot_model`, `rollback_bot_profile`, `get_gateway_health`, `list_bot_jobs`, and `get_job_delivery`. `get_bot_status` now includes PID and heartbeat evidence. All API GETs require an existing usable profile key and never provision `.env`. Both sending tools remain blocked because installed Hermes admission can retarget a requested session.
+The original tools remain available. Wave 1 adds `get_audit_log`, `list_bot_models`, `set_bot_model`, `rollback_bot_profile`, `get_gateway_health`, `list_bot_jobs`, and `get_job_delivery`. `get_bot_status` now includes PID and heartbeat evidence. All API GETs require an existing usable profile key and never provision `.env`. Wave 2 enables fresh `ask_bot` tasks, with durable request IDs and optional strict model lock. Existing-session sends remain blocked. Wave 2 adds `stop_bot_run`, `approve_bot_run`, `evaluate_alerts`, and `list_incidents`. Dispatch and run control use existing keys only; missing keys return `api_key_missing`. `operations.db` preserves retries without duplicate sends; `incidents.db` preserves health and delivery transitions across restarts. Reuse the same request ID and payload to reconcile uncertain dispatches.
 
-Policy lives at `BASE/policy.json` (or `HERMES_BRIDGE_POLICY`; tests can override `bridge.POLICY_PATH`). Without a file, responses report `policy_active: false`. With a file, `allowed_bots` and explicit tiers restrict every tool. Tiers are independent permissions: `read` for discovery, profiles, conversations, runs, health, models, jobs and audit; `operate` for model changes/rollback and blocked send tools; `admin` for create/update. `allowed_tiers` and `allowed_models` can be lists or maps keyed by bot ID, with an optional `"*"` default. An optional `bots` map provides per-bot overrides. Missing tiers/models deny that operation. Invalid policy fails closed.
+Policy lives at `BASE/policy.json` (or `HERMES_BRIDGE_POLICY`; tests can override `bridge.POLICY_PATH`). Without a file, responses report `policy_active: false`. With a file, `allowed_bots` and explicit tiers restrict every tool. Tiers are independent permissions: `read` for discovery, profiles, conversations, runs, health, models, jobs and audit; `operate` for model changes/rollback, fresh task dispatch, run stop/approval and blocked existing-session sends; `admin` for create/update. `allowed_tiers` and `allowed_models` can be lists or maps keyed by bot ID, with an optional `"*"` default. An optional `bots` map provides per-bot overrides. Missing tiers/models deny that operation. Invalid policy fails closed.
 
 ```json
 {
@@ -23,7 +23,7 @@ SQLite reads use read-only connections. Listings contain stored rows, and hidden
 Run focused synthetic tests on the VM with existing dependencies:
 
 ```sh
-/home/ubuntu/.local/share/hermes-mcp-bridge/.venv/bin/python -m unittest -v test_bridge test_readonly_sqlite test_wave1
+/home/ubuntu/.local/share/hermes-mcp-bridge/.venv/bin/python -m unittest -v test_bridge test_readonly_sqlite test_wave1 test_wave2
 ```
 
 The SQLite tests read schema text from the installed Hermes source at `/home/ubuntu/.hermes/hermes-agent/persistence/sqlite/_schema_ddl.py` (falling back to the legacy `hermes_state_common.py`); all test databases and profiles are temporary. `test_hermes_synthetic.py` is an integration experiment importing Hermes internals; do not run it without separately establishing that imports cannot prepare dependencies or affect runtime state.

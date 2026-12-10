@@ -39,6 +39,8 @@ API = "http://127.0.0.1:8642"
 mcp = FastMCP("Hermes Bot Hub")
 POLICY_PATH = None
 import wave1
+import wave2
+wave2.b = sys.modules[__name__]
 wave1.b = sys.modules[__name__]
 _govern = wave1.govern
 _profile_revision = wave1.profile_revision
@@ -367,13 +369,13 @@ def _decode_response(response):
     return payload if isinstance(payload, dict) else {"data": payload}
 
 
-async def _api(bot, method, path, params=None, payload=None, request_id="", timeout=20.0):
+async def _api(bot, method, path, params=None, payload=None, request_id="", timeout=20.0, existing_only=False):
     """Call the profile-scoped Hermes API. Returns a JSON dict; HTTP failures are returned."""
-    if method.upper() == "GET":
+    if method.upper() == "GET" or existing_only:
         _, home = _profile_home(bot)
         key = _existing_key(home)
         if not _usable_key(key):
-            return {"error": "A usable existing API key is required", "code": "credential_unavailable"}
+            return {"error": "A usable existing API key is required", "code": "api_key_missing" if existing_only else "credential_unavailable"}
     else:
         key = api_key(bot)
     headers = {"Authorization": f"Bearer {key}"}
@@ -973,42 +975,6 @@ async def read_conversation(
 
 @mcp.tool()
 @_govern("operate")
-async def ask_bot(
-    bot: str,
-    message: str,
-    request_id: str = "",
-    session_id: str = "",
-) -> dict:
-    """Return a blocked result without starting a task.
-
-    Sending is currently blocked: canonical discovery can mutate session metadata, and
-    installed Hermes admission may retarget the requested conversation. No run is started.
-    """
-    if not isinstance(message, str) or not message.strip() or len(message) > 12000:
-        raise BridgeError("Message must contain 1-12000 characters")
-
-    if request_id:
-        if not isinstance(request_id, str) or not 1 <= len(request_id) <= 255 \
-                or any(ord(ch) < 33 or ord(ch) > 126 for ch in request_id):
-            raise BridgeError("request_id must be 1-255 visible ASCII characters")
-    else:
-        request_id = f"hermes-bridge-{uuid.uuid4().hex}"
-
-    _profile_home(bot)
-    if not isinstance(session_id, str):
-        raise BridgeError("Invalid session_id")
-    chosen = session_id.strip()
-    if chosen and not SESSION_ID.fullmatch(chosen):
-        raise BridgeError("Invalid session_id")
-    return {
-        "bot": bot, "session_id": chosen or None, "status": "blocked",
-        "code": "unsafe_operation_blocked",
-        "error": "Hermes cannot guarantee Bot Chat discovery and admission preserve the requested conversation; no run started.",
-    }
-
-
-@mcp.tool()
-@_govern("operate")
 async def send_to_conversation(bot: str, session_id: str, message: str, request_id: str = "") -> dict:
     """Selected-session sending is blocked until Hermes can guarantee the target is preserved."""
     _profile_home(bot)
@@ -1019,18 +985,6 @@ async def send_to_conversation(bot: str, session_id: str, message: str, request_
     if request_id and (not isinstance(request_id, str) or len(request_id) > 255 or any(ord(ch) < 33 or ord(ch) > 126 for ch in request_id)):
         raise BridgeError("request_id must be 1-255 visible ASCII characters")
     return {"bot": bot, "session_id": session_id.strip(), "status": "blocked", "code": "unsafe_operation_blocked", "error": "Installed Hermes admission may retarget or alter the selected conversation; no run started."}
-
-
-@mcp.tool()
-@_govern("read")
-async def get_bot_run(bot: str, run_id: str) -> dict:
-    """Get an existing run using a usable existing profile API key; never provisions."""
-    if not isinstance(run_id, str) or not RUN_ID.fullmatch(run_id.strip()):
-        raise BridgeError("Invalid run ID")
-    result = await _api(bot, "GET", f"/v1/runs/{quote(run_id.strip(), safe='')}")
-    return _run_hint(result)
-
-
 
 
 CREATE_PROFILE_CODE = r'''
@@ -1594,6 +1548,12 @@ for _tool_name, _tier in (
     ('list_bot_jobs', 'read'), ('get_job_delivery', 'read'),
 ):
     globals()[_tool_name] = mcp.tool()(_govern(_tier)(getattr(wave1, _tool_name)))
+
+for _tool_name, _tier in (
+    ('ask_bot', 'operate'), ('get_bot_run', 'read'), ('stop_bot_run', 'operate'),
+    ('approve_bot_run', 'operate'), ('evaluate_alerts', 'read'), ('list_incidents', 'read'),
+):
+    globals()[_tool_name] = mcp.tool()(_govern(_tier)(getattr(wave2, _tool_name)))
 
 if __name__ == "__main__":
     if len(sys.argv) == 2 and sys.argv[1] == "--check":

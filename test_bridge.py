@@ -259,13 +259,13 @@ class BridgeTest(unittest.TestCase):
 
     # -- ask_bot -----------------------------------------------------------------
 
-    def test_default_ask_is_blocked_before_lookup_or_dispatch(self):
+    def test_default_ask_requires_existing_key_before_lookup_or_dispatch(self):
         self.profile("alpha")
         with mock.patch.object(b, "_api", side_effect=AssertionError("network called")), \
              mock.patch.object(b, "_canonical_bot_chat", side_effect=AssertionError("lookup called")):
             result = self._run(b.ask_bot("alpha", "hello", request_id="retry-1"))
         self.assertEqual(result["status"], "blocked")
-        self.assertEqual(result["code"], "unsafe_operation_blocked")
+        self.assertEqual(result["code"], "api_key_missing")
 
     def test_hidden_request_is_explicitly_blocked_without_api(self):
         self.profile("alpha")
