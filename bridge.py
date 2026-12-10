@@ -44,6 +44,8 @@ import wave3
 import wave4
 import wave5
 wave5.b = sys.modules[__name__]
+import wave6
+wave6.b = sys.modules[__name__]
 wave4.b = sys.modules[__name__]
 wave3.b = sys.modules[__name__]
 wave2.b = sys.modules[__name__]
@@ -1590,6 +1592,16 @@ for _tool_name, _tier in (
     ('get_fleet_overview', 'read'), ('provision_bot_api_key', 'admin'), ('get_bot_usage', 'read'),
 ):
     globals()[_tool_name] = mcp.tool()(_govern(_tier)(getattr(wave5, _tool_name)))
+
+for _tool_name, _tier in (
+    ('read_bot_memory', 'read'), ('update_bot_memory', 'operate'),
+    ('list_bot_skills', 'read'), ('read_bot_skill', 'read'),
+    ('upsert_bot_skill', 'operate'), ('copy_bot_skill', 'operate'),
+    ('list_bot_toolsets', 'read'), ('set_bot_toolsets', 'operate'), ('toggle_bot_mcp_server', 'operate'),
+    ('get_bot_model_routing', 'read'), ('set_bot_fallback_models', 'operate'),
+    ('set_bot_auxiliary_model', 'operate'),
+):
+    globals()[_tool_name] = mcp.tool()(_govern(_tier)(getattr(wave6, _tool_name)))
 
 if __name__ == "__main__":
     if len(sys.argv) == 2 and sys.argv[1] == "--check":

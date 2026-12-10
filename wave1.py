@@ -118,7 +118,8 @@ def govern(tier):
         signature = inspect.signature(func)
         def bot_argument(args, kwargs):
             bound = signature.bind(*args, **kwargs)
-            bot = bound.arguments.get('bot', bound.arguments.get('bot_id', ''))
+            arguments = bound.arguments
+            bot = arguments.get('bot', arguments.get('bot_id', arguments.get('target_bot', '')))
             return bot.strip().lower() if isinstance(bot, str) else bot
         def check(args, kwargs):
             bot = bot_argument(args, kwargs)
@@ -189,7 +190,7 @@ def conflict(home, expected):
 
 
 def parse_config(content):
-    return b._run_hermes("import json, sys\nimport hermes_yaml as yaml\np = json.load(sys.stdin)\nprint(json.dumps(yaml.safe_load(p['content']) or {}))", {'content': content or '{}'})
+    return b._run_hermes("import json, sys\nsys.dont_write_bytecode = True\nimport hermes_yaml as yaml\np = json.load(sys.stdin)\nprint(json.dumps(yaml.safe_load(p['content']) or {}))", {'content': content or '{}'})
 
 
 def config_route(config):
