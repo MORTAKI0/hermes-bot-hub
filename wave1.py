@@ -27,14 +27,14 @@ def policy():
         data = json.loads(b._trusted_read_text(path, False))
         if not isinstance(data, dict) or not isinstance(data.get('allowed_bots'), list):
             raise ValueError()
-        for key in ('allowed_tiers', 'allowed_models'):
+        for key in ('allowed_tiers', 'allowed_models', 'allowed_destinations'):
             if key in data and not isinstance(data[key], (list, dict)):
                 raise ValueError()
         if not all(isinstance(x, str) and b.PROFILE_ID.fullmatch(x) for x in data['allowed_bots']):
             raise ValueError()
         if not isinstance(data.get('bots', {}), dict):
             raise ValueError()
-        for key in ('allowed_tiers', 'allowed_models'):
+        for key in ('allowed_tiers', 'allowed_models', 'allowed_destinations'):
             values = data.get(key, [])
             lists = values.values() if isinstance(values, dict) else [values]
             if any(not isinstance(items, list) or not all(isinstance(x, str) for x in items) for items in lists):
@@ -46,7 +46,7 @@ def policy():
         for entry in data.get('bots', {}).values():
             if not isinstance(entry, dict):
                 raise ValueError()
-            for key in ('allowed_tiers', 'allowed_models'):
+            for key in ('allowed_tiers', 'allowed_models', 'allowed_destinations'):
                 if key in entry and (not isinstance(entry[key], list) or not all(isinstance(x, str) for x in entry[key])):
                     raise ValueError()
             if not set(entry.get('allowed_tiers', [])) <= {'read', 'operate', 'admin'}:

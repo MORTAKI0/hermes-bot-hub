@@ -18,12 +18,20 @@ Model changes default to a read-only preview showing the requested route and inh
 
 Health reports `unknown` for missing, malformed, stale, future-dated or dead-PID evidence. It does not claim API reachability or future admission from state-file evidence; `gateway_reachable` stays null without a probe. Update channel is returned when present in state or readable Hermes configuration. Job monitoring reads existing schedules and SQLite receipts, reporting execution and delivery separately. A completed execution with no delivery receipt is `unverified`. Missing required WAL sidecars fail closed rather than creating files. No scheduler, gateway, session or live profile migration is performed by installation of this source.
 
+Wave 3 adds `create_bot_job`, `update_bot_job`, `pause_bot_job`, `resume_bot_job`, `run_bot_job`, and `retry_job_delivery` (`operate`), `list_bot_templates` and `preview_bot_update` (`read`), `create_bot_from_template` and `archive_bot` (`admin`), and `pause_bot` / `resume_bot` (`operate`). Mutations default to `dry_run=True`; job HTTP calls never provision keys. Optional `allowed_destinations` uses the same global/map/per-bot scope as model policy (absent means unrestricted; an empty list denies all destinations). Paused jobs cannot be run until explicitly resumed.
+
+Job pins require both provider and model; `clear_model_pin=True` restores inheritance. Current Hermes HTTP handlers may discard model fields: the bridge returns `model_pin_unconfirmed` if response verification fails. The gateway may already have created or updated the routine; inspect it before running. A gateway implementation supporting these fields is required for successful HTTP job pinning.
+
+Delivery retry reads only saved receipt content, allocates a separate attempt ID, records it in private `BASE/delivery_retries.db` before sending, and uses Hermes's delivery queue without invoking the LLM. The native delivery helper queues a new delivery in the profile's queue; source receipt lookup itself is read-only. Delivered, in-flight, missing-content and policy-blocked receipts are refused. Hermes often prunes terminal content; it cannot be reconstructed. Unknown retry outcomes require reconciliation before another attempt; no automatic retry is performed.
+
+Templates (`mail-radar`, `t3-work-coach`, `release-watcher`) create isolated profiles without credential/session copying, persist explicit toolset restrictions (empty by default), and park drafts unless `enabled=True`. Schedules are returned as staged configuration, never automatically installed. Parking uses `gateway.parked`; it does not cancel in-flight work or disable stored schedules. Archive parks the profile, snapshots its prior revision and records metadata while preserving profile files and history. No service restart is performed.
+
 SQLite reads use read-only connections. Listings contain stored rows, and hidden Bot Chat rows are candidates rather than verified canonical ownership. Pages can shift during concurrent changes. Reads return raw active rows; compression copies can repeat, display deduplication and compacted history are unsupported, and ambiguous lineage fails closed. SQLite schema and WAL availability affect reads.
 
 Run focused synthetic tests on the VM with existing dependencies:
 
 ```sh
-/home/ubuntu/.local/share/hermes-mcp-bridge/.venv/bin/python -m unittest -v test_bridge test_readonly_sqlite test_wave1 test_wave2
+/home/ubuntu/.local/share/hermes-mcp-bridge/.venv/bin/python -m unittest -v test_bridge test_readonly_sqlite test_wave1 test_wave2 test_wave3
 ```
 
 The SQLite tests read schema text from the installed Hermes source at `/home/ubuntu/.hermes/hermes-agent/persistence/sqlite/_schema_ddl.py` (falling back to the legacy `hermes_state_common.py`); all test databases and profiles are temporary. `test_hermes_synthetic.py` is an integration experiment importing Hermes internals; do not run it without separately establishing that imports cannot prepare dependencies or affect runtime state.

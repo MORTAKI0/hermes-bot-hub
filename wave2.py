@@ -30,6 +30,8 @@ def database(name):
             requested_provider TEXT, requested_model TEXT, actual_provider TEXT, actual_model TEXT,
             model_lock TEXT, status TEXT, result TEXT, error TEXT, created_at TEXT, updated_at TEXT,
             PRIMARY KEY(bot, request_id))''')
+    elif name == 'delivery_retries':
+        db.execute('''CREATE TABLE IF NOT EXISTS delivery_retries (attempt_id TEXT PRIMARY KEY, bot TEXT, job_id TEXT, execution_id TEXT, destination TEXT, status TEXT, error TEXT, created_at TEXT)''')
     else:
         db.executescript('''
         CREATE TABLE IF NOT EXISTS check_state (subject_key TEXT PRIMARY KEY, bot TEXT, kind TEXT,

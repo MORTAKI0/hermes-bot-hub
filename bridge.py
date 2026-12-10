@@ -40,6 +40,8 @@ mcp = FastMCP("Hermes Bot Hub")
 POLICY_PATH = None
 import wave1
 import wave2
+import wave3
+wave3.b = sys.modules[__name__]
 wave2.b = sys.modules[__name__]
 wave1.b = sys.modules[__name__]
 _govern = wave1.govern
@@ -1554,6 +1556,15 @@ for _tool_name, _tier in (
     ('approve_bot_run', 'operate'), ('evaluate_alerts', 'read'), ('list_incidents', 'read'),
 ):
     globals()[_tool_name] = mcp.tool()(_govern(_tier)(getattr(wave2, _tool_name)))
+
+for _tool_name, _tier in (
+    ('create_bot_job', 'operate'), ('update_bot_job', 'operate'),
+    ('pause_bot_job', 'operate'), ('resume_bot_job', 'operate'), ('run_bot_job', 'operate'),
+    ('retry_job_delivery', 'operate'), ('list_bot_templates', 'read'),
+    ('create_bot_from_template', 'admin'), ('preview_bot_update', 'read'),
+    ('pause_bot', 'operate'), ('resume_bot', 'operate'), ('archive_bot', 'admin'),
+):
+    globals()[_tool_name] = mcp.tool()(_govern(_tier)(getattr(wave3, _tool_name)))
 
 if __name__ == "__main__":
     if len(sys.argv) == 2 and sys.argv[1] == "--check":
