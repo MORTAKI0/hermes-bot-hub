@@ -14,6 +14,8 @@ Policy lives at `BASE/policy.json` (or `HERMES_BRIDGE_POLICY`; tests can overrid
 }
 ```
 
+Creating a new bot while a policy is active requires global `admin` plus an optional `bot_creation` section: `{"bot_creation": {"enabled": true, "allowed_patterns": ["ega-*"], "auto_register": true, "default_tiers": ["read", "operate", "admin"]}}`. The caller must hold the global (not per-bot) `admin` tier and the new bot ID must match an allowed pattern. With `auto_register`, successful creation atomically adds the bot to `allowed_bots` (0600) so subsequent tools authorize it immediately. `create_bot` supports `dry_run` previews and `request_id` idempotency (replays return the saved receipt; reusing an ID with a different payload conflicts), as does `create_bot_from_template` via `request_id`.
+
 Model changes default to a read-only preview showing the requested route and inheriting jobs. Applying a change runs Hermes's native provider/model validator and assignment helper, saves the prior profile, checks `expected_revision` under the write lock, and reads back the effective route. Native validation failure is never bypassed. Preview does not assert credential availability. `update_bot` accepts `expected_revision` and `provider`; changing a provider-pinned model requires the provider too. Revisions are deterministic content hashes over `profile.yaml`, `config.yaml` and `SOUL.md`, so restoring identical content yields the same hash. Private snapshots live in `BASE/revisions/<bot>/<hash>.json`; receipts append to `BASE/audit.jsonl`. Snapshots contain the original configuration and must remain private. Audit actor identifies the local OS user, not a remote MCP caller.
 
 Health reports `unknown` for missing, malformed, stale, future-dated or dead-PID evidence. It does not claim API reachability or future admission from state-file evidence; `gateway_reachable` stays null without a probe. Update channel is returned when present in state or readable Hermes configuration. Job monitoring reads existing schedules and SQLite receipts, reporting execution and delivery separately. A completed execution with no delivery receipt is `unverified`. Missing required WAL sidecars fail closed rather than creating files. No scheduler, gateway, session or live profile migration is performed by installation of this source.
@@ -66,7 +68,7 @@ SQLite reads use read-only connections. Listings contain stored rows, and hidden
 Run the bridge test suite on the VM with existing dependencies:
 
 ```sh
-/home/ubuntu/.local/share/hermes-mcp-bridge/.venv/bin/python -m unittest -v test_bridge test_readonly_sqlite test_wave1 test_wave2 test_wave3 test_wave4 test_review_fixes test_wave5 test_wave6 test_wave7 test_wave8
+/home/ubuntu/.local/share/hermes-mcp-bridge/.venv/bin/python -m unittest -v test_bridge test_readonly_sqlite test_wave1 test_wave2 test_wave3 test_wave4 test_review_fixes test_wave5 test_wave6 test_wave7 test_wave8 test_wave9
 ```
 
 The SQLite tests read schema text from the installed Hermes source at `/home/ubuntu/.hermes/hermes-agent/persistence/sqlite/_schema_ddl.py` (falling back to the legacy `hermes_state_common.py`); all test databases and profiles are temporary. `test_hermes_synthetic.py` is an integration experiment importing Hermes internals; do not run it without separately establishing that imports cannot prepare dependencies or affect runtime state.

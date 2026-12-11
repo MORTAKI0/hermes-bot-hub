@@ -285,14 +285,18 @@ def list_bot_templates() -> dict:
     return dict(templates=[dict(template=k, **val) for k, val in TEMPLATES.items()])
 
 
-def create_bot_from_template(template: str, bot_id: str, title: str = '', provider: str = '', model: str = '', schedule: str = '', timezone: str = 'UTC', destination: str = 'local', allowed_toolsets: list[str] | None = None, enabled: bool = False, dry_run: bool = True) -> dict:
+def create_bot_from_template(template: str, bot_id: str, title: str = '', provider: str = '', model: str = '', schedule: str = '', timezone: str = 'UTC', destination: str = 'local', allowed_toolsets: list[str] | None = None, enabled: bool = False, dry_run: bool = True, request_id: str = '') -> dict:
     """Create an isolated profile draft; schedules remain staged for separate approval."""
     if template not in TEMPLATES:
         raise b.BridgeError('Unknown bot template')
     if not isinstance(enabled, bool):
         raise b.BridgeError('Enabled must be a boolean')
+    if type(dry_run) is not bool:
+        raise b.BridgeError('dry_run must be a boolean')
+    if not isinstance(request_id, str) or len(request_id) > 255 or any(ord(c) < 33 or ord(c) > 126 for c in request_id):
+        raise b.BridgeError('request_id must be 1-255 visible ASCII characters')
     bot_id = b._new_profile_id(bot_id)
-    w.authorize(bot_id, 'admin')
+    creation_cfg = w.authorize_bot_creation(bot_id)
     pin_allowed(bot_id, provider, model)
     destination_allowed(bot_id, destination)
     ZoneInfo(timezone)
@@ -305,10 +309,15 @@ def create_bot_from_template(template: str, bot_id: str, title: str = '', provid
     result = dict(bot_id=bot_id, template=template, title=title or data['title'], description=data['description'], soul=data['soul'], provider=provider, model=model, schedule=schedule, timezone=timezone, destination=destination, allowed_toolsets=tools, enabled=enabled, clones_credentials=False, clones_sessions=False, applied=False)
     b._validate_profile_fields(result['title'], result['description'], result['soul'], None, title_required=True)
     if dry_run:
-        return result
-    created = b.create_bot.__wrapped__(bot_id, result['title'], result['description'], result['soul'])
+        return dict(result, will_auto_register=bool((creation_cfg or {}).get('auto_register')))
+    create_kwargs = {'request_id': request_id} if request_id else {}
+    created = b.create_bot.__wrapped__(bot_id, result['title'], result['description'], result['soul'], **create_kwargs)
     if not created.get('created'):
-        return dict(result, code='creation_uncertain', creation=created)
+        return dict(result, code='creation_uncertain', creation=created, policy_registered=bool(created.get('policy_registered', False)))
+    if 'policy_registered' in created:
+        policy_registered = bool(created.get('policy_registered'))
+    else:
+        policy_registered = w.register_bot_in_policy(bot_id)
     _, home = b._profile_home(bot_id)
     # Park before configuration; failures leave a safe, inactive draft.
     with b._profile_write_lock(home):
@@ -319,11 +328,11 @@ def create_bot_from_template(template: str, bot_id: str, title: str = '', provid
     if provider:
         selected = w.set_bot_model(bot_id, provider, model, dry_run=False)
         if not selected.get('applied'):
-            return audit(bot_id, 'create_bot_from_template', dict(result, code='model_configuration_failed', draft_parked=True), 'admin')
+            return audit(bot_id, 'create_bot_from_template', dict(result, code='model_configuration_failed', draft_parked=True, policy_registered=policy_registered), 'admin')
     if enabled:
         with b._profile_write_lock(home):
             (home / 'gateway.parked').unlink(missing_ok=True)
-    return audit(bot_id, 'create_bot_from_template', dict(result, applied=True, staged_schedule=dict(schedule=schedule, timezone=timezone, deliver=destination) if schedule else None), 'admin')
+    return audit(bot_id, 'create_bot_from_template', dict(result, applied=True, policy_registered=policy_registered, staged_schedule=dict(schedule=schedule, timezone=timezone, deliver=destination) if schedule else None), 'admin')
 
 
 def preview_bot_update(bot: str, title: str | None = None, description: str | None = None, soul: str | None = None, provider: str | None = None, model: str | None = None) -> dict:

@@ -120,7 +120,8 @@ class ReviewFixTests(Wave1Tests):
         self.assertEqual(events[0]['kind'], 'job_delivery')
 
     def test_template_admin_only_yaml_and_single_creation_audit(self):
-        self.policy(allowed_bots=['draft'], allowed_tiers=['admin'])
+        self.policy(allowed_bots=['draft'], allowed_tiers=['admin'],
+                    bot_creation=dict(enabled=True, allowed_patterns=['draft'], auto_register=False))
         original = self.native
         def native(code, payload=None, **kwargs):
             if code == b.CREATE_PROFILE_CODE:

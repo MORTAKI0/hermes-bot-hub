@@ -51,6 +51,27 @@ def policy():
                     raise ValueError()
             if not set(entry.get('allowed_tiers', [])) <= {'read', 'operate', 'admin'}:
                 raise ValueError()
+        if 'bot_creation' in data:
+            creation = data['bot_creation']
+            if not isinstance(creation, dict):
+                raise ValueError()
+            for key in ('enabled', 'auto_register'):
+                if key in creation and type(creation[key]) is not bool:
+                    raise ValueError()
+            if 'allowed_patterns' in creation:
+                patterns = creation['allowed_patterns']
+                if not isinstance(patterns, list) or not all(isinstance(x, str) and x for x in patterns):
+                    raise ValueError()
+            if creation.get('enabled') is True:
+                patterns = creation.get('allowed_patterns')
+                if not isinstance(patterns, list) or not patterns or not all(isinstance(x, str) and x for x in patterns):
+                    raise ValueError()
+            if 'default_tiers' in creation:
+                tiers = creation['default_tiers']
+                if not isinstance(tiers, list) or not all(isinstance(x, str) for x in tiers):
+                    raise ValueError()
+                if not set(tiers) <= {'read', 'operate', 'admin'}:
+                    raise ValueError()
         return data
     except (ValueError, OSError):
         raise b.BridgeError('Invalid policy file; access denied') from None
@@ -62,6 +83,64 @@ def scope(p, key, bot, default):
         value = value.get(bot, value.get('*', default))
     per_bot = p.get('bots', {}).get(bot, {})
     return per_bot.get(key, value)
+
+
+def authorize_bot_creation(bot_id):
+    p = policy()
+    if p is None:
+        return None
+    tiers = scope(p, 'allowed_tiers', '', [])
+    if not isinstance(tiers, list) or 'admin' not in tiers:
+        raise b.BridgeError('Policy denies bot creation (global admin tier required)')
+    cfg = p.get('bot_creation')
+    if not isinstance(cfg, dict) or cfg.get('enabled') is not True:
+        raise b.BridgeError('Policy denies bot creation (bot_creation is not enabled)')
+    patterns = cfg.get('allowed_patterns', [])
+    if not isinstance(patterns, list) or not any(isinstance(pat, str) and fnmatchcase(bot_id, pat) for pat in patterns):
+        raise b.BridgeError('Policy denies creating this bot ID (does not match bot_creation.allowed_patterns)')
+    return cfg
+
+
+def register_bot_in_policy(bot_id):
+    p = policy()
+    if p is None:
+        return False
+    cfg = p.get('bot_creation')
+    if not isinstance(cfg, dict) or not cfg.get('auto_register'):
+        return False
+    policy_path = Path(b.POLICY_PATH or os.environ.get('HERMES_BRIDGE_POLICY') or b.BASE / 'policy.json')
+    policy_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    lock_path = policy_path.parent / '.policy.lock'
+    fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | getattr(os, 'O_NOFOLLOW', 0), 0o600)
+    try:
+        b.fcntl.flock(fd, b.fcntl.LOCK_EX)
+        data = policy()
+        if data is None:
+            return False
+        current_cfg = data.get('bot_creation', {})
+        if not isinstance(current_cfg, dict) or not current_cfg.get('auto_register'):
+            return False
+        allowed = sorted(set(data.get('allowed_bots', [])) | {bot_id})
+        data['allowed_bots'] = allowed
+        default_tiers = current_cfg.get('default_tiers')
+        if isinstance(default_tiers, list) and default_tiers:
+            bots = data.get('bots')
+            if not isinstance(bots, dict):
+                bots = {}
+                data['bots'] = bots
+            entry = bots.get(bot_id)
+            if not isinstance(entry, dict):
+                entry = {}
+                bots[bot_id] = entry
+            entry['allowed_tiers'] = list(default_tiers)
+        b._atomic_write_text(policy_path, json.dumps(data, indent=2) + '\n', 0o600)
+        record_audit(bot_id, 'register_bot_in_policy', 'admin', outcome='success')
+    finally:
+        try:
+            b.fcntl.flock(fd, b.fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+    return True
 
 
 def authorize(bot='', tier='read'):
@@ -151,7 +230,7 @@ def govern(tier, *, scoped=False):
                     result = finish(func(*args, **kwargs))
                     if tier != 'read' and result.get('code') == 'revision_conflict':
                         record_audit(bot, func.__name__, tier, revision=result.get('revision', ''), outcome='revision_conflict')
-                    if func.__name__ == 'create_bot':
+                    if func.__name__ == 'create_bot' and not result.get('dry_run'):
                         record_audit(bot, func.__name__, tier, outcome='success' if result.get('created') else 'uncertain')
                     return result
                 except Exception as exc:

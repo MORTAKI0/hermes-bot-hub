@@ -10,6 +10,7 @@ the gateway remains responsible for messaging. The bridge never writes session r
 """
 import asyncio
 import fcntl
+import hashlib
 import json
 import os
 import re
@@ -1382,23 +1383,63 @@ def get_bot_profile(bot: str) -> dict:
 
 
 @mcp.tool()
-@_govern("admin")
+@_govern("admin", scoped=True)
 def create_bot(
     bot_id: str,
     title: str,
     description: Optional[str] = None,
     soul: Optional[str] = None,
     model: Optional[str] = None,
+    dry_run: bool = False,
+    request_id: str = "",
 ) -> dict:
     """Create a new isolated Hermes bot profile without cloning sessions or credentials.
 
     The profile ID is immutable. Metadata, SOUL.md, and model are applied after native
     profile initialization. No gateway is activated and no conversation is started.
     """
+    if type(dry_run) is not bool:
+        raise BridgeError('dry_run must be a boolean')
+    if not isinstance(request_id, str) or len(request_id) > 255 or any(ord(c) < 33 or ord(c) > 126 for c in request_id):
+        raise BridgeError('request_id must be 1-255 visible ASCII characters')
     name = _new_profile_id(bot_id)
+    _validate_profile_fields(title, description, soul, model, title_required=True)
+    creation_cfg = wave1.authorize_bot_creation(name)
     if model is not None and not wave1.model_allowed(name, '', model):
         raise BridgeError("Policy denies this model; create without a model then use set_bot_model")
-    _validate_profile_fields(title, description, soul, model, title_required=True)
+    digest = None
+    if request_id and not dry_run:
+        digest = hashlib.sha256(json.dumps(['create_bot', name, title, description, soul, model]).encode()).hexdigest()
+        with wave2.database('operations') as db:
+            existing = db.execute('SELECT payload_hash, status, result FROM operations WHERE bot=? AND request_id=?', (name, request_id)).fetchone()
+        if existing is not None:
+            if existing['payload_hash'] != digest:
+                return {"bot": name, "id": name, "status": "conflict", "code": "idempotency_key_conflict", "http_status": 409, "created": False}
+            if existing['status'] == 'completed' and existing['result']:
+                try:
+                    saved = json.loads(existing['result'])
+                except (ValueError, TypeError):
+                    saved = None
+                if isinstance(saved, dict):
+                    return dict(saved, replayed=True)
+    if dry_run:
+        preview_home = PROFILES / name
+        if preview_home.exists() or preview_home.is_symlink():
+            raise BridgeError(f"Hermes profile already exists: {name}")
+        if _tombstone(preview_home).exists():
+            raise BridgeError(f"Refusing {name}: the profile was deleted")
+        return {
+            "bot": name,
+            "id": name,
+            "created": False,
+            "applied": False,
+            "dry_run": True,
+            "title": title.strip() if isinstance(title, str) else title,
+            "description": description.strip() if isinstance(description, str) else description,
+            "soul": soul,
+            "model": model.strip() or None if isinstance(model, str) else model,
+            "will_auto_register": bool((creation_cfg or {}).get("auto_register")),
+        }
     if isinstance(title, str):
         title = title.strip()
     if isinstance(description, str):
@@ -1419,6 +1460,22 @@ def create_bot(
         raise BridgeError(f"Hermes profile already exists: {name}")
     if tombstone.exists():
         raise BridgeError(f"Refusing {name}: the profile was deleted")
+
+    if request_id:
+        stamp = wave1.now()
+        with wave2.database('operations') as db:
+            try:
+                db.execute('INSERT INTO operations (bot, request_id, payload_hash, mode, status, result, error, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?)',
+                           (name, request_id, digest, 'create_bot', 'pending', None, '', stamp, stamp))
+            except sqlite3.IntegrityError:
+                raced = db.execute('SELECT payload_hash, status, result FROM operations WHERE bot=? AND request_id=?', (name, request_id)).fetchone()
+                if raced is not None and raced['payload_hash'] != digest:
+                    return {"bot": name, "id": name, "status": "conflict", "code": "idempotency_key_conflict", "http_status": 409, "created": False}
+                if raced is not None and raced['status'] == 'completed' and raced['result']:
+                    saved = json.loads(raced['result'])
+                    if isinstance(saved, dict):
+                        return dict(saved, replayed=True)
+                raise BridgeError('Bot creation already in progress for this request_id') from None
 
     try:
         result = _run_hermes(CREATE_PROFILE_CODE, {
@@ -1478,6 +1535,13 @@ def create_bot(
     if result.get("errors"):
         response["errors"] = result["errors"]
         response["code"] = "partial_failure"
+    registered = wave1.register_bot_in_policy(name)
+    response["policy_registered"] = registered
+    if request_id:
+        saved_response = dict(response)
+        with wave2.database('operations') as db:
+            db.execute("UPDATE operations SET status='completed', result=?, updated_at=? WHERE bot=? AND request_id=?",
+                       (json.dumps(saved_response), wave1.now(), name, request_id))
     return response
 
 
@@ -1579,10 +1643,11 @@ for _tool_name, _tier in (
     ('create_bot_job', 'operate'), ('update_bot_job', 'operate'), ('delete_bot_job', 'operate'),
     ('pause_bot_job', 'operate'), ('resume_bot_job', 'operate'), ('run_bot_job', 'operate'),
     ('retry_job_delivery', 'operate'), ('list_bot_templates', 'read'),
-    ('create_bot_from_template', 'admin'), ('preview_bot_update', 'read'),
+    ('preview_bot_update', 'read'),
     ('pause_bot', 'operate'), ('resume_bot', 'operate'), ('archive_bot', 'admin'),
 ):
     globals()[_tool_name] = mcp.tool()(_govern(_tier)(getattr(wave3, _tool_name)))
+globals()['create_bot_from_template'] = mcp.tool()(_govern('admin', scoped=True)(getattr(wave3, 'create_bot_from_template')))
 
 for _tool_name, _tier in (
     ('send_to_conversation', 'operate'), ('set_session_model', 'operate'),
