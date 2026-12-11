@@ -46,6 +46,13 @@ Wave 7 adds read-only `list_kanban_cards` and `get_kanban_card` with assignee po
 
 `list_bot_loops` reads saved loop state. `control_bot_loop` previews pause, resume, and stop operations and applies them through Hermes when explicitly requested. Stopped loops appear as `cleared`. Skill listings read basic YAML frontmatter without starting a Hermes subprocess.
 
+Wave 8 expands the catalog to 65 MCP tools.
+
+- `rollback_bot_memory`, `rollback_bot_skill`, and `delete_bot_skill` preview by default and accept an expected revision. Omit the rollback target to use the latest saved snapshot. Skill deletion saves a snapshot and removes only `SKILL.md`. Memory rollback replaces each file atomically under the profile write lock.
+- `delete_bot_job` previews from the local job ledger and uses the existing profile key to delete. `steer_bot_run` sends a message immediately to an active run using the existing profile key.
+- `retry_kanban_card` previews or unblocks a blocked or scheduled card through Hermes. An optional comment follows the unblock in a separate native transaction. Re-read the card if applying the operation returns an error.
+- `list_bot_context` reports saved `SOUL.md`, `AGENTS.md`, hooks, and plans with short redacted text previews. `list_bot_models` and `list_bot_skills` accept `query` and `limit`. Models also accept `provider` and `available_only`. A zero limit returns every match.
+
 Run `python alert_pusher.py --once` on a scheduler to send newly opened and recovered incidents to `HERMES_ALERT_WEBHOOK_URL` as Discord messages or generic JSON. A healthy poll sends no incident messages. Set `HERMES_DEADMAN_URL` to ping an external monitor after a completed poll. Use `--dry-run` to preview the event count without sending requests or advancing incident state. Delivery failures appear as error codes in the JSON summary and a nonzero exit code. The incident ledger retains the events for cursor polling, but the runner does not retry failed deliveries.
 
 Reply request IDs share `operations.db` with fresh tasks. Reusing an ID with a different target or payload conflicts. Completed replies return cached receipts; uncertain replies remain `unknown` and never resend automatically. Existing transcript content cannot establish completion of a particular reply. A retargeted response is flagged `target_retargeted` while preserving the requested session ID. Operator investigation is required for uncertain outcomes.
@@ -59,7 +66,7 @@ SQLite reads use read-only connections. Listings contain stored rows, and hidden
 Run the bridge test suite on the VM with existing dependencies:
 
 ```sh
-/home/ubuntu/.local/share/hermes-mcp-bridge/.venv/bin/python -m unittest -v test_bridge test_readonly_sqlite test_wave1 test_wave2 test_wave3 test_wave4 test_review_fixes test_wave5 test_wave6 test_wave7
+/home/ubuntu/.local/share/hermes-mcp-bridge/.venv/bin/python -m unittest -v test_bridge test_readonly_sqlite test_wave1 test_wave2 test_wave3 test_wave4 test_review_fixes test_wave5 test_wave6 test_wave7 test_wave8
 ```
 
 The SQLite tests read schema text from the installed Hermes source at `/home/ubuntu/.hermes/hermes-agent/persistence/sqlite/_schema_ddl.py` (falling back to the legacy `hermes_state_common.py`); all test databases and profiles are temporary. `test_hermes_synthetic.py` is an integration experiment importing Hermes internals; do not run it without separately establishing that imports cannot prepare dependencies or affect runtime state.

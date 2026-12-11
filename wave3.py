@@ -80,12 +80,14 @@ def audit(bot, action, result, tier='operate'):
     return dict(result, audit=dict(action=action, outcome=outcome, recorded_at=w.now()))
 
 
-async def get_job(bot, home, job_id):
+async def get_job(bot, home, job_id, *, local_only=False):
     if not isinstance(job_id, str) or not job_id or len(job_id) > 255:
         raise b.BridgeError('Invalid job_id')
     job = next((j for j in w.jobs_raw(home) if j.get('id') == job_id), None)
     if job is not None:
         return job
+    if local_only:
+        return dict(code='job_not_found', error='Job not found')
     data = await v.api(bot, 'GET', '/api/jobs/' + quote(job_id, safe=''))
     return data.get('job') or dict(code=data.get('code', 'job_not_found'), error=data.get('error', 'Job not found'))
 
@@ -151,6 +153,24 @@ async def update_bot_job(bot: str, job_id: str, name: str | None = None, schedul
         return result
     data = await v.api(bot, 'PATCH', '/api/jobs/' + quote(job_id, safe=''), payload=patch)
     return audit(bot, 'update_bot_job', verify_pin(data, patch))
+
+
+async def delete_bot_job(bot: str, job_id: str, dry_run: bool = True) -> dict:
+    """Preview or delete a profile routine using existing credentials."""
+    if type(dry_run) is not bool:
+        raise b.BridgeError('dry_run must be a boolean')
+    bot, home = b._profile_home(bot)
+    job = await get_job(bot, home, job_id, local_only=True)
+    if job.get('error') or job.get('code'):
+        return dict(w.redact(job), applied=False)
+    destination = job.get('deliver', 'local')
+    destination_allowed(bot, destination)
+    if dry_run:
+        return dict(bot=bot, job_id=job_id, job=w.redact(job),
+                    destination=w.redact(destination), applied=False)
+    data = await v.api(bot, 'DELETE', '/api/jobs/' + quote(job_id, safe=''))
+    data.update(bot=bot, job_id=job_id, applied=not (data.get('error') or data.get('code')))
+    return w.redact(audit(bot, 'delete_bot_job', data))
 
 
 async def job_action(bot, job_id, action, dry_run, payload):

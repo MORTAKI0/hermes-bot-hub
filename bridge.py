@@ -777,7 +777,7 @@ def _yaml_load(path):
     return result
 
 
-def _atomic_write_text(path, content, mode=None):
+def _atomic_write_text(path, content, mode=None, *, errors="strict"):
     if path.exists():
         try:
             info = path.lstat()
@@ -790,7 +790,7 @@ def _atomic_write_text(path, content, mode=None):
     try:
         if mode is not None:
             os.fchmod(fd, mode)
-        with os.fdopen(fd, "w", encoding="utf-8", closefd=True) as handle:
+        with os.fdopen(fd, "w", encoding="utf-8", errors=errors, closefd=True) as handle:
             handle.write(content)
             handle.flush()
             os.fsync(handle.fileno())
@@ -1570,13 +1570,13 @@ for _tool_name, _tier in (
     globals()[_tool_name] = mcp.tool()(_govern(_tier)(getattr(wave1, _tool_name)))
 
 for _tool_name, _tier in (
-    ('ask_bot', 'operate'), ('get_bot_run', 'read'), ('stop_bot_run', 'operate'),
+    ('ask_bot', 'operate'), ('get_bot_run', 'read'), ('stop_bot_run', 'operate'), ('steer_bot_run', 'operate'),
     ('approve_bot_run', 'operate'), ('evaluate_alerts', 'read'), ('list_incidents', 'read'),
 ):
     globals()[_tool_name] = mcp.tool()(_govern(_tier)(getattr(wave2, _tool_name)))
 
 for _tool_name, _tier in (
-    ('create_bot_job', 'operate'), ('update_bot_job', 'operate'),
+    ('create_bot_job', 'operate'), ('update_bot_job', 'operate'), ('delete_bot_job', 'operate'),
     ('pause_bot_job', 'operate'), ('resume_bot_job', 'operate'), ('run_bot_job', 'operate'),
     ('retry_job_delivery', 'operate'), ('list_bot_templates', 'read'),
     ('create_bot_from_template', 'admin'), ('preview_bot_update', 'read'),
@@ -1597,9 +1597,11 @@ for _tool_name, _tier in (
     globals()[_tool_name] = mcp.tool()(_govern(_tier)(getattr(wave5, _tool_name)))
 
 for _tool_name, _tier in (
-    ('read_bot_memory', 'read'), ('update_bot_memory', 'operate'),
+    ('read_bot_memory', 'read'), ('update_bot_memory', 'operate'), ('rollback_bot_memory', 'operate'),
+    ('list_bot_context', 'read'),
     ('list_bot_skills', 'read'), ('read_bot_skill', 'read'),
     ('upsert_bot_skill', 'operate'), ('copy_bot_skill', 'operate'),
+    ('delete_bot_skill', 'operate'), ('rollback_bot_skill', 'operate'),
     ('list_bot_toolsets', 'read'), ('set_bot_toolsets', 'operate'), ('toggle_bot_mcp_server', 'operate'),
     ('get_bot_model_routing', 'read'), ('set_bot_fallback_models', 'operate'),
     ('set_bot_auxiliary_model', 'operate'),
@@ -1608,7 +1610,7 @@ for _tool_name, _tier in (
 
 for _tool_name, _tier in (
     ('list_kanban_cards', 'read'), ('get_kanban_card', 'read'),
-    ('create_kanban_card', 'operate'), ('update_kanban_card', 'operate'),
+    ('create_kanban_card', 'operate'), ('update_kanban_card', 'operate'), ('retry_kanban_card', 'operate'),
     ('list_bot_loops', 'read'), ('control_bot_loop', 'operate'),
 ):
     globals()[_tool_name] = mcp.tool()(

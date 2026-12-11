@@ -251,6 +251,23 @@ async def stop_bot_run(bot: str, run_id: str) -> dict:
     return w.redact(data)
 
 
+async def steer_bot_run(bot: str, run_id: str, message: str) -> dict:
+    """Send a message to an existing live run using its profile credentials."""
+    bot, _ = b._profile_home(bot)
+    path = '/v1/runs/' + run_id_checked(run_id) + '/steer'
+    if not isinstance(message, str) or not message.strip() or len(message) > 4000:
+        raise b.BridgeError('Invalid steering message')
+    try:
+        message.encode('utf-8')
+    except UnicodeEncodeError:
+        raise b.BridgeError('Invalid steering message') from None
+    data = await api(bot, 'POST', path, payload={'message': message.strip()})
+    w.record_audit(bot, 'steer_bot_run', 'operate',
+                   outcome='error' if data.get('error') or data.get('accepted') is False else 'success',
+                   error=short(data.get('error')))
+    return w.redact(data)
+
+
 async def approve_bot_run(bot: str, run_id: str, approval_id: str, decision: str) -> dict:
     """Resolve one exact pending approval."""
     path = '/v1/runs/' + run_id_checked(run_id) + '/approval'

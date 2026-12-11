@@ -359,14 +359,20 @@ def get_audit_log(bot: str = '', limit: int = 50) -> dict:
     return dict(receipts=rows[-limit:], count=len(rows[-limit:]))
 
 
-async def list_bot_models(bot: str, refresh: bool = False) -> dict:
-    """Read profile-scoped model options using existing credentials only."""
+async def list_bot_models(bot: str, refresh: bool = False, provider: str = '', query: str = '',
+                          available_only: bool = False, limit: int = 0) -> dict:
+    """Read and filter profile-scoped model options using existing credentials only."""
+    if not isinstance(provider, str) or not isinstance(query, str) or type(available_only) is not bool:
+        raise b.BridgeError('Invalid model filter')
+    if type(limit) is not int or not 0 <= limit <= 500:
+        raise b.BridgeError('limit must be an integer from 0 to 500')
+    provider_filter, query = provider.casefold(), query.casefold()
     name, home = b._profile_home(bot)
     configured = route(home)
     key = b._existing_key(home)
     auth = 'configured' if b._usable_key(key) else ('invalid' if key else 'missing')
     result = dict(bot=name, **configured, current=configured, revision=profile_revision(home), credential_state=auth,
-                  observed_at=now(), availability='unknown', models=[])
+                  observed_at=now(), availability='unknown', models=[], total_matched=0, truncated=False)
     if auth != 'configured':
         return result
     options = await b._api(name, 'GET', '/api/model/options', params={'refresh': str(bool(refresh)).lower()})
@@ -400,6 +406,14 @@ async def list_bot_models(bot: str, refresh: bool = False) -> dict:
             entry.update(provider=provider, model=model, availability='unavailable' if item.get('unavailable') else ('available' if item.get('available', True) else 'configured_only'))
             result['models'].append(entry)
     result['availability'] = 'available' if any(x['availability'] == 'available' for x in result['models']) else 'configured_only'
+    matched = [entry for entry in result['models']
+               if (not provider_filter or entry['provider'].casefold() == provider_filter)
+               and (not available_only or entry['availability'] == 'available')
+               and (not query or any(query in str(entry.get(field, '')).casefold()
+                                     for field in ('provider', 'model', 'name')))]
+    result['models'] = matched[:limit] if limit else matched
+    result['total_matched'] = len(matched)
+    result['truncated'] = len(matched) > len(result['models'])
     return result
 
 

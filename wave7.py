@@ -165,19 +165,24 @@ with closing(connect(Path(p['db']))) as db:
         db.create_function('bridge_assignee', 0, lambda: expected['assignee'])
         db.create_function('bridge_provider', 0, lambda: expected['provider_override'])
         db.create_function('bridge_model', 0, lambda: expected['model_override'])
+        db.create_function('bridge_retry_status', 0, lambda: expected['status'] if p.get('retry') else None)
         db.executescript('''
             CREATE TEMP TRIGGER bridge_task_guard BEFORE UPDATE ON main.tasks
             WHEN OLD.id = bridge_card_id() AND (
                 OLD.assignee IS NOT bridge_assignee() OR
                 OLD.provider_override IS NOT bridge_provider() OR
-                OLD.model_override IS NOT bridge_model())
+                OLD.model_override IS NOT bridge_model() OR
+                (bridge_retry_status() IS NOT NULL AND OLD.status IS NOT bridge_retry_status()))
             BEGIN SELECT RAISE(ABORT, 'Card changed since authorization'); END;
             CREATE TEMP TRIGGER bridge_comment_guard BEFORE INSERT ON main.task_comments
             WHEN NEW.task_id = bridge_card_id() AND NOT EXISTS (
                 SELECT 1 FROM tasks WHERE id = NEW.task_id AND assignee IS bridge_assignee()
+                    AND provider_override IS bridge_provider() AND model_override IS bridge_model()
             )
             BEGIN SELECT RAISE(ABORT, 'Card changed since authorization'); END;
         ''')
+        if p.get('retry') and not kb.unblock_task(db, card_id):
+            raise ValueError('Retry refused')
         status = p['status']
         if status == 'ready' and task.status != status:
             if not kb.promote_task(db, card_id, actor='bot-hub', dry_run=True)[0]:
@@ -296,6 +301,28 @@ def update_kanban_card(card_id: str, assignee_bot: Optional[str] = None,
     return apply_card(dict(card_id=card_id, status=status, expected=expected, assignee=assignee,
                            reassign=assignee_bot is not None, comment=comment),
                       'update_kanban_card', assignee, before)
+
+
+def retry_kanban_card(card_id: str, comment: Optional[str] = None, dry_run: bool = True) -> dict:
+    """Preview or unblock a blocked or scheduled card using Hermes."""
+    validate_dry_run(dry_run)
+    before = read_card(card_id, 'operate')
+    if before is None:
+        return dict(code='card_not_found', applied=False)
+    status = before.get('status')
+    if status not in ('blocked', 'scheduled'):
+        return dict(code='card_not_retryable', status=status, applied=False)
+    assignee = before.get('assignee')
+    provider, model = before.get('provider_override'), before.get('model_override')
+    if model and w.policy() is not None and (not provider or not w.model_allowed(assignee or '', provider, model)):
+        raise b.BridgeError('Policy denies the existing model override')
+    if comment is not None:
+        validate_text(comment, 'comment', 12000)
+    if dry_run:
+        return dict(before=public_row(before), action='unblock_retry', comment=w.redact(comment), applied=False)
+    expected = dict(assignee=assignee, status=status, provider_override=provider, model_override=model)
+    return apply_card(dict(card_id=card_id, retry=True, status=None, expected=expected,
+                           reassign=False, comment=comment), 'retry_kanban_card', assignee, before)
 
 
 def read_loops(home, session_id=None):

@@ -21,7 +21,7 @@ MEMORY_FILES = ('MEMORY.md', 'USER.md')
 def directory(root, *parts, create=False):
     """Pin each owned directory so replacing a path cannot redirect I/O."""
     flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
-    fd = os.open(root, flags)
+    fd = os.dup(root) if isinstance(root, int) else os.open(root, flags)
     try:
         for part in parts:
             if os.fstat(fd).st_uid != os.getuid():
@@ -130,6 +130,82 @@ def update_bot_memory(bot: str, target: str, content: str, expected_revision: st
         return dict(bot=name, target=target, applied=True, previous_revision=previous, memory_revision=revision)
 
 
+def saved_snapshot(group, scope, target_revision, filenames, hash_files):
+    if not isinstance(target_revision, str) or (target_revision and not re.fullmatch(r'[a-f0-9]{64}', target_revision)):
+        raise b.BridgeError('Invalid target_revision')
+    if not b.BASE.exists():
+        return None
+    with directory(b.BASE, group, *scope) as parent:
+        if parent is None:
+            return None
+        if not target_revision:
+            candidates = []
+            for entry in os.scandir(parent):
+                if re.fullmatch(r'[a-f0-9]{64}\.json', entry.name) and entry.is_file(follow_symlinks=False):
+                    candidates.append((entry.stat(follow_symlinks=False).st_mtime_ns, entry.name[:-5]))
+            if not candidates:
+                return None
+            _, target_revision = max(candidates)
+        raw = read_text(parent, target_revision + '.json')
+    if raw is None:
+        return None
+    try:
+        saved = json.loads(raw)
+        files = saved['files']
+        if (isinstance(files, dict) and set(files) == set(filenames)
+                and all(value is None or isinstance(value, str) for value in files.values())
+                and saved['revision'] == target_revision == hash_files(files)):
+            return target_revision, files
+    except (ValueError, TypeError, KeyError):
+        pass
+    raise b.BridgeError('Invalid revision snapshot')
+
+
+def restore_file(parent, filename, content):
+    path = parent / filename
+    if content is None:
+        path.unlink(missing_ok=True)
+    else:
+        b._atomic_write_text(path, content, 0o600, errors='surrogateescape')
+
+
+def rollback_bot_memory(bot: str, target_revision: str = '', expected_revision: str = '',
+                        dry_run: bool = True) -> dict:
+    """Preview or restore both profile memory files from a saved revision."""
+    validate_edit(expected_revision, dry_run)
+    name, home = b._profile_home(bot)
+    with nullcontext() if dry_run else b._profile_write_lock(home):
+        target = saved_snapshot('memory_revisions', (name,), target_revision, MEMORY_FILES, w.revision_for)
+        if target is None:
+            return dict(bot=name, code='revision_not_found', applied=False)
+        revision, after = target
+        with directory(home, 'memories') as parent:
+            before = memory_files(parent)
+            previous = w.revision_for(before)
+            if expected_revision and expected_revision != previous:
+                return dict(code='revision_conflict', memory_revision=previous, revision=previous, applied=False)
+            if dry_run:
+                return dict(bot=name, before=w.redact(before), after=w.redact(after),
+                            target_revision=revision, memory_revision=previous, applied=False)
+            private_snapshot('memory_revisions', (name,), previous, before)
+            destination = nullcontext(parent) if parent is not None else directory(home, 'memories', create=True)
+            with destination as pinned:
+                # Keep the profile lock through recovery if a replacement fails.
+                attempted = []
+                try:
+                    for filename in MEMORY_FILES:
+                        attempted.append(filename)
+                        restore_file(pinned, filename, after[filename])
+                except (OSError, ValueError):
+                    for filename in reversed(attempted):
+                        if read_text(pinned, filename) != before[filename]:
+                            restore_file(pinned, filename, before[filename])
+                    raise
+        audit(name, 'rollback_bot_memory', previous, revision)
+        return dict(bot=name, target_revision=revision, applied=True,
+                    previous_revision=previous, memory_revision=revision)
+
+
 def skill_parts(skill):
     if not isinstance(skill, str) or not SKILL_PATH_RE.fullmatch(skill):
         raise b.BridgeError('Invalid skill path')
@@ -168,8 +244,13 @@ def skill_metadata(content):
     return metadata
 
 
-def list_bot_skills(bot: str) -> dict:
-    """List readable skill documents at one or two directory levels."""
+def list_bot_skills(bot: str, query: str = '', limit: int = 0) -> dict:
+    """List and filter readable skill documents at one or two directory levels."""
+    if not isinstance(query, str):
+        raise b.BridgeError('query must be a string')
+    if type(limit) is not int or not 0 <= limit <= 500:
+        raise b.BridgeError('limit must be an integer from 0 to 500')
+    query = query.casefold()
     name, home = b._profile_home(bot)
     rows = []
 
@@ -196,7 +277,11 @@ def list_bot_skills(bot: str) -> dict:
     with directory(home, 'skills') as root:
         if root is not None:
             visit(root)
-    return dict(bot=name, skills=rows, observed_at=w.now())
+    matched = [row for row in rows if not query or any(
+        query in row.get(field, '').casefold() for field in ('skill', 'name', 'description'))]
+    skills = matched[:limit] if limit else matched
+    return dict(bot=name, skills=skills, total_matched=len(matched),
+                truncated=len(matched) > len(skills), observed_at=w.now())
 
 
 def read_bot_skill(bot: str, skill: str) -> dict:
@@ -263,6 +348,105 @@ def copy_bot_skill(source_bot: str, target_bot: str, skill: str, overwrite: bool
     if content is None:
         return dict(source_bot=source, target_bot=target, skill=skill, code='skill_not_found', applied=False)
     return edit_skill(target, target_home, skill, content, '', dry_run, source=source, overwrite=overwrite)
+
+
+def delete_bot_skill(bot: str, skill: str, expected_revision: str = '', dry_run: bool = True) -> dict:
+    """Preview or delete SKILL.md after saving a restorable copy."""
+    validate_edit(expected_revision, dry_run)
+    name, home = b._profile_home(bot)
+    parts = skill_parts(skill)
+    result = dict(bot=name, skill=skill, applied=False)
+    with nullcontext() if dry_run else b._profile_write_lock(home):
+        with directory(home, *parts) as parent:
+            content = read_text(parent, 'SKILL.md')
+            if content is None:
+                return dict(result, code='skill_not_found')
+            revision = skill_revision(content)
+            if expected_revision and expected_revision != revision:
+                return dict(result, code='revision_conflict', revision=revision)
+            if dry_run:
+                return dict(result, revision=revision, size_bytes=len(content.encode('utf-8', 'surrogateescape')))
+            private_snapshot('skill_revisions', (name, *parts[1:]), revision, {'SKILL.md': content})
+            restore_file(parent, 'SKILL.md', None)
+        audit(name, 'delete_bot_skill', revision, '')
+        return dict(result, applied=True, previous_revision=revision)
+
+
+def rollback_bot_skill(bot: str, skill: str, target_revision: str = '', expected_revision: str = '',
+                       dry_run: bool = True) -> dict:
+    """Preview or restore SKILL.md from a saved profile skill revision."""
+    validate_edit(expected_revision, dry_run)
+    name, home = b._profile_home(bot)
+    parts = skill_parts(skill)
+    scope = (name, *parts[1:])
+    result = dict(bot=name, skill=skill, applied=False)
+    with nullcontext() if dry_run else b._profile_write_lock(home):
+        target = saved_snapshot('skill_revisions', scope, target_revision, ('SKILL.md',),
+                                lambda files: skill_revision(files['SKILL.md']))
+        if target is None:
+            return dict(result, code='revision_not_found')
+        revision, files = target
+        content = files['SKILL.md']
+        with directory(home, *parts) as parent:
+            before = read_text(parent, 'SKILL.md')
+            previous = skill_revision(before)
+            if expected_revision and expected_revision != previous:
+                return dict(result, code='revision_conflict', revision=previous)
+            if dry_run:
+                return dict(result, before_length=len(before or ''), after_length=len(content),
+                            target_revision=revision, revision=previous)
+            if previous is not None:
+                private_snapshot('skill_revisions', scope, previous, {'SKILL.md': before})
+            if parent is not None:
+                restore_file(parent, 'SKILL.md', content)
+            else:
+                with directory(home, *parts, create=True) as parent:
+                    restore_file(parent, 'SKILL.md', content)
+        audit(name, 'rollback_bot_skill', previous, revision)
+        return dict(result, applied=True, target_revision=revision, previous_revision=previous, revision=revision)
+
+
+def context_file(parent, filename, preview):
+    if filename.lower() == 'auth.json' or filename.lower().startswith('.env'):
+        return None
+    try:
+        info = (parent / filename).lstat()
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_nlink != 1:
+            return None
+        row = dict(name=filename, size_bytes=info.st_size)
+        if preview:
+            fd = os.open(parent / filename, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            with os.fdopen(fd, 'rb') as handle:
+                opened = os.fstat(handle.fileno())
+                if not os.path.samestat(info, opened) or opened.st_uid != os.getuid() or opened.st_nlink != 1:
+                    return None
+                row['preview'] = w.redact(handle.read(4096).decode('utf-8', 'replace'))[:300]
+        return row
+    except OSError:
+        return None
+
+
+def list_bot_context(bot: str) -> dict:
+    """Inspect curated profile context and list safe hook and plan files."""
+    name, home = b._profile_home(bot)
+    result = dict(bot=name, files=[], hooks=[], plans=[])
+    with directory(home) as root:
+        for filename in ('SOUL.md', 'AGENTS.md'):
+            row = context_file(root, filename, preview=True)
+            result['files'].append(dict(row, present=True) if row else dict(name=filename, present=False))
+        for group in ('hooks', 'plans'):
+            try:
+                with directory(int(root.name), group) as parent:
+                    if parent is None:
+                        continue
+                    for filename in sorted(os.listdir(parent)):
+                        preview = Path(filename).suffix.lower() in {'.md', '.txt', '.yaml', '.json'}
+                        row = context_file(parent, filename, preview)
+                        if row is not None:
+                            result[group].append(row)
+            except (ValueError, OSError):
+                continue
+    return result
 
 
 def load_config(home):
