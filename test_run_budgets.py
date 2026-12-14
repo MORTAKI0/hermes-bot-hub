@@ -2260,5 +2260,284 @@ class RunBudgetTests(unittest.TestCase):
         self.assertEqual(state_schema['required'], ['bot'])
 
 
+    # ------------------------------------------------------------------
+    # 7c. Correctness/security review regressions
+    # ------------------------------------------------------------------
+    def test_failed_budget_stop_preserves_slot_unknown_and_records_once(self):
+        self.write_key()
+        self.write_budget(default={'token_limit': 5, 'max_concurrent_runs': 1})
+        stop_calls = []
+
+        async def transport(bot, method, path, **kwargs):
+            if method == 'POST' and path == '/v1/runs':
+                return {'run_id': 'run-fail', 'session_id': 'sess-fail',
+                        'status': 'running'}
+            if method == 'GET' and path == '/v1/runs/run-fail':
+                return {'run_id': 'run-fail', 'session_id': 'sess-fail',
+                        'status': 'running', 'usage': {'total_tokens': 9}}
+            if method == 'POST' and path == '/v1/runs/run-fail/stop':
+                stop_calls.append(path)
+                return {'error': 'gateway unavailable token=STOP_SECRET Bearer STOP_BEARER'}
+            raise AssertionError('unexpected API call ' + method + ' ' + path)
+
+        with mock.patch.object(b, '_api', side_effect=transport), \
+                mock.patch.object(v, 'POLL_INTERVAL_SECONDS', 0):
+            result = self.call(b.ask_bot(
+                'alpha', 'prompt=PROMPT_SECRET', request_id='req-fail',
+                wait_seconds=5,
+            ))
+        self.assertEqual(len(stop_calls), 1)
+        self.assertEqual(result['status'], 'unknown')
+        self.assertEqual(result['state'], 'stopped')
+        self.assertEqual(result['code'], 'budget_exceeded')
+        self.assertTrue(result['reconcile_required'])
+        self.assertEqual(result['limit_kind'], 'token_limit')
+        with v.database('operations') as db:
+            row = tuple(db.execute(
+                "SELECT status, error FROM operations WHERE request_id='req-fail'"
+            ).fetchone())
+        self.assertEqual(row, ('unknown', 'budget_stopped: token_limit'))
+        state = b.get_bot_run_budget_state('alpha', request_id='req-fail')
+        self.assertEqual(state['states'][0]['state'], 'stopped')
+        self.assertEqual(state['states'][0]['progress']['stop_outcome'], 'error')
+        serialized = json.dumps(state)
+        self.assertNotIn('STOP_SECRET', serialized)
+        self.assertNotIn('STOP_BEARER', serialized)
+        audit_text = (b.BASE / 'audit.jsonl').read_text()
+        self.assertIn('"action": "budget_stop"', audit_text)
+        self.assertNotIn('STOP_SECRET', audit_text)
+        self.assertNotIn('STOP_BEARER', audit_text)
+        self.assertNotIn('PROMPT_SECRET', audit_text)
+
+        with mock.patch.object(
+            b, '_api', new_callable=mock.AsyncMock,
+            side_effect=AssertionError('replay must not retry stop'),
+        ) as api:
+            replay = self.call(b.ask_bot(
+                'alpha', 'prompt=PROMPT_SECRET', request_id='req-fail',
+                wait_seconds=5,
+            ))
+            api.assert_not_awaited()
+        self.assertTrue(replay['replayed'])
+        self.assertEqual(replay['status'], 'unknown')
+        self.assertEqual(len(stop_calls), 1)
+
+        with mock.patch.object(
+            b, '_api', new_callable=mock.AsyncMock,
+            side_effect=AssertionError('failed stop must retain concurrency slot'),
+        ) as api:
+            blocked = self.call(b.ask_bot('alpha', 'second', request_id='req-next'))
+            api.assert_not_awaited()
+        self.assertEqual(blocked['status'], 'blocked')
+        self.assertEqual(blocked['code'], 'budget_exceeded')
+        self.assertEqual(blocked['active_runs'], 1)
+
+        async def late_transport(bot, method, path, **kwargs):
+            if method == 'GET' and path == '/v1/runs/run-fail':
+                return {'run_id': 'run-fail', 'session_id': 'sess-fail',
+                        'status': 'cancelled'}
+            raise AssertionError('unexpected API call ' + method + ' ' + path)
+
+        with mock.patch.object(b, '_api', side_effect=late_transport):
+            later = self.call(b.get_bot_run('alpha', 'run-fail'))
+        self.assertEqual(later['status'], 'cancelled')
+        self.assertEqual(later['code'], 'budget_exceeded')
+        with v.database('operations') as db:
+            row = db.execute(
+                "SELECT status FROM operations WHERE request_id='req-fail'"
+            ).fetchone()
+        self.assertEqual(row[0], 'cancelled')
+        with mock.patch.object(
+            b, '_api', new_callable=mock.AsyncMock,
+            return_value={'run_id': 'run-new', 'status': 'running'},
+        ) as api:
+            admitted = self.call(b.ask_bot('alpha', 'second', request_id='req-next'))
+        self.assertEqual(admitted['status'], 'running')
+        self.assertEqual(api.call_count, 1)
+
+    def test_read_tier_get_bot_run_enforces_only_over_budget_with_audit(self):
+        self.policy(allowed_bots=['alpha'], allowed_tiers=['read'])
+        self.write_key()
+        self.write_budget(default={'token_limit': 10})
+        self.write_operations([self.op(
+            request_id='req-ro', run_id='run-ro', session_id='sess-ro',
+            status='running',
+        )])
+        rb.create_run_state(
+            'alpha', 'req-ro', run_id='run-ro', session_id='sess-ro',
+            started_at='2026-01-01T00:00:00+00:00',
+        )
+        stop_calls = []
+
+        async def under_transport(bot, method, path, **kwargs):
+            if method == 'GET' and path == '/v1/runs/run-ro':
+                return {'run_id': 'run-ro', 'session_id': 'sess-ro',
+                        'status': 'running', 'usage': {'total_tokens': 5}}
+            if method == 'POST' and path == '/v1/runs/run-ro/stop':
+                stop_calls.append(path)
+                return {'status': 'cancelled'}
+            raise AssertionError('unexpected API call ' + method + ' ' + path)
+
+        with mock.patch.object(b, '_api', side_effect=under_transport):
+            under = self.call(b.get_bot_run('alpha', 'run-ro'))
+        self.assertEqual(under['status'], 'running')
+        self.assertEqual(stop_calls, [])
+        self.assertFalse((b.BASE / 'audit.jsonl').exists())
+
+        with self.assertRaisesRegex(b.BridgeError, 'operate'):
+            b.set_bot_run_budget('alpha', token_limit=20)
+        with mock.patch.object(
+            b, '_api', new_callable=mock.AsyncMock,
+            side_effect=AssertionError('denied caller must not call API'),
+        ) as api:
+            with self.assertRaisesRegex(b.BridgeError, 'Policy denies access'):
+                self.call(b.get_bot_run('beta', 'run-ro'))
+            api.assert_not_awaited()
+
+        async def over_transport(bot, method, path, **kwargs):
+            if method == 'GET' and path == '/v1/runs/run-ro':
+                return {'run_id': 'run-ro', 'session_id': 'sess-ro',
+                        'status': 'running', 'usage': {'total_tokens': 11}}
+            if method == 'POST' and path == '/v1/runs/run-ro/stop':
+                stop_calls.append(path)
+                return {'status': 'cancelled'}
+            raise AssertionError('unexpected API call ' + method + ' ' + path)
+
+        with mock.patch.object(b, '_api', side_effect=over_transport):
+            over = self.call(b.get_bot_run('alpha', 'run-ro'))
+        self.assertEqual(stop_calls, ['/v1/runs/run-ro/stop'])
+        self.assertEqual(over['status'], 'cancelled')
+        self.assertEqual(over['state'], 'stopped')
+        self.assertEqual(over['code'], 'budget_exceeded')
+        self.assertEqual(over['limit_kind'], 'token_limit')
+        audit_lines = [
+            json.loads(line)
+            for line in (b.BASE / 'audit.jsonl').read_text().splitlines()
+        ]
+        stops = [line for line in audit_lines if line['action'] == 'budget_stop']
+        self.assertEqual(len(stops), 1)
+        self.assertEqual(stops[0]['bot'], 'alpha')
+        self.assertEqual(stops[0]['tier'], 'operate')
+        self.assertEqual(stops[0]['outcome'], 'cancelled')
+
+        with mock.patch.object(
+            b, '_api', new_callable=mock.AsyncMock,
+            return_value={'run_id': 'run-ro', 'session_id': 'sess-ro',
+                          'status': 'running', 'usage': {'total_tokens': 11}},
+        ) as api:
+            again = self.call(b.get_bot_run('alpha', 'run-ro'))
+        api.assert_awaited_once()
+        self.assertEqual(api.call_args.args[1], 'GET')
+        self.assertEqual(again['status'], 'cancelled')
+        self.assertEqual(len(stop_calls), 1)
+
+    def test_budget_increase_after_stop_does_not_restart_or_retry(self):
+        self.write_key()
+        self.write_budget(default={'token_limit': 5})
+        stop_calls = []
+
+        async def transport(bot, method, path, **kwargs):
+            if method == 'POST' and path == '/v1/runs':
+                return {'run_id': 'run-raise', 'session_id': 'sess-raise',
+                        'status': 'running'}
+            if method == 'GET' and path == '/v1/runs/run-raise':
+                return {'run_id': 'run-raise', 'session_id': 'sess-raise',
+                        'status': 'running', 'usage': {'total_tokens': 6}}
+            if method == 'POST' and path == '/v1/runs/run-raise/stop':
+                stop_calls.append(path)
+                return {'status': 'cancelled'}
+            raise AssertionError('unexpected API call ' + method + ' ' + path)
+
+        with mock.patch.object(b, '_api', side_effect=transport), \
+                mock.patch.object(v, 'POLL_INTERVAL_SECONDS', 0):
+            stopped = self.call(b.ask_bot(
+                'alpha', 'hello', request_id='req-raise', wait_seconds=5,
+            ))
+        self.assertEqual(stopped['status'], 'cancelled')
+        self.assertEqual(len(stop_calls), 1)
+        applied = b.set_bot_run_budget('alpha', token_limit=1000, dry_run=False)
+        self.assertTrue(applied['applied'])
+        with mock.patch.object(
+            b, '_api', new_callable=mock.AsyncMock,
+            side_effect=AssertionError('replay must not dispatch or retry'),
+        ) as api:
+            replay = self.call(b.ask_bot(
+                'alpha', 'hello', request_id='req-raise', wait_seconds=5,
+            ))
+            api.assert_not_awaited()
+        self.assertTrue(replay['replayed'])
+        self.assertEqual(replay['status'], 'cancelled')
+        self.assertEqual(replay['code'], 'budget_exceeded')
+        self.assertEqual(replay['limit_kind'], 'token_limit')
+        self.assertEqual(replay['limit_value'], 5)
+        self.assertEqual(len(stop_calls), 1)
+
+    def test_state_tool_redacts_sensitive_key_values(self):
+        self.write_budget(default={'token_limit': 100})
+        created = '2026-01-01T00:00:00+00:00'
+        with rb._state_db() as db:
+            db.execute(
+                'INSERT INTO run_states (bot, request_id, run_id, session_id, '
+                'budget_revision, budget_json, state, limit_kind, limit_value, '
+                'observed_json, progress_json, created_at, updated_at) '
+                'VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)',
+                (
+                    'alpha', 'req-keys', 'run-keys', '',
+                    'rev', json.dumps({'token_limit': 'PLAIN_BUDGET_SECRET'}),
+                    'active', None, None,
+                    json.dumps({
+                        'password': 'PLAIN_PASSWORD_SECRET',
+                        'api_key': 'PLAIN_API_KEY_SECRET',
+                        'token': 'PLAIN_TOKEN_SECRET',
+                    }),
+                    json.dumps({
+                        'credential': 'PLAIN_CREDENTIAL_SECRET',
+                        'nested': {'authorization': 'PLAIN_AUTH_SECRET'},
+                    }),
+                    created, created,
+                ),
+            )
+        result = b.get_bot_run_budget_state('alpha', request_id='req-keys')
+        serialized = json.dumps(result)
+        for secret in (
+            'PLAIN_BUDGET_SECRET', 'PLAIN_PASSWORD_SECRET',
+            'PLAIN_API_KEY_SECRET', 'PLAIN_TOKEN_SECRET',
+            'PLAIN_CREDENTIAL_SECRET', 'PLAIN_AUTH_SECRET',
+        ):
+            self.assertNotIn(secret, serialized)
+        row = result['states'][0]
+        self.assertEqual(row['budget']['token_limit'], '[REDACTED]')
+        self.assertEqual(row['observed']['password'], '[REDACTED]')
+        self.assertEqual(row['observed']['api_key'], '[REDACTED]')
+        self.assertEqual(row['observed']['token'], '[REDACTED]')
+        self.assertEqual(row['progress']['credential'], '[REDACTED]')
+        self.assertEqual(row['progress']['nested']['authorization'], '[REDACTED]')
+
+    def test_state_execute_rejects_untrusted_wal_sidecar(self):
+        self.write_budget(default={'token_limit': 100})
+        rb.create_run_state(
+            'alpha', 'req-sidecar',
+            started_at='2026-01-01T00:00:00+00:00',
+        )
+        state_path = b.BASE / rb.STATE_NAME
+        external = self.root / 'external_wal'
+        external.write_text('UNTRUSTED_WAL_SECRET')
+        sidecar = Path(str(state_path) + '-wal')
+        sidecar.symlink_to(external)
+        try:
+            with self.assertRaisesRegex(b.BridgeError, 'untrusted'):
+                with rb._state_db():
+                    pass
+            with self.assertRaisesRegex(b.BridgeError, 'untrusted'):
+                rb.create_run_state('alpha', 'req-new-state')
+            self.assertTrue(sidecar.is_symlink())
+            self.assertEqual(external.read_text(), 'UNTRUSTED_WAL_SECRET')
+            result = b.get_bot_run_budget_state('alpha')
+            self.assertFalse(result['store_available'])
+            self.assertNotIn('UNTRUSTED_WAL_SECRET', json.dumps(result))
+        finally:
+            sidecar.unlink()
+
+
 if __name__ == '__main__':
     unittest.main()

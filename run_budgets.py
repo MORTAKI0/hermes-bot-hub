@@ -12,6 +12,7 @@ from itertools import islice
 import json
 import math
 import os
+import re
 import sqlite3
 import stat
 from typing import Optional
@@ -31,6 +32,19 @@ MAX_TEXT = 500
 MAX_OBSERVED_COUNT = 10 ** 15
 MAX_EPOCH = 10_000_000_000
 MAX_OBSERVED_TIME = 10_000_000_000
+SENSITIVE_KEY = re.compile(r'(?i)(key|token|secret|authorization|password|credential)')
+SAFE_STATE_KEYS = frozenset({
+    'bot', 'request_id', 'run_id', 'session_id', 'budget_revision', 'budget_json',
+    'state', 'limit_kind', 'limit_value', 'observed_json', 'progress_json',
+    'created_at', 'updated_at', 'started_at', 'progress_at', 'progress_ts',
+    'stopped_at', 'stopped_reason', 'saved_progress', 'stop_requested',
+    'stop_requested_at', 'stop_outcome', 'stop_error', 'stop_completed_at',
+    'tokens', 'turns', 'time_seconds', 'token', 'turn', 'time', 'observed',
+    'progress', 'route', 'provider', 'model', 'last_status', 'unavailable_limits',
+    'unavailable_evidence', 'observed_at', 'token_limit', 'turn_limit',
+    'time_limit_seconds', 'max_concurrent_runs', 'available', 'value', 'source',
+    'reason', 'status', 'code', 'error',
+})
 
 LIMIT_FIELDS = ('token_limit', 'turn_limit', 'time_limit_seconds', 'max_concurrent_runs')
 RUN_LIMIT_FIELDS = ('token_limit', 'turn_limit', 'time_limit_seconds')
@@ -518,7 +532,7 @@ def _safe_text(value, limit=MAX_TEXT):
     return text.strip()[:limit]
 
 
-def _sanitize(value, depth=0):
+def _sanitize(value, depth=0, allow_sensitive_strings=False):
     if depth > 6:
         return None
     if value is None or type(value) is bool:
@@ -534,11 +548,23 @@ def _sanitize(value, depth=0):
     if isinstance(value, dict):
         out = {}
         for key, item in islice(value.items(), 50):
-            name = _safe_text(str(key), 64) or '[REDACTED]'
-            out[name] = _sanitize(item, depth + 1)
+            raw_key = str(key)
+            name = _safe_text(raw_key, 64) or '[REDACTED]'
+            sensitive = bool(SENSITIVE_KEY.search(raw_key) or SENSITIVE_KEY.search(name))
+            lowered = raw_key.strip().lower()
+            if sensitive and lowered not in SAFE_STATE_KEYS:
+                out[name] = '[REDACTED]'
+            elif sensitive and isinstance(item, str) and not allow_sensitive_strings:
+                out[name] = '[REDACTED]'
+            else:
+                out[name] = _sanitize(
+                    item, depth + 1,
+                    allow_sensitive_strings or lowered == 'unavailable_evidence',
+                )
         return out
     if isinstance(value, (list, tuple)):
-        return [_sanitize(item, depth + 1) for item in islice(value, 100)]
+        return [_sanitize(item, depth + 1, allow_sensitive_strings)
+                for item in islice(value, 100)]
     return None
 
 
@@ -579,6 +605,17 @@ def _state_db():
             pass
     finally:
         os.close(fd)
+    for suffix in ('-wal', '-shm'):
+        sidecar = str(path) + suffix
+        try:
+            side_info = os.lstat(sidecar)
+        except FileNotFoundError:
+            continue
+        except OSError:
+            raise b.BridgeError('Refusing run budget state store: untrusted file') from None
+        if (stat.S_ISLNK(side_info.st_mode) or not stat.S_ISREG(side_info.st_mode)
+                or side_info.st_uid != os.getuid() or side_info.st_nlink != 1):
+            raise b.BridgeError('Refusing run budget state store: untrusted file')
     try:
         db = sqlite3.connect(str(path), timeout=10)
     except sqlite3.Error:
@@ -627,6 +664,17 @@ def _read_state_rows(bot, request_id='', run_id='', limit=MAX_STATES):
     if (stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode)
             or info.st_uid != os.getuid() or info.st_nlink != 1):
         return [], False, 'Run budget state store is unavailable or untrusted'
+    for suffix in ('-wal', '-shm'):
+        sidecar = str(path) + suffix
+        try:
+            side_info = os.lstat(sidecar)
+        except FileNotFoundError:
+            continue
+        except OSError:
+            return [], False, 'Run budget state store is unavailable or untrusted'
+        if (stat.S_ISLNK(side_info.st_mode) or not stat.S_ISREG(side_info.st_mode)
+                or side_info.st_uid != os.getuid() or side_info.st_nlink != 1):
+            return [], False, 'Run budget state store is unavailable or untrusted'
     wanted = (
         'bot', 'request_id', 'run_id', 'session_id', 'budget_revision',
         'budget_json', 'state', 'limit_kind', 'limit_value', 'observed_json',
