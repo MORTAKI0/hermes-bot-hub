@@ -1,5 +1,6 @@
 """Read-only effective capability inventory for a Hermes bot profile."""
 import json
+import os
 import re
 import stat
 
@@ -54,9 +55,12 @@ FEATURE_CATALOG = (
 
 
 def _version_tuple(value):
-    if not isinstance(value, str) or not VERSION_RE.fullmatch(value):
+    if not isinstance(value, str) or len(value) > 32 or not VERSION_RE.fullmatch(value):
         return None
-    parts = [int(part) for part in value.split('.')]
+    try:
+        parts = [int(part) for part in value.split('.')]
+    except ValueError:
+        return None
     while len(parts) < 3:
         parts.append(0)
     return tuple(parts)
@@ -75,9 +79,21 @@ def _safe_gateway_state():
         return None
     try:
         data = json.loads(raw)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, RecursionError):
         return None
     return data if isinstance(data, dict) else None
+
+
+def _parked_marker(home):
+    try:
+        info = (home / 'gateway.parked').lstat()
+    except OSError:
+        return False
+    return (
+        stat.S_ISREG(info.st_mode)
+        and info.st_uid == os.getuid()
+        and info.st_nlink == 1
+    )
 
 
 def _safe_summary(server):
@@ -223,7 +239,6 @@ def _feature(base, profile, policy_active, allowed_tiers, sha, version_tuple, ga
 def get_bot_capabilities(bot: str) -> dict:
     """Report effective capabilities for one bot from local profile, gateway, and policy evidence."""
     name, home = b._profile_home(bot)
-    name = w.redact(name)
     state = _safe_gateway_state()
     state_present = state is not None
 
@@ -248,7 +263,7 @@ def get_bot_capabilities(bot: str) -> dict:
     parked_names = state.get('parked_profiles') if state else None
     parked = (
         (isinstance(parked_names, (list, dict)) and name in parked_names)
-        or (home / 'gateway.parked').exists()
+        or _parked_marker(home)
     )
 
     features = [

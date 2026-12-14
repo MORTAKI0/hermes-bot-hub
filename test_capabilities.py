@@ -331,6 +331,68 @@ class CapabilityTests(unittest.TestCase):
         self.state(served_profiles=['alpha'], parked_profiles=['beta'])
         self.assertFalse(self.get()['bot_scope']['parked'])
 
+    def test_gateway_parked_marker_requires_owned_regular_file(self):
+        self.state()
+        marker = self.home / 'gateway.parked'
+        target = self.root / 'marker-target'
+        target.write_text('parked')
+        marker.symlink_to(target)
+        self.assertFalse(self.get()['bot_scope']['parked'])
+        marker.unlink()
+        source = self.root / 'marker-source'
+        source.write_text('parked')
+        os.link(source, marker)
+        self.assertFalse(self.get()['bot_scope']['parked'])
+        marker.unlink()
+        marker.mkdir()
+        self.assertFalse(self.get()['bot_scope']['parked'])
+        marker.rmdir()
+        marker.write_text('parked')
+        self.assertTrue(self.get()['bot_scope']['parked'])
+
+    def test_bot_id_matching_redaction_pattern_preserves_scope_and_policy(self):
+        home = self.profile('sk-alpha')
+        self.set_config(home, {})
+        self.state(served_profiles=['sk-alpha'], parked_profiles=['beta'])
+        self.policy(allowed_bots=['sk-alpha'], allowed_tiers=['read', 'operate', 'admin'],
+                    bots={'sk-alpha': {'allowed_tiers': ['read']}})
+        result = self.get('sk-alpha')
+        self.assert_consistent(result)
+        self.assertEqual(result['bot'], 'sk-alpha')
+        self.assertEqual(result['bot_scope']['bot'], 'sk-alpha')
+        self.assertTrue(result['bot_scope']['served'])
+        self.assertFalse(result['bot_scope']['parked'])
+        self.assertEqual(result['bot_scope']['allowed_tiers'], ['read'])
+        features = self.features(result)
+        self.assertEqual(features['conversation_read']['status'], 'enabled')
+        self.assertEqual(features['run_control']['status'], 'denied')
+        self.assertEqual(features['provider_auth']['status'], 'denied')
+
+    def test_untrusted_or_missing_config_handled_safely(self):
+        self.state()
+        (self.home / 'config.yaml').unlink()
+        result = self.get()
+        self.assert_consistent(result)
+        sources = {item['name']: item for item in result['sources']}
+        self.assertFalse(sources['config.yaml']['present'])
+
+        secret = 'SECRET-CONFIG-TARGET'
+        target = self.root / 'config-target.yaml'
+        target.write_text(json.dumps({'mcp_servers': {'docs': {'env': {'TOKEN': secret}}}}))
+        config = self.home / 'config.yaml'
+        config.symlink_to(target)
+        with self.assertRaisesRegex(b.BridgeError, 'Cannot read profile config') as caught:
+            self.get()
+        self.assertNotIn(secret, str(caught.exception))
+        self.assertNotIn('config-target', str(caught.exception))
+        config.unlink()
+
+        os.link(target, config)
+        with self.assertRaisesRegex(b.BridgeError, 'Cannot read profile config') as caught:
+            self.get()
+        self.assertNotIn(secret, str(caught.exception))
+        self.assertNotIn('config-target', str(caught.exception))
+
     def test_credentials_and_mcp_secrets_are_never_disclosed(self):
         api_secret = 'SECRET-API-KEY-0123456789'
         auth_secret = 'SECRET-AUTH-TOKEN-0123456789'
@@ -756,6 +818,8 @@ class CapabilityTests(unittest.TestCase):
             ('suffix', dict(base, code_version='1.0.2-beta')),
             ('number', dict(base, code_version=102)),
             ('list', dict(base, code_version=['1.0.2'])),
+            ('huge_digits', dict(base, code_version='9' * 5000)),
+            ('overlong', dict(base, code_version='1.' + '0' * 40)),
         ]
         for label, payload in cases:
             with self.subTest(case=label):
