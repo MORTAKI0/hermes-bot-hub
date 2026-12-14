@@ -107,7 +107,11 @@ def counter(value):
 
 
 def bucket(value):
-    return w.redact(value) if isinstance(value, str) and value else 'unknown'
+    return usage_attribution._bucket(value)
+
+
+def _error_text(exc):
+    return usage_attribution._redact(str(exc), 300) or 'Usage source is unavailable'
 
 
 def cron_usage(home, start, end):
@@ -190,15 +194,18 @@ def get_bot_usage(bot: str = '', days: int = 7) -> dict:
             for model, job, counts in cron_usage(home, start, end):
                 add_counts(models, model, counts)
                 add_counts(jobs, job, counts)
-        except (b.BridgeError, OSError) as exc:
-            errors['cron'] = w.redact(str(exc))
+        except Exception as exc:
+            errors['cron'] = _error_text(exc)
         try:
             for model, count, inputs, outputs, total in session_usage(home, start, end):
-                add_counts(models, bucket(model), dict(session_count=count,
-                           session_input_tokens=int(inputs), session_output_tokens=int(outputs),
-                           session_total_tokens=int(total)))
-        except b.BridgeError as exc:
-            errors['sessions'] = w.redact(str(exc))
+                add_counts(models, bucket(model), dict(
+                    session_count=usage_attribution._legacy_sql_int(count),
+                    session_input_tokens=usage_attribution._legacy_sql_int(inputs),
+                    session_output_tokens=usage_attribution._legacy_sql_int(outputs),
+                    session_total_tokens=usage_attribution._legacy_sql_int(total),
+                ))
+        except Exception as exc:
+            errors['sessions'] = _error_text(exc)
         for model, counts in models.items():
             add_counts(fleet_models, model, counts)
             for key in COUNTERS + DURATION:
@@ -213,7 +220,7 @@ def get_bot_usage(bot: str = '', days: int = 7) -> dict:
                 name, home, start, end, existing_totals=existing_totals
             )
         except Exception as exc:
-            reason = w.redact(str(exc))
+            reason = _error_text(exc)
             errors['attribution'] = reason
             attr = usage_attribution.unavailable_attribution(
                 name, existing_totals=existing_totals, reason=reason
@@ -255,7 +262,7 @@ def get_bot_usage(bot: str = '', days: int = 7) -> dict:
             bot_attributions, existing_totals=dict(fleet)
         )
     except Exception as exc:
-        reason = w.redact(str(exc))
+        reason = _error_text(exc)
         fallback = usage_attribution.unavailable_attribution(
             'fleet', existing_totals=dict(fleet), reason=reason
         )

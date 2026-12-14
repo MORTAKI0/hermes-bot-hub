@@ -40,6 +40,7 @@ MAX_RUNS = 200
 MAX_TEXT = 200
 MAX_ID_CHARS = 128
 MAX_TASK_CHARS = 64
+MAX_COUNTER = 2 ** 63 - 1
 
 COUNTERS = ('cron_runs', 'cron_prompt_tokens', 'cron_completion_tokens', 'cron_total_tokens',
             'cron_errors', 'session_count', 'session_input_tokens', 'session_output_tokens',
@@ -93,19 +94,23 @@ def _redact(value, limit=MAX_TEXT):
 
 def _bucket(value, limit=MAX_TEXT):
     if isinstance(value, str) and value:
+        cap = max(limit * 4, 1024)
+        if len(value) > cap:
+            value = value[:cap]
         try:
             text = w.redact(value)
         except (TypeError, ValueError, RecursionError):
-            text = value
-        return text[:limit] if text else 'unknown'
+            return 'unknown'
+        text = text[:limit]
+        return text if text else 'unknown'
     return 'unknown'
 
 
 def _safe_id(value):
     if value is None:
         return ''
-    if isinstance(value, str) and value.strip():
-        return _redact(value.strip(), MAX_ID_CHARS)
+    if isinstance(value, str):
+        return _redact(value, MAX_ID_CHARS)
     if not isinstance(value, (str, bytes, bytearray)):
         text = _redact(value, MAX_ID_CHARS)
         return text if text else ''
@@ -115,8 +120,6 @@ def _safe_id(value):
 def _safe_task(value):
     if value is None:
         return ''
-    if isinstance(value, str):
-        return _redact(value.strip(), MAX_TASK_CHARS)
     return _redact(value, MAX_TASK_CHARS)
 
 
@@ -136,8 +139,66 @@ def _ts_out(value):
     return None
 
 
+def _epoch(value):
+    if value is None or isinstance(value, bool):
+        return None
+    if type(value) in (int, float):
+        if type(value) is float and not math.isfinite(value):
+            return None
+    elif isinstance(value, str):
+        if len(value) > 128:
+            return None
+    else:
+        return None
+    try:
+        stamp = w.epoch(value)
+    except (TypeError, ValueError, OverflowError, OSError):
+        return None
+    if stamp is None or not math.isfinite(stamp):
+        return None
+    return stamp
+
+
+def _raw_key(value):
+    if value is None or isinstance(value, bool):
+        return None
+    if type(value) in (int, float):
+        if type(value) is float and not math.isfinite(value):
+            return None
+        return ('num', value)
+    if isinstance(value, str):
+        return ('text', value)
+    if isinstance(value, (bytes, bytearray, memoryview)):
+        return ('blob', bytes(value))
+    return None
+
+
+def _fire_key(value):
+    if value is None:
+        return None
+    if isinstance(value, str):
+        key = value.strip()
+        return ('text', key) if key else None
+    if isinstance(value, bool):
+        return ('bool', value)
+    if type(value) in (int, float):
+        if type(value) is float and math.isnan(value):
+            return ('float-nan',)
+        if type(value) is float and not math.isfinite(value):
+            return ('text', str(value))
+        return ('num', value)
+    try:
+        return (
+            'json',
+            json.dumps(value, sort_keys=True, separators=(',', ':'),
+                       ensure_ascii=True, default=str),
+        )
+    except (TypeError, ValueError, RecursionError):
+        return ('text', _redact(value, MAX_TEXT))
+
+
 def _valid_int(value):
-    return type(value) is int and value >= 0
+    return type(value) is int and 0 <= value <= MAX_COUNTER
 
 
 def _measured(value, source):
@@ -277,25 +338,27 @@ def _table_columns(db, table):
 
 
 def _legacy_counter(value):
-    return value if type(value) is int and value >= 0 else 0
+    return value if type(value) is int and 0 <= value <= MAX_COUNTER else 0
 
 
 def _legacy_sql_int(value):
-    if value is None:
+    if value is None or isinstance(value, bool):
         return 0
     if type(value) is int:
-        return value
-    if type(value) is float and math.isfinite(value):
-        return int(value)
-    if isinstance(value, str):
+        number = value
+    elif type(value) is float and math.isfinite(value):
+        number = int(value)
+    elif isinstance(value, str):
         try:
-            return int(value)
+            number = int(value)
         except ValueError:
             try:
-                return int(float(value))
+                number = int(float(value))
             except (ValueError, OverflowError):
                 return 0
-    return 0
+    else:
+        return 0
+    return number if 0 <= number <= MAX_COUNTER else 0
 
 
 def _public_usage(counts):
@@ -399,7 +462,7 @@ def _parse_cron_audit(home, start, end):
         )
         return {'rows': [], 'available': False, 'provenance': prov}
     try:
-        raw = b._trusted_read_text(path, max_bytes=MAX_AUDIT_BYTES)
+        raw = b._trusted_read_text(path, allow_missing=False, max_bytes=MAX_AUDIT_BYTES)
     except (b.BridgeError, OSError, ValueError) as exc:
         reason = _redact(str(exc), 300) or 'cron/usage_audit.jsonl is unavailable'
         prov = _dedup_source_provenance(
@@ -420,7 +483,7 @@ def _parse_cron_audit(home, start, end):
             continue
         if not isinstance(row, dict):
             continue
-        stamp = w.epoch(row.get('ts'))
+        stamp = _epoch(row.get('ts'))
         if stamp is None or not start <= stamp <= end:
             continue
         total_in_window += 1
@@ -438,14 +501,17 @@ def _parse_cron_audit(home, start, end):
             'cron_errors': int(bool(row.get('error'))),
         }
         duration = row.get('duration_ms')
-        if type(duration) is int and 0 <= duration <= 2 ** 63 - 1:
+        if type(duration) is int and 0 <= duration <= MAX_COUNTER:
             counts.update(duration_sum=duration, duration_count=1)
-        fire_id = _safe_id(row.get('fire_id')) if row.get('fire_id') is not None else ''
+        raw_fire = row.get('fire_id')
+        fire_id = _safe_id(raw_fire) if raw_fire is not None else ''
+        fire_key = _fire_key(raw_fire) if fire_id else None
         candidates.append({
             'index': index,
             'stamp': stamp,
             'ts': _ts_out(row.get('ts')),
             'fire_id': fire_id or None,
+            'fire_key': fire_key,
             'job_id': _bucket(row.get('job_id')),
             'model': _bucket(row.get('model')),
             'usage': usage,
@@ -457,13 +523,13 @@ def _parse_cron_audit(home, start, end):
     by_fire = {}
     without_fire = []
     for rec in candidates:
-        fire_id = rec['fire_id']
-        if not fire_id:
+        fire_key = rec['fire_key']
+        if fire_key is None:
             without_fire.append(rec)
             continue
-        previous = by_fire.get(fire_id)
+        previous = by_fire.get(fire_key)
         if previous is None or (rec['stamp'], rec['index']) >= (previous['stamp'], previous['index']):
-            by_fire[fire_id] = rec
+            by_fire[fire_key] = rec
     kept = list(by_fire.values()) + without_fire
     kept.sort(key=lambda rec: (rec['stamp'], rec['index']))
     truncated = len(kept) > MAX_CRON_ROWS
@@ -544,6 +610,7 @@ def _read_state(home, start, end):
     smu_truncated = False
     sess_records = 0
     smu_records = 0
+    join_bindings = []
     if not state_present:
         reason = 'state.db is not present'
         sess_prov = _dedup_source_provenance(
@@ -581,15 +648,30 @@ def _read_state(home, start, end):
                         raw_rows = raw_rows[:MAX_SESSION_ROWS]
                     sess_records = len(raw_rows)
                     seen = set()
+                    seen_raw = set()
                     for index, row in enumerate(raw_rows):
                         data = dict(row)
                         raw_id = data.get('id') if 'id' in sess_cols else None
-                        session_id = _safe_id(raw_id)
-                        if not session_id:
-                            session_id = f'unknown-session-{index}'
-                        elif session_id in seen:
-                            session_id = f'{session_id}#{index}'
+                        base_id = _safe_id(raw_id)
+                        raw_key = _raw_key(raw_id)
+                        base_or_synthetic = base_id or f'unknown-session-{index}'
+                        session_id = base_or_synthetic
+                        if session_id in seen:
+                            suffix_index = index
+                            while True:
+                                suffix = f'#{suffix_index}'
+                                candidate = (
+                                    base_or_synthetic[:max(0, MAX_ID_CHARS - len(suffix))]
+                                    + suffix
+                                )
+                                if candidate not in seen:
+                                    session_id = candidate
+                                    break
+                                suffix_index += 1
                         seen.add(session_id)
+                        if base_id and raw_key is not None and raw_key not in seen_raw:
+                            seen_raw.add(raw_key)
+                            join_bindings.append((raw_key, raw_id, session_id))
                         model = _bucket(data.get('model')) if 'model' in sess_cols else 'unknown'
                         usage = _session_usage_block(data, sess_cols, SESSION_SOURCE)
                         cache = _session_cache_block(data, sess_cols, SESSION_SOURCE)
@@ -609,6 +691,7 @@ def _read_state(home, start, end):
                         started_raw = data.get('started_at')
                         sessions.append({
                             'session_id': session_id,
+                            '_session_key': raw_key if base_id else None,
                             'model': model,
                             'started_at': _ts_out(started_raw),
                             'ended_at': _ts_out(data.get('ended_at')) if 'ended_at' in sess_cols else None,
@@ -616,7 +699,7 @@ def _read_state(home, start, end):
                             'usage': usage,
                             'cache': cache,
                             'counts': counts,
-                            'started_epoch': w.epoch(started_raw),
+                            'started_epoch': _epoch(started_raw),
                         })
 
             if not smu_cols:
@@ -627,15 +710,14 @@ def _read_state(home, start, end):
                 smu_reason = 'session_model_usage cannot be joined without sessions window'
             else:
                 selected_smu = [col for col in SMU_WANTED if col in smu_cols]
-                ids = []
-                seen_ids = set()
-                for rec in sessions:
-                    sid = rec['session_id']
-                    if sid.startswith('unknown-session-'):
-                        continue
-                    if sid not in seen_ids:
-                        seen_ids.add(sid)
-                        ids.append(sid)
+                ids = [raw_value for _, raw_value, _ in join_bindings]
+                raw_lookup = {}
+                safe_lookup = {}
+                for raw_key, raw_value, safe_id in join_bindings:
+                    raw_lookup.setdefault(raw_key, safe_id)
+                    base_safe = _safe_id(raw_value)
+                    if base_safe:
+                        safe_lookup.setdefault(base_safe, safe_id)
                 try:
                     fetched = []
                     # Keep SQLite parameter counts well below common limits.
@@ -694,15 +776,23 @@ def _read_state(home, start, end):
                         }
                         cache = _session_cache_block(data, smu_cols, SMU_SOURCE)
                         api_calls = _session_metric(data, smu_cols, 'api_call_count', SMU_SOURCE)
+                        raw_smu_id = data.get('session_id')
+                        mapped_session_id = raw_lookup.get(_raw_key(raw_smu_id))
+                        if mapped_session_id is None:
+                            safe_smu_id = _safe_id(raw_smu_id)
+                            mapped_session_id = safe_lookup.get(safe_smu_id)
+                            if mapped_session_id is None:
+                                mapped_session_id = safe_smu_id or 'unknown'
                         smu_rows.append({
-                            'session_id': _safe_id(data.get('session_id')) or 'unknown',
+                            'session_id': mapped_session_id,
                             'category': category,
                             'model': model,
                             'usage': usage,
                             'cache': cache,
                             'api_calls': api_calls,
                         })
-    except (b.BridgeError, sqlite3.Error, OSError, ValueError, TypeError) as exc:
+    except (b.BridgeError, sqlite3.Error, OSError, ValueError, TypeError, OverflowError,
+            RecursionError) as exc:
         reason = _redact(str(exc), 300) or 'state.db is unavailable or untrusted'
         sess_prov = _dedup_source_provenance(
             SESSION_SOURCE, 'profile-sqlite', True, False, [], 0, reason=reason
@@ -808,8 +898,8 @@ def _read_operations(bot_name, start, end):
         data = dict(row)
         created = data.get('created_at')
         updated = data.get('updated_at')
-        ce = w.epoch(created)
-        ue = w.epoch(updated)
+        ce = _epoch(created)
+        ue = _epoch(updated)
         in_window = ((ce is not None and start <= ce <= end)
                      or (ue is not None and start <= ue <= end))
         if not in_window:
@@ -828,6 +918,7 @@ def _read_operations(bot_name, start, end):
             'request_id': request_id or None,
             'run_id': run_id or None,
             'session_id': session_id or None,
+            '_session_key': _raw_key(data.get('session_id')),
             'models': models,
             'created_at': _ts_out(created),
             'updated_at': _ts_out(updated),
@@ -872,14 +963,19 @@ def _insert_run(runs, key, entry):
 
 def _build_by_run(cron_rows, sessions, smu_rows, operations):
     runs = {}
-    session_ids = {rec['session_id'] for rec in sessions}
+    session_by_key = {}
+    for rec in sessions:
+        key = rec.get('_session_key')
+        if key is not None:
+            session_by_key.setdefault(key, rec)
     smu_by_session = defaultdict(list)
     for row in smu_rows:
         smu_by_session[row['session_id']].append(row)
     ops_by_session = defaultdict(list)
     for op in operations:
-        if op['session_id'] and op['session_id'] in session_ids:
-            ops_by_session[op['session_id']].append(op)
+        rec = session_by_key.get(op.get('_session_key'))
+        if rec is not None:
+            ops_by_session[rec['session_id']].append(op)
 
     for rec in sessions:
         sid = rec['session_id']
@@ -957,7 +1053,7 @@ def _build_by_run(cron_rows, sessions, smu_rows, operations):
             _insert_run(runs, key, entry)
 
     for op in operations:
-        if op['session_id'] and op['session_id'] in session_ids:
+        if op.get('_session_key') in session_by_key:
             continue
         reason = 'No matching session usage row in state.db:sessions; token usage unavailable'
         key = op['run_id'] or op['request_id']

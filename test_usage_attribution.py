@@ -1434,6 +1434,197 @@ class UsageAttributionTests(unittest.TestCase):
         self.assertTrue(alpha['by_model'])
         self.assertTrue(any(len(run_id) <= ua.MAX_ID_CHARS for run_id in alpha['by_run']))
 
+    def test_redacted_session_join_and_legacy_model_keys_bounded(self):
+        now = datetime.now(timezone.utc)
+        recent = (now - timedelta(minutes=20)).isoformat()
+        raw_id_a = 'token=session-join-secret-a'
+        raw_id_b = 'token=session-join-secret-b'
+        long_model = 'm' * 5000
+        self.write_state(
+            self.alpha,
+            sessions=[
+                self.session(
+                    id=raw_id_a, model=long_model,
+                    started_at=(now - timedelta(minutes=50)).timestamp(),
+                    ended_at=(now - timedelta(minutes=35)).timestamp(),
+                    input_tokens=10, output_tokens=5, total_tokens=15,
+                    cache_read_tokens=1, cache_write_tokens=1, reasoning_tokens=1,
+                ),
+                self.session(
+                    id=raw_id_b, model=long_model,
+                    started_at=(now - timedelta(minutes=40)).timestamp(),
+                    ended_at=(now - timedelta(minutes=25)).timestamp(),
+                    input_tokens=20, output_tokens=10, total_tokens=30,
+                    cache_read_tokens=2, cache_write_tokens=2, reasoning_tokens=2,
+                ),
+            ],
+            smu=[
+                self.smu(
+                    session_id=raw_id_a, model='aux-join-a', task='compression',
+                    api_call_count=2, input_tokens=3, output_tokens=2,
+                    cache_read_tokens=1, cache_write_tokens=1, reasoning_tokens=1,
+                ),
+                self.smu(
+                    session_id=raw_id_b, model='aux-join-b', task='summary',
+                    api_call_count=1, input_tokens=4, output_tokens=1,
+                    cache_read_tokens=1, cache_write_tokens=1, reasoning_tokens=1,
+                ),
+            ],
+        )
+        self.write_operations([
+            self.op(
+                request_id='req-join-a', session_id=raw_id_a, run_id='run-join-a',
+                requested_model='op-model-a', actual_model='op-model-a',
+                created_at=recent, updated_at=recent,
+            ),
+            self.op(
+                request_id='req-join-b', session_id=raw_id_b, run_id='run-join-b',
+                requested_model='op-model-b', actual_model='op-model-b',
+                created_at=recent, updated_at=recent,
+            ),
+        ])
+        result = b.get_bot_usage('alpha', days=7)
+        self.assert_metric_tree(result)
+        alpha = result['bots'][0]
+
+        # Raw session identifiers are used for joins, while outputs stay redacted.
+        self.assertEqual(set(alpha['by_run']), {'run-join-a', 'run-join-b'})
+        run_a = alpha['by_run']['run-join-a']
+        run_b = alpha['by_run']['run-join-b']
+        self.assertEqual(run_a['session_id'], 'token=[REDACTED]')
+        self.assertEqual(run_b['session_id'], 'token=[REDACTED]#1')
+        self.assertEqual(
+            set(run_a['models']), {long_model[:ua.MAX_TEXT], 'aux-join-a', 'op-model-a'}
+        )
+        self.assertEqual(
+            set(run_b['models']), {long_model[:ua.MAX_TEXT], 'aux-join-b', 'op-model-b'}
+        )
+        self.assertNotIn('aux-join-b', run_a['models'])
+        self.assertNotIn('aux-join-a', run_b['models'])
+        self.assertEqual(alpha['by_context']['aux:compression']['usage']['total_tokens']['value'], 5)
+        self.assertEqual(alpha['by_context']['aux:summary']['usage']['total_tokens']['value'], 5)
+        self.assertNotIn('unknown', alpha['by_context'])
+
+        # Legacy model grouping keys are bounded and align with attribution keys.
+        self.assertEqual(set(alpha['by_model']), {long_model[:ua.MAX_TEXT]})
+        self.assertEqual(set(result['by_model']), {long_model[:ua.MAX_TEXT]})
+        for key in list(alpha['by_model']) + list(result['by_model']):
+            self.assertLessEqual(len(key), ua.MAX_TEXT)
+        serialized = json.dumps(result)
+        for secret in (raw_id_a, raw_id_b, 'session-join-secret-a', 'session-join-secret-b'):
+            self.assertNotIn(secret, serialized)
+
+    def test_dangling_symlink_audit_and_malformed_numeric_rows_degrade_safely(self):
+        audit_path = self.alpha / 'cron' / 'usage_audit.jsonl'
+        audit_path.symlink_to(self.root / 'missing-audit.jsonl')
+        result = b.get_bot_usage('alpha', days=7)
+        self.assert_metric_tree(result)
+        alpha = result['bots'][0]
+        prov = {item['name']: item for item in alpha['provenance']}[ua.CRON_SOURCE]
+        self.assertIs(prov['present'], True)
+        self.assertIs(prov['available'], False)
+        self.assertEqual(prov['measurement'], 'unavailable')
+        self.assertTrue(prov['reason'])
+        self.assertEqual(alpha['by_source']['cron_usage_audit']['usage']['total_tokens']['status'],
+                         'unavailable')
+        self.assertIsNone(alpha['by_source']['cron_usage_audit']['usage']['total_tokens']['value'])
+
+        audit_path.unlink()
+        self.write_state(self.alpha)
+        now = datetime.now(timezone.utc)
+        self.write_audit(self.alpha, [
+            self.cron(
+                fire_id='fire-valid', ts=(now - timedelta(hours=1)).isoformat(),
+                job_id='job-valid', model='model-valid',
+                prompt_tokens=10, completion_tokens=5, total_tokens=15, duration_ms=200,
+            ),
+            self.cron(
+                fire_id='fire-huge-ts', ts=10 ** 400,
+                job_id='job-valid', model='model-valid',
+                prompt_tokens=900, completion_tokens=90, total_tokens=990,
+            ),
+            self.cron(
+                fire_id='fire-bad-types', ts=(now - timedelta(minutes=30)).isoformat(),
+                prompt_tokens=True, completion_tokens=-9, total_tokens=1.5,
+                cache_read_tokens=True, cache_write_tokens=-1, reasoning_tokens=2.5,
+                duration_ms=True,
+            ),
+            self.cron(
+                fire_id='fire-huge-count', ts=(now - timedelta(minutes=20)).isoformat(),
+                prompt_tokens=2 ** 100, completion_tokens=1, total_tokens=2 ** 100 + 1,
+                cache_read_tokens=2 ** 100, cache_write_tokens=0, reasoning_tokens=0,
+                duration_ms=10,
+            ),
+        ])
+        result = b.get_bot_usage('alpha', days=7)
+        self.assert_metric_tree(result)
+        alpha = result['bots'][0]
+        self.assertEqual(alpha['errors'], {})
+        self.assertEqual(
+            (alpha['cron_runs'], alpha['cron_prompt_tokens'], alpha['cron_completion_tokens'],
+             alpha['cron_total_tokens'], alpha['avg_duration_ms']),
+            (3, 10, 6, 15, 105.0),
+        )
+        self.assertNotIn('fire-huge-ts', alpha['by_run'])
+        self.assertIn('fire-valid', alpha['by_run'])
+        self.assertEqual(
+            alpha['by_run']['fire-valid']['usage']['total_tokens']['value'], 15
+        )
+        bad = alpha['by_run']['fire-bad-types']
+        for field in USAGE_FIELDS:
+            self.assertEqual(bad['usage'][field]['status'], 'unavailable')
+            self.assertIsNone(bad['usage'][field]['value'])
+            self.assertTrue(bad['usage'][field]['reason'])
+        for field in CACHE_FIELDS:
+            self.assertEqual(bad['cache'][field]['status'], 'unavailable')
+            self.assertIsNone(bad['cache'][field]['value'])
+        huge = alpha['by_run']['fire-huge-count']
+        self.assertEqual(huge['usage']['input_tokens']['status'], 'unavailable')
+        self.assertIsNone(huge['usage']['input_tokens']['value'])
+        self.assertEqual(huge['usage']['output_tokens']['value'], 1)
+        self.assertEqual(huge['usage']['total_tokens']['status'], 'unavailable')
+        self.assertEqual(huge['cache']['cache_read_tokens']['status'], 'unavailable')
+        serialized = json.dumps(result)
+        self.assertNotIn(str(2 ** 100), serialized)
+        self.assertNotIn(str(10 ** 400), serialized)
+        self.assertNotIn('fire-huge-ts', serialized)
+
+    def test_source_errors_and_fallback_reasons_are_redacted_and_bounded(self):
+        long_error = 'Bearer ' + 'x' * 5000 + ' detail ' + 'y' * 5000
+        with mock.patch.object(b, '_trusted_read_text', side_effect=b.BridgeError(long_error)):
+            result = b.get_bot_usage('alpha', days=7)
+        self.assert_metric_tree(result)
+        alpha = result['bots'][0]
+        prov = {item['name']: item for item in alpha['provenance']}[ua.CRON_SOURCE]
+        self.assertTrue(prov['reason'])
+        self.assertLessEqual(len(prov['reason']), 300)
+        serialized = json.dumps(result)
+        self.assertNotIn('x' * 100, serialized)
+        self.assertNotIn('y' * 100, serialized)
+
+        with mock.patch.object(ua, 'cron_usage_rows', side_effect=RuntimeError(long_error)):
+            result = b.get_bot_usage('alpha', days=7)
+        self.assert_metric_tree(result)
+        alpha = result['bots'][0]
+        self.assertIn('cron', alpha['errors'])
+        self.assertLessEqual(len(alpha['errors']['cron']), 300)
+        serialized = json.dumps(result)
+        self.assertNotIn('x' * 100, serialized)
+        self.assertNotIn('y' * 100, serialized)
+
+        with mock.patch.object(
+            ua, 'attribute_bot',
+            side_effect=RuntimeError('Bearer ' + 'z' * 5000 + ' detail ' + 'w' * 5000),
+        ):
+            result = b.get_bot_usage('alpha', days=7)
+        self.assert_metric_tree(result)
+        alpha = result['bots'][0]
+        self.assertIn('attribution', alpha['errors'])
+        self.assertLessEqual(len(alpha['errors']['attribution']), 300)
+        serialized = json.dumps(result)
+        self.assertNotIn('z' * 100, serialized)
+        self.assertNotIn('w' * 100, serialized)
+
     # ------------------------------------------------------------------
     # 4. Backward compatibility and MCP catalog/governance
     # ------------------------------------------------------------------
