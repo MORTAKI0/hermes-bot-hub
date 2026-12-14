@@ -160,10 +160,8 @@ def _mcp_gate(profile, safe_name, summary):
     reasons = []
     if not summary.get('enabled', False):
         reasons.append(f'MCP connector disabled by profile: {safe_name}')
-    platforms = profile['platform_toolsets']
-    if platforms and not any(
-        isinstance(items, list) and safe_name in items for items in platforms.values()
-    ):
+    api_toolsets = profile['platform_toolsets'].get('api_server')
+    if isinstance(api_toolsets, list) and safe_name not in api_toolsets:
         reasons.append(f'MCP connector not enabled in platform_toolsets: {safe_name}')
     return not reasons, reasons
 

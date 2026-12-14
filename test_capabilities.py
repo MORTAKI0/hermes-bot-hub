@@ -734,6 +734,31 @@ class CapabilityTests(unittest.TestCase):
         self.assertEqual(docs['reason'],
                          'MCP connector not enabled in platform_toolsets: docs')
 
+    def test_profile_mcp_gating_uses_api_server_scope(self):
+        self.state()
+        self.set_config(self.home, {
+            'mcp_servers': {'docs': {'enabled': True, 'url': 'https://docs.example.test/mcp'}},
+            'platform_toolsets': {'telegram': ['memory']},
+        })
+        result = self.get()
+        self.assert_consistent(result)
+        docs = self.features(result)['mcp:docs']
+        self.assertTrue(docs['profile_enabled'])
+        self.assertTrue(docs['enabled'])
+        self.assertEqual(docs['status'], 'enabled')
+
+        self.set_config(self.home, {
+            'mcp_servers': {'docs': {'enabled': True, 'url': 'https://docs.example.test/mcp'}},
+            'platform_toolsets': {'api_server': ['memory'], 'telegram': ['docs']},
+        })
+        result = self.get()
+        self.assert_consistent(result)
+        docs = self.features(result)['mcp:docs']
+        self.assertFalse(docs['profile_enabled'])
+        self.assertEqual(docs['status'], 'disabled')
+        self.assertEqual(docs['reason'],
+                         'MCP connector not enabled in platform_toolsets: docs')
+
     def test_toolset_gates_do_not_affect_features_without_toolset(self):
         self.state()
         self.set_config(self.home, {
