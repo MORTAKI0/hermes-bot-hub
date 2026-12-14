@@ -3,6 +3,7 @@ from collections import defaultdict
 from datetime import datetime, timezone
 import json
 import math
+import time
 
 import wave1 as w
 from wave2 import allowed
@@ -34,6 +35,7 @@ def get_fleet_overview(stale_after_seconds: int = 120) -> dict:
     for name in visible_bots():
         status = w.get_bot_status(name, stale_after_seconds)
         bot = {key: status[key] for key in ('bot', 'status', 'served', 'parked', 'credential_state',
+                                            'api_credential_state', 'provider_authenticated', 'inference_ready',
                                             'provider', 'model')}
         try:
             jobs = w.list_bot_jobs(name)['jobs']
@@ -213,3 +215,334 @@ def get_bot_usage(bot: str = '', days: int = 7) -> dict:
     return dict(days=days, bots=bots, totals=public_usage(fleet),
                 by_model={key: public_usage(counts) for key, counts in fleet_models.items()},
                 gateway_metrics_today=gateway_metrics_today(), observed_at=observed.isoformat())
+
+
+# Allowlisted inference-provider environment variable mappings.
+# Never include API_SERVER_KEY, messaging tokens, HERMES_HOME, or OAuth auth.json.
+PROVIDER_ENV_KEYS = {
+    'opencode-go': ('OPENCODE_GO_API_KEY',),
+    'opencode': ('OPENCODE_API_KEY',),
+    'openrouter': ('OPENROUTER_API_KEY',),
+    'openai': ('OPENAI_API_KEY',),
+    'anthropic': ('ANTHROPIC_API_KEY',),
+    'deepseek': ('DEEPSEEK_API_KEY',),
+    'google': ('GEMINI_API_KEY', 'GOOGLE_API_KEY'),
+    'gemini': ('GEMINI_API_KEY', 'GOOGLE_API_KEY'),
+    'xai': ('XAI_API_KEY',),
+    'groq': ('GROQ_API_KEY',),
+    'mistral': ('MISTRAL_API_KEY',),
+    'glm': ('GLM_API_KEY', 'ZHIPU_API_KEY'),
+    'zhipu': ('ZHIPU_API_KEY', 'GLM_API_KEY'),
+    'minimax': ('MINIMAX_API_KEY',),
+    'moonshot': ('MOONSHOT_API_KEY',),
+    'together': ('TOGETHER_API_KEY',),
+    'fireworks': ('FIREWORKS_API_KEY',),
+    'perplexity': ('PERPLEXITY_API_KEY',),
+    'nous': ('NOUS_API_KEY',),
+    'ollama': ('OLLAMA_API_KEY',),
+}
+
+PROVIDER_OPTIONAL_ENV_KEYS = {
+    'opencode-go': ('OPENCODE_GO_BASE_URL',),
+    'opencode': ('OPENCODE_BASE_URL',),
+    'openai': ('OPENAI_BASE_URL',),
+    'anthropic': ('ANTHROPIC_BASE_URL',),
+    'ollama': ('OLLAMA_HOST', 'OLLAMA_BASE_URL'),
+}
+
+# Providers that may authenticate via auth.json OAuth even without an env API key.
+OAUTH_CAPABLE_PROVIDERS = frozenset({'nous', 'anthropic', 'openai', 'openai-codex', 'google', 'gemini'})
+
+
+def _usable_provider_secret(value):
+    if not isinstance(value, str):
+        return False
+    cleaned = value.strip()
+    if len(cleaned) < 8:
+        return False
+    lowered = cleaned.lower()
+    return not any(tok in lowered for tok in ('changeme', 'change-me', 'placeholder', 'your-key', 'your_key'))
+
+
+def _normalize_provider(provider):
+    if not isinstance(provider, str) or not provider.strip():
+        raise b.BridgeError('Provider name must be a non-empty string')
+    slug = provider.strip().lower()
+    if any(c in slug for c in '\r\n\x00/\\ '):
+        raise b.BridgeError('Invalid provider name')
+    return slug
+
+
+def profile_provider_auth(home):
+    """Inspect profile-local .env and auth.json presence without exposing any secret values."""
+    env_vars = b._read_env_vars(home)
+    auth_json = home / 'auth.json'
+    auth_json_present = auth_json.is_file() and not auth_json.is_symlink()
+    providers = {}
+    authenticated = []
+    for slug, key_names in PROVIDER_ENV_KEYS.items():
+        present = [k for k in key_names if _usable_provider_secret(env_vars.get(k))]
+        optional_present = [k for k in PROVIDER_OPTIONAL_ENV_KEYS.get(slug, ()) if (env_vars.get(k) or '').strip()]
+        has_env = bool(present)
+        if has_env:
+            authenticated.append(slug)
+        providers[slug] = dict(
+            provider=slug,
+            env_vars=list(key_names),
+            configured_env_vars=present,
+            configured_optional_vars=optional_present,
+            authenticated=has_env,
+            source='profile_env' if has_env else ('auth_json_possible' if auth_json_present and slug in OAUTH_CAPABLE_PROVIDERS else 'missing'),
+        )
+    return dict(
+        authenticated_providers=sorted(authenticated),
+        auth_json_present=auth_json_present,
+        providers=providers,
+    )
+
+
+def provider_authenticated_in_profile(provider, auth_info):
+    """Return True/False/'unknown' for whether *provider* is authenticated in this profile."""
+    if not isinstance(provider, str) or not provider.strip():
+        return False
+    slug = provider.strip().lower()
+    entry = auth_info['providers'].get(slug)
+    if entry is None:
+        return 'unknown'
+    if entry['authenticated']:
+        return True
+    if slug in OAUTH_CAPABLE_PROVIDERS and auth_info.get('auth_json_present'):
+        return 'unknown'
+    return False
+
+
+def get_bot_provider_auth_status(bot: str, provider: str = '') -> dict:
+    """Report profile-scoped inference provider authentication readiness separately from API_SERVER_KEY."""
+    if not isinstance(provider, str):
+        raise b.BridgeError('provider must be a string')
+    name, home = b._profile_home(bot)
+    key = b._existing_key(home)
+    api_state = 'configured' if b._usable_key(key) else ('invalid' if key else 'missing')
+    configured = w.route(home)
+    auth_info = profile_provider_auth(home)
+    filter_slug = _normalize_provider(provider) if provider.strip() else ''
+
+    if filter_slug:
+        if filter_slug in auth_info['providers']:
+            rows = [auth_info['providers'][filter_slug]]
+        else:
+            rows = [dict(
+                provider=filter_slug,
+                env_vars=[],
+                configured_env_vars=[],
+                configured_optional_vars=[],
+                authenticated='unknown',
+                source='unmapped_provider',
+            )]
+    else:
+        rows = [auth_info['providers'][slug] for slug in sorted(auth_info['providers'])]
+
+    configured_prov = configured.get('provider') or ''
+    configured_prov_auth = (
+        provider_authenticated_in_profile(configured_prov, auth_info)
+        if configured_prov else False
+    )
+    inference_ready = bool(
+        api_state == 'configured'
+        and configured_prov
+        and configured.get('model')
+        and configured_prov_auth is not False
+    )
+    return dict(
+        bot=name,
+        api_credential_state=api_state,
+        credential_state=api_state,
+        configured_model=configured,
+        configured_provider_authenticated=configured_prov_auth,
+        inference_ready=inference_ready,
+        authenticated_providers=auth_info['authenticated_providers'],
+        auth_json_present=auth_info['auth_json_present'],
+        providers=rows,
+        observed_at=w.now(),
+    )
+
+
+def sync_bot_provider_credentials(
+    bot: str,
+    providers: list[str],
+    source_bot: str = 'default',
+    overwrite: bool = False,
+    dry_run: bool = True,
+) -> dict:
+    """Explicitly copy allowlisted provider API keys from an authorized source profile into a bot's .env.
+
+    Secret values are never returned, logged, or audited; only variable names and statuses are reported.
+    OAuth auth.json files, API_SERVER_KEY, and messaging tokens are never copied.
+    """
+    if type(overwrite) is not bool or type(dry_run) is not bool:
+        raise b.BridgeError('overwrite and dry_run must be booleans')
+    if not isinstance(providers, list) or not providers or not all(isinstance(x, str) and x.strip() for x in providers):
+        raise b.BridgeError('providers must be a non-empty list of provider slugs')
+    if not isinstance(source_bot, str) or not source_bot.strip():
+        raise b.BridgeError('source_bot must be "default" or a valid profile ID')
+
+    target_name, target_home = b._profile_home(bot)
+    source_norm = source_bot.strip().lower()
+    if source_norm == target_name:
+        raise b.BridgeError('source_bot and target bot must be different')
+    if source_norm == 'default':
+        source_home = b.PROFILES.parent
+        if not source_home.is_dir():
+            raise b.BridgeError('Default Hermes home directory is unavailable')
+    else:
+        source_norm, source_home = b._profile_home(source_norm)
+
+    normalized_providers = []
+    seen = set()
+    for raw in providers:
+        slug = _normalize_provider(raw)
+        if slug not in PROVIDER_ENV_KEYS:
+            raise b.BridgeError(f'Unsupported provider for credential sync: {slug}')
+        if slug not in seen:
+            seen.add(slug)
+            normalized_providers.append(slug)
+
+    w.authorize_provider_credential_sync(target_name, source_norm, normalized_providers)
+
+    source_env = b._read_env_vars(source_home)
+    target_env = b._read_env_vars(target_home)
+
+    to_write = {}
+    skipped_existing = []
+    missing_in_source = []
+    for slug in normalized_providers:
+        primary_keys = PROVIDER_ENV_KEYS[slug]
+        found_primary = False
+        for env_key in primary_keys:
+            val = source_env.get(env_key)
+            if _usable_provider_secret(val):
+                found_primary = True
+                if not overwrite and _usable_provider_secret(target_env.get(env_key)):
+                    skipped_existing.append(env_key)
+                else:
+                    to_write[env_key] = val
+        if not found_primary:
+            missing_in_source.append(slug)
+            continue
+        for opt_key in PROVIDER_OPTIONAL_ENV_KEYS.get(slug, ()):
+            opt_val = (source_env.get(opt_key) or '').strip()
+            if opt_val:
+                if not overwrite and (target_env.get(opt_key) or '').strip():
+                    skipped_existing.append(opt_key)
+                else:
+                    to_write[opt_key] = opt_val
+
+    result = dict(
+        bot=target_name,
+        source_bot=source_norm,
+        providers=normalized_providers,
+        dry_run=dry_run,
+        overwrite=overwrite,
+        applied=False,
+        will_copy_keys=sorted(to_write.keys()),
+        copied_keys=[],
+        skipped_existing_keys=sorted(set(skipped_existing)),
+        missing_in_source_providers=missing_in_source,
+        observed_at=w.now(),
+    )
+
+    if dry_run:
+        result['status'] = 'preview' if to_write else ('missing_in_source' if missing_in_source else 'already_configured')
+        return result
+
+    if to_write:
+        b._atomic_install_env_vars(target_home, to_write)
+        result['applied'] = True
+        result['copied_keys'] = sorted(to_write.keys())
+        result['status'] = 'synced' if not missing_in_source else 'partial_sync'
+    else:
+        result['status'] = 'missing_in_source' if missing_in_source else 'already_configured'
+
+    result['provider_auth'] = get_bot_provider_auth_status(target_name)
+    w.record_audit(target_name, 'sync_bot_provider_credentials', 'admin', outcome=result['status'])
+    return result
+
+
+async def test_bot_inference(
+    bot: str,
+    prompt: str = 'Reply with OK.',
+    max_tokens: int = 16,
+    timeout_seconds: int = 20,
+) -> dict:
+    """Run a lightweight profile-scoped inference probe to verify end-to-end model readiness."""
+    if not isinstance(prompt, str) or not prompt.strip() or len(prompt) > 500:
+        raise b.BridgeError('prompt must be 1-500 characters')
+    if type(max_tokens) is not int or not 1 <= max_tokens <= 64:
+        raise b.BridgeError('max_tokens must be an integer from 1 to 64')
+    if type(timeout_seconds) is not int or not 1 <= timeout_seconds <= 60:
+        raise b.BridgeError('timeout_seconds must be an integer from 1 to 60')
+
+    name, home = b._profile_home(bot)
+    configured = w.route(home)
+    key = b._existing_key(home)
+    api_state = 'configured' if b._usable_key(key) else ('invalid' if key else 'missing')
+    auth_info = profile_provider_auth(home)
+    prov = configured.get('provider') or ''
+    model = configured.get('model') or ''
+    prov_auth = provider_authenticated_in_profile(prov, auth_info) if prov else False
+
+    base = dict(
+        bot=name,
+        provider=prov,
+        model=model,
+        api_credential_state=api_state,
+        provider_authenticated=prov_auth,
+        observed_at=w.now(),
+    )
+    if api_state != 'configured':
+        return dict(base, ready=False, code='api_key_missing',
+                    error='Bot Hub API_SERVER_KEY is missing or invalid for this profile')
+    if not prov or not model:
+        return dict(base, ready=False, code='model_not_configured',
+                    error='No primary provider/model is configured for this profile')
+    if prov_auth is False:
+        return dict(base, ready=False, code='provider_not_authenticated',
+                    error=f'Provider "{prov}" has no usable credential in this profile .env')
+
+    started = time.monotonic()
+    resp = await b._api(
+        name,
+        'POST',
+        '/v1/chat/completions',
+        payload={
+            'model': model,
+            'messages': [{'role': 'user', 'content': prompt.strip()}],
+            'max_tokens': max_tokens,
+            'temperature': 0,
+            'stream': False,
+        },
+        timeout=float(timeout_seconds),
+        existing_only=True,
+    )
+    latency_ms = round((time.monotonic() - started) * 1000, 1)
+    if resp.get('error'):
+        err = w.redact(resp['error'])
+        lowered = str(err).lower()
+        code = resp.get('code') or (
+            'provider_not_authenticated'
+            if any(p in lowered for p in ('not connected', 'no api key', 'unauthorized', 'invalid api key', 'authentication'))
+            else 'inference_failed'
+        )
+        w.record_audit(name, 'test_bot_inference', 'operate', outcome='error', error=str(err))
+        return dict(base, ready=False, latency_ms=latency_ms, http_status=resp.get('http_status'),
+                    code=code, error=err)
+
+    preview = ''
+    choices = resp.get('choices')
+    if isinstance(choices, list) and choices and isinstance(choices[0], dict):
+        msg = choices[0].get('message')
+        if isinstance(msg, dict) and isinstance(msg.get('content'), str):
+            preview = msg['content'].strip()[:200]
+    w.record_audit(name, 'test_bot_inference', 'operate', outcome='success')
+    return dict(base, ready=True, latency_ms=latency_ms, http_status=200,
+                response_preview=w.redact(preview))

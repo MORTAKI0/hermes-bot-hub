@@ -72,6 +72,22 @@ def policy():
                     raise ValueError()
                 if not set(tiers) <= {'read', 'operate', 'admin'}:
                     raise ValueError()
+        if 'provider_credentials' in data:
+            creds = data['provider_credentials']
+            if not isinstance(creds, dict):
+                raise ValueError()
+            if 'allow_copy_from_default' in creds and type(creds['allow_copy_from_default']) is not bool:
+                raise ValueError()
+            if 'allowed_sources' in creds:
+                sources = creds['allowed_sources']
+                if not isinstance(sources, list) or not all(
+                    isinstance(x, str) and (x == 'default' or b.PROFILE_ID.fullmatch(x)) for x in sources
+                ):
+                    raise ValueError()
+            if 'allowed_providers' in creds:
+                provs = creds['allowed_providers']
+                if not isinstance(provs, list) or not all(isinstance(x, str) and x for x in provs):
+                    raise ValueError()
         return data
     except (ValueError, OSError):
         raise b.BridgeError('Invalid policy file; access denied') from None
@@ -99,6 +115,30 @@ def authorize_bot_creation(bot_id):
     if not isinstance(patterns, list) or not any(isinstance(pat, str) and fnmatchcase(bot_id, pat) for pat in patterns):
         raise b.BridgeError('Policy denies creating this bot ID (does not match bot_creation.allowed_patterns)')
     return cfg
+
+
+def authorize_provider_credential_sync(target_bot, source_bot, providers):
+    p = policy()
+    if p is None:
+        return
+    authorize(target_bot, 'admin')
+    creds = p.get('provider_credentials')
+    if source_bot == 'default':
+        tiers = scope(p, 'allowed_tiers', '', [])
+        if not isinstance(tiers, list) or 'admin' not in tiers:
+            raise b.BridgeError('Policy denies copying provider credentials from default profile (global admin tier required)')
+        if isinstance(creds, dict) and creds.get('allow_copy_from_default') is False:
+            raise b.BridgeError('Policy denies copying provider credentials from default profile')
+    else:
+        authorize(source_bot, 'read')
+    if isinstance(creds, dict):
+        if 'allowed_sources' in creds and source_bot not in creds['allowed_sources']:
+            raise b.BridgeError('Policy denies copying provider credentials from this source profile')
+        if 'allowed_providers' in creds:
+            allowed_provs = creds['allowed_providers']
+            for prov in providers:
+                if not any(fnmatchcase(prov, pat) for pat in allowed_provs):
+                    raise b.BridgeError(f'Policy denies syncing credentials for provider: {prov}')
 
 
 def register_bot_in_policy(bot_id):
@@ -285,15 +325,54 @@ def route(home):
 
 
 MODEL_CODE = '''import json, sys, os
+from pathlib import Path
 import hermes_yaml as yaml
 p = json.load(sys.stdin)
 os.environ['HERMES_HOME'] = p['home']
+try:
+    from hermes_cli.env_loader import load_hermes_dotenv
+    load_hermes_dotenv(hermes_home=Path(p['home']), project_env=None)
+except ImportError:
+    pass
 from hermes_cli.model_assignment import validated_main_model_selection, apply_main_model_assignment
 cfg = yaml.safe_load(p['content']) or {}
-selection = validated_main_model_selection(cfg, p['provider'], p['model'], p['base_url'])
+try:
+    selection = validated_main_model_selection(cfg, p['provider'], p['model'], p['base_url'])
+except Exception as exc:
+    print(json.dumps({
+        'ok': False,
+        'error_type': type(exc).__name__,
+        'error': str(exc),
+    }))
+    raise SystemExit(0)
 cfg['model'] = apply_main_model_assignment(cfg.get('model'), selection)
-print(json.dumps({'content': yaml.safe_dump(cfg, sort_keys=False)}))
+print(json.dumps({'ok': True, 'content': yaml.safe_dump(cfg, sort_keys=False)}))
 '''
+
+
+def _model_error_payload(bot_name, provider, model, error_type, error_text):
+    clean = redact(str(error_text or 'Model assignment rejected').strip())
+    lowered = clean.lower()
+    is_auth = any(phrase in lowered for phrase in (
+        'is not connected', 'no api key', 'login was found', 'not authenticated',
+        'missing api key', 'credentials found',
+    ))
+    code = 'provider_not_authenticated' if is_auth else 'model_assignment_rejected'
+    hint = (
+        f'Provider "{provider}" has no usable credential in profile "{bot_name}". '
+        f'Run sync_bot_provider_credentials(bot="{bot_name}", providers=["{provider}"], dry_run=False) '
+        f'or authenticate via `hermes -p {bot_name} model`, then retry set_bot_model.'
+        if is_auth else
+        'Check that the provider, model identifier, and base_url are valid for this Hermes profile.'
+    )
+    return dict(
+        code=code,
+        error_type=str(error_type or 'ModelAssignmentRejected'),
+        error=clean,
+        provider=provider,
+        model=model,
+        hint=hint,
+    )
 
 
 def validate_route(provider, model, base_url):
@@ -307,8 +386,14 @@ def validate_route(provider, model, base_url):
 def prepare_model(home, provider, model, base_url):
     validate_route(provider, model, base_url)
     # Tests stub this boundary; native validation errors always fail closed.
-    return b._run_hermes(MODEL_CODE, dict(home=str(home), content=b._trusted_read_text(home / 'config.yaml') or '{}',
-                                        provider=provider, model=model, base_url=base_url))['content']
+    res = b._run_hermes(MODEL_CODE, dict(home=str(home), content=b._trusted_read_text(home / 'config.yaml') or '{}',
+                                         provider=provider, model=model, base_url=base_url))
+    if isinstance(res, dict) and res.get('ok') is False:
+        details = _model_error_payload(home.name, provider, model, res.get('error_type'), res.get('error'))
+        exc = b.BridgeError(f"{details['error_type']}: {details['error']}")
+        exc.structured = details
+        raise exc
+    return res['content']
 
 
 def cron_home(home):
@@ -355,7 +440,14 @@ def set_bot_model(bot: str, provider: str, model: str, base_url: str = '', expec
         mismatch = conflict(home, expected_revision or rev)
         if mismatch:
             return mismatch
-        content = prepare_model(home, provider, model, base_url)
+        try:
+            content = prepare_model(home, provider, model, base_url)
+        except b.BridgeError as exc:
+            details = getattr(exc, 'structured', None)
+            if isinstance(details, dict):
+                record_audit(name, 'set_bot_model', 'operate', rev, outcome='error', error=details['error'])
+                return dict(result, **details)
+            raise
         effective = config_route(parse_config(content))
         if not model_allowed(name, effective['provider'], effective['model']):
             raise b.BridgeError('Policy denies the validated provider/model')
@@ -450,8 +542,13 @@ async def list_bot_models(bot: str, refresh: bool = False, provider: str = '', q
     configured = route(home)
     key = b._existing_key(home)
     auth = 'configured' if b._usable_key(key) else ('invalid' if key else 'missing')
-    result = dict(bot=name, **configured, current=configured, revision=profile_revision(home), credential_state=auth,
-                  observed_at=now(), availability='unknown', models=[], total_matched=0, truncated=False)
+    provider_auth = b.wave5.profile_provider_auth(home)
+    result = dict(bot=name, **configured, current=configured, revision=profile_revision(home),
+                  credential_state=auth, api_credential_state=auth,
+                  profile_authenticated_providers=provider_auth['authenticated_providers'],
+                  auth_json_present=provider_auth['auth_json_present'],
+                  observed_at=now(), availability='unknown', authenticated_availability='unknown',
+                  models=[], total_matched=0, truncated=False)
     if auth != 'configured':
         return result
     options = await b._api(name, 'GET', '/api/model/options', params={'refresh': str(bool(refresh)).lower()})
@@ -482,9 +579,25 @@ async def list_bot_models(bot: str, refresh: bool = False, provider: str = '', q
         model = item.get('model', item.get('id', ''))
         if isinstance(provider, str) and isinstance(model, str) and model_allowed(name, provider, model):
             entry = {k: item[k] for k in ('capabilities', 'pricing', 'context_length', 'name') if k in item}
-            entry.update(provider=provider, model=model, availability='unavailable' if item.get('unavailable') else ('available' if item.get('available', True) else 'configured_only'))
+            catalog_avail = 'unavailable' if item.get('unavailable') else ('available' if item.get('available', True) else 'configured_only')
+            prof_auth = b.wave5.provider_authenticated_in_profile(provider, provider_auth)
+            ready = catalog_avail == 'available' and prof_auth is not False
+            entry.update(
+                provider=provider,
+                model=model,
+                availability=catalog_avail,
+                catalog_availability=catalog_avail,
+                profile_authenticated=prof_auth,
+                ready_for_profile=ready,
+            )
             result['models'].append(entry)
     result['availability'] = 'available' if any(x['availability'] == 'available' for x in result['models']) else 'configured_only'
+    if any(x['ready_for_profile'] for x in result['models']):
+        result['authenticated_availability'] = 'available'
+    elif result['availability'] == 'available':
+        result['authenticated_availability'] = 'unauthenticated_in_profile'
+    else:
+        result['authenticated_availability'] = 'configured_only'
     matched = [entry for entry in result['models']
                if (not provider_filter or entry['provider'].casefold() == provider_filter)
                and (not available_only or entry['availability'] == 'available')
@@ -574,11 +687,26 @@ def get_bot_status(bot: str, stale_after_seconds: int = 120) -> dict:
         configured = route(home)
     except b.BridgeError:
         configured = dict(provider=None, model=None, base_url=None)
-    return dict(bot=name, discovered=True, trusted=True, served=served, parked=parked, credential_state=auth,
+    try:
+        provider_auth = b.wave5.profile_provider_auth(home)
+        prov_authenticated = (
+            b.wave5.provider_authenticated_in_profile(configured['provider'], provider_auth)
+            if configured.get('provider') else False
+        )
+    except (b.BridgeError, OSError):
+        prov_authenticated = 'unknown'
+    inference_ready = bool(
+        served and not parked and auth == 'configured'
+        and configured.get('provider') and configured.get('model')
+        and prov_authenticated is not False
+    )
+    return dict(bot=name, discovered=True, trusted=True, served=served, parked=parked,
+                credential_state=auth, api_credential_state=auth,
+                provider_authenticated=prov_authenticated, inference_ready=inference_ready,
                 **configured, gateway_reachable=health['gateway_reachable'], heartbeat_fresh=health['heartbeat_fresh'],
                 admission='unknown', status='unknown' if health['status'] == 'unknown' else ('healthy' if served and not parked and auth == 'configured' else 'degraded'),
                 observed_at=now(), sources={'gateway': 'gateway_state.json and /proc', 'profile': 'local profile configuration'},
-                note='Gateway evidence does not predict admission of a future send.')
+                note='Gateway status reflects liveness and Bot Hub API key only; check provider_authenticated and inference_ready (or test_bot_inference) for model readiness.')
 
 
 def ledger(home, filename, table):

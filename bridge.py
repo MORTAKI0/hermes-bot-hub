@@ -217,6 +217,91 @@ def _read_env_file(home):
         os.close(fd)
 
 
+ENV_ASSIGNMENT_LINE = re.compile(r"^[ \t]*(?:export[ \t]+)?([A-Za-z_][A-Za-z0-9_]*)[ \t]*=(.*)$")
+
+
+def _parse_env_bytes(data):
+    """Parse KEY=VALUE assignments from .env bytes (last assignment wins)."""
+    if not data:
+        return {}
+    text = data.decode("utf-8", "surrogateescape")
+    parsed = {}
+    for line in text.splitlines():
+        match = ENV_ASSIGNMENT_LINE.match(line)
+        if match:
+            parsed[match.group(1)] = _env_key_value(match.group(2))
+    return parsed
+
+
+def _read_env_vars(home):
+    """Read and parse .env assignments without following symlinks."""
+    data = _read_env_file(home)
+    if data is None:
+        return {}
+    return _parse_env_bytes(data)
+
+
+def _with_env_vars(data, updates):
+    """Return new .env bytes with *updates* installed, preserving untouched lines."""
+    newline = "\r\n" if b"\r\n" in data else "\n"
+    if data and not data.endswith((b"\n", b"\r")):
+        data += newline.encode()
+    text = data.decode("utf-8", "surrogateescape")
+    remaining = dict(updates)
+    out = []
+    for raw_line in text.splitlines(keepends=True):
+        match = ENV_ASSIGNMENT_LINE.match(raw_line)
+        if match and match.group(1) in updates:
+            key = match.group(1)
+            if key in remaining:
+                ending = raw_line[len(raw_line.rstrip("\r\n")):] or newline
+                out.append(f"{key}={remaining.pop(key)}{ending}")
+            # Drop duplicate older assignments for updated keys so last-wins is unambiguous.
+            continue
+        out.append(raw_line)
+    for key, val in remaining.items():
+        out.append(f"{key}={val}{newline}")
+    return "".join(out).encode("utf-8", "surrogateescape")
+
+
+def _atomic_install_env_vars(home, updates):
+    """Atomically upsert *updates* into home/.env with 0600 permissions under dir flock."""
+    if not updates:
+        return
+    for key, val in updates.items():
+        if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", str(key)):
+            raise BridgeError("Invalid environment variable name")
+        if not isinstance(val, str) or any(c in val for c in "\r\n\x00"):
+            raise BridgeError(f"Invalid value for {key}")
+    dir_fd = os.open(home, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0))
+    try:
+        fcntl.flock(dir_fd, fcntl.LOCK_EX)
+        data = _read_env_file(home) or b""
+        updated = _with_env_vars(data, updates)
+        fd, tmp_name = tempfile.mkstemp(prefix=".env.bridge-", dir=str(home))
+        tmp = Path(tmp_name)
+        try:
+            os.fchmod(fd, 0o600)
+            with os.fdopen(fd, "wb", closefd=True) as handle:
+                handle.write(updated)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(tmp, home / ENV_NAME)
+            os.chmod(home / ENV_NAME, 0o600)
+            os.fsync(dir_fd)
+        except BaseException:
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+            raise
+    finally:
+        try:
+            fcntl.flock(dir_fd, fcntl.LOCK_UN)
+        finally:
+            os.close(dir_fd)
+
+
 def _existing_key(home):
     data = _read_env_file(home)
     if data is None:
@@ -1658,6 +1743,8 @@ for _tool_name, _tier in (
 
 for _tool_name, _tier in (
     ('get_fleet_overview', 'read'), ('provision_bot_api_key', 'admin'), ('get_bot_usage', 'read'),
+    ('get_bot_provider_auth_status', 'read'), ('sync_bot_provider_credentials', 'admin'),
+    ('test_bot_inference', 'operate'),
 ):
     globals()[_tool_name] = mcp.tool()(_govern(_tier)(getattr(wave5, _tool_name)))
 
