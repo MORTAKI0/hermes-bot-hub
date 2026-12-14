@@ -7,6 +7,7 @@ import uuid
 from urllib.parse import quote
 import wave1 as w
 import wave2 as v
+import run_budgets
 
 b = None
 
@@ -83,6 +84,25 @@ async def send_to_conversation(bot: str, session_id: str, message: str, request_
             return dict(result, replayed=True)
         if not b._usable_key(b._existing_key(home)):
             return audit(bot, 'send_to_conversation', dict(status='blocked', code='api_key_missing'))
+        budget = run_budgets.resolve_budget(bot)
+        if budget.get('configured'):
+            max_runs = budget['effective_values'].get('max_concurrent_runs')
+            if max_runs is not None:
+                active = db.execute(
+                    "SELECT COUNT(*) FROM operations WHERE bot=? "
+                    "AND status IN ('pending','running','unknown')",
+                    (bot,),
+                ).fetchone()[0]
+                if active >= max_runs:
+                    w.record_audit(
+                        bot, 'send_to_conversation', 'operate', outcome='blocked',
+                        error='budget_exceeded: max_concurrent_runs',
+                    )
+                    return dict(
+                        status='blocked', code='budget_exceeded',
+                        limit_kind='max_concurrent_runs', limit_value=max_runs,
+                        active_runs=active, applied=False, retry_restart_allowed=False,
+                    )
         stamp = w.now()
         db.execute('INSERT INTO operations VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
                    (bot, request_id, digest, 'owned_session', sid, '', provider, model, '', '', '', 'pending', None, '', stamp, stamp))

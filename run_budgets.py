@@ -8,6 +8,7 @@ database and never contains prompts, results, transcripts, or credentials.
 from contextlib import contextmanager
 import fcntl
 import hashlib
+from itertools import islice
 import json
 import math
 import os
@@ -23,8 +24,13 @@ CONFIG_NAME = 'run_budgets.json'
 LOCK_NAME = '.run_budgets.lock'
 STATE_NAME = 'run_budget_state.db'
 MAX_CONFIG_BYTES = 1024 * 1024
+MAX_CONFIG_BOTS = 4096
+MAX_STATE_JSON_BYTES = 256 * 1024
 MAX_STATES = 50
 MAX_TEXT = 500
+MAX_OBSERVED_COUNT = 10 ** 15
+MAX_EPOCH = 10_000_000_000
+MAX_OBSERVED_TIME = 10_000_000_000
 
 LIMIT_FIELDS = ('token_limit', 'turn_limit', 'time_limit_seconds', 'max_concurrent_runs')
 RUN_LIMIT_FIELDS = ('token_limit', 'turn_limit', 'time_limit_seconds')
@@ -34,6 +40,8 @@ BOUNDS = {
     'time_limit_seconds': (1, 604800),
     'max_concurrent_runs': (1, 1000),
 }
+MAX_LIMIT_VALUE = max(high for _, high in BOUNDS.values())
+TERMINAL_RUN_STATUSES = frozenset({'completed', 'failed', 'cancelled', 'interrupted', 'stopped'})
 VERIFIED_LIMIT_KINDS = LIMIT_FIELDS
 
 STATE_SCHEMA = '''
@@ -60,6 +68,29 @@ def _empty_limits():
     return {field: None for field in LIMIT_FIELDS}
 
 
+def _empty_store():
+    return {'version': 1, 'default': _empty_limits(), 'bots': {}}
+
+
+def _unique_object(pairs):
+    out = {}
+    for key, value in pairs:
+        if key in out:
+            raise ValueError('duplicate key')
+        out[key] = value
+    return out
+
+
+def _reject_constant(_value):
+    raise ValueError('invalid constant')
+
+
+def _loads_strict(raw):
+    return json.loads(
+        raw, object_pairs_hook=_unique_object, parse_constant=_reject_constant,
+    )
+
+
 def _validate_limit_value(field, value):
     if value is None:
         return None
@@ -70,8 +101,6 @@ def _validate_limit_value(field, value):
 
 
 def _normalize_limits(value, *, input_value=False):
-    if value is None:
-        return _empty_limits()
     if not isinstance(value, dict):
         if input_value:
             raise b.BridgeError('Invalid run budget limits')
@@ -92,20 +121,22 @@ def _normalize_limits(value, *, input_value=False):
 
 
 def _normalize_store(data):
-    if data is None:
-        return {'version': 1, 'default': _empty_limits(), 'bots': {}}
-    if not isinstance(data, dict) or set(data) - {'version', 'default', 'bots'}:
+    if not isinstance(data, dict) or set(data) != {'version', 'default', 'bots'}:
         raise b.BridgeError('Invalid run budget configuration')
     if type(data.get('version')) is not int or data.get('version') != 1:
         raise b.BridgeError('Invalid run budget configuration')
-    default = _normalize_limits(data.get('default', {}))
-    bots_raw = data.get('bots', {})
-    if not isinstance(bots_raw, dict):
+    default_raw = data.get('default')
+    if not isinstance(default_raw, dict):
+        raise b.BridgeError('Invalid run budget configuration')
+    default = _normalize_limits(default_raw)
+    bots_raw = data.get('bots')
+    if not isinstance(bots_raw, dict) or len(bots_raw) > MAX_CONFIG_BOTS:
         raise b.BridgeError('Invalid run budget configuration')
     bots = {}
     for name, limits in bots_raw.items():
         if (not isinstance(name, str) or name == 'default'
-                or not b.PROFILE_ID.fullmatch(name)):
+                or not b.PROFILE_ID.fullmatch(name)
+                or not isinstance(limits, dict)):
             raise b.BridgeError('Invalid run budget configuration')
         bots[name] = _normalize_limits(limits)
     return {'version': 1, 'default': default, 'bots': bots}
@@ -124,12 +155,38 @@ def _state_path():
     return b.BASE / STATE_NAME
 
 
+def _trusted_base(create=False):
+    base = b.BASE
+    try:
+        info = base.lstat()
+    except FileNotFoundError:
+        if not create:
+            return None
+        try:
+            base.mkdir(parents=True, exist_ok=True, mode=0o700)
+            info = base.lstat()
+        except OSError:
+            raise b.BridgeError('Cannot create private bridge state directory') from None
+    except OSError:
+        raise b.BridgeError('Cannot inspect private bridge state directory') from None
+    if (stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode)
+            or info.st_uid != os.getuid()):
+        raise b.BridgeError('Refusing private bridge state directory: untrusted directory')
+    if create and stat.S_IMODE(info.st_mode) & 0o077:
+        raise b.BridgeError('Refusing private bridge state directory: untrusted directory')
+    return base
+
+
 def _load_store():
+    base = _trusted_base(False)
+    if base is None:
+        store = _empty_store()
+        return store, _canonical_revision(store)
     path = _store_path()
     try:
         info = path.lstat()
     except FileNotFoundError:
-        store = _normalize_store(None)
+        store = _empty_store()
         return store, _canonical_revision(store)
     except OSError:
         raise b.BridgeError('Cannot inspect run budget configuration') from None
@@ -143,7 +200,7 @@ def _load_store():
     if raw is None:
         raise b.BridgeError('Run budget configuration is unavailable')
     try:
-        data = json.loads(raw)
+        data = _loads_strict(raw)
     except (TypeError, ValueError, RecursionError):
         raise b.BridgeError('Invalid run budget configuration') from None
     store = _normalize_store(data)
@@ -151,21 +208,7 @@ def _load_store():
 
 
 def _ensure_base():
-    base = b.BASE
-    try:
-        info = base.lstat()
-    except FileNotFoundError:
-        try:
-            base.mkdir(parents=True, exist_ok=True, mode=0o700)
-            info = base.lstat()
-        except OSError:
-            raise b.BridgeError('Cannot create private bridge state directory') from None
-    except OSError:
-        raise b.BridgeError('Cannot inspect private bridge state directory') from None
-    if (stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode)
-            or info.st_uid != os.getuid()):
-        raise b.BridgeError('Untrusted private bridge state directory')
-    return base
+    return _trusted_base(True)
 
 
 @contextmanager
@@ -405,6 +448,8 @@ def set_bot_run_budget(bot: str, token_limit: Optional[int] = None,
         raise b.BridgeError('dry_run must be a boolean')
     if not isinstance(expected_revision, str):
         raise b.BridgeError('expected_revision must be a string')
+    if len(expected_revision) > 256:
+        raise b.BridgeError('expected_revision must be at most 256 characters')
     limits = _normalize_limits(dict(
         token_limit=token_limit,
         turn_limit=turn_limit,
@@ -455,10 +500,17 @@ def set_bot_run_budget(bot: str, token_limit: Optional[int] = None,
 def _safe_text(value, limit=MAX_TEXT):
     if value is None:
         return ''
-    try:
-        text = value if isinstance(value, str) else str(value)
-    except (TypeError, ValueError, RecursionError):
+    if isinstance(value, str):
+        text = value
+    elif value is True or value is False:
+        text = str(value)
+    elif type(value) in (int, float):
+        text = str(value)
+    else:
         return ''
+    raw_limit = max(limit * 4, 2000)
+    if len(text) > raw_limit:
+        text = text[:raw_limit]
     try:
         text = w.redact(text)
     except Exception:
@@ -472,24 +524,29 @@ def _sanitize(value, depth=0):
     if value is None or type(value) is bool:
         return value
     if type(value) is int:
-        return value if abs(value) <= 10 ** 15 else None
+        return value if abs(value) <= MAX_OBSERVED_COUNT else None
     if isinstance(value, float):
-        return round(value, 3) if math.isfinite(value) else None
+        if not math.isfinite(value) or abs(value) > MAX_OBSERVED_COUNT:
+            return None
+        return round(value, 3)
     if isinstance(value, str):
         return _safe_text(value, MAX_TEXT)
     if isinstance(value, dict):
-        items = list(value.items())[:50]
-        return {str(key)[:64]: _sanitize(item, depth + 1) for key, item in items}
+        out = {}
+        for key, item in islice(value.items(), 50):
+            name = _safe_text(str(key), 64) or '[REDACTED]'
+            out[name] = _sanitize(item, depth + 1)
+        return out
     if isinstance(value, (list, tuple)):
-        return [_sanitize(item, depth + 1) for item in list(value)[:100]]
+        return [_sanitize(item, depth + 1) for item in islice(value, 100)]
     return None
 
 
 def _parse_json(raw, default):
-    if not isinstance(raw, str) or not raw:
+    if not isinstance(raw, str) or not raw or len(raw) > MAX_STATE_JSON_BYTES:
         return default
     try:
-        value = json.loads(raw)
+        value = _loads_strict(raw)
     except (TypeError, ValueError, RecursionError):
         return default
     return _sanitize(value)
@@ -526,19 +583,40 @@ def _state_db():
         db = sqlite3.connect(str(path), timeout=10)
     except sqlite3.Error:
         raise b.BridgeError('Run budget state store is unavailable') from None
+    try:
+        after = path.lstat()
+        if ((after.st_dev, after.st_ino) != (info.st_dev, info.st_ino)
+                or not stat.S_ISREG(after.st_mode)
+                or after.st_uid != os.getuid() or after.st_nlink != 1):
+            raise b.BridgeError('Refusing run budget state store: untrusted file')
+    except OSError:
+        db.close()
+        raise b.BridgeError('Refusing run budget state store: untrusted file') from None
+    except BaseException:
+        db.close()
+        raise
     db.row_factory = sqlite3.Row
     try:
         try:
             db.executescript(STATE_SCHEMA)
         except sqlite3.Error:
             raise b.BridgeError('Run budget state store schema is unavailable') from None
-        with db:
-            yield db
+        try:
+            with db:
+                yield db
+        except sqlite3.Error:
+            raise b.BridgeError('Run budget state store is unavailable') from None
     finally:
         db.close()
 
 
 def _read_state_rows(bot, request_id='', run_id='', limit=MAX_STATES):
+    try:
+        base = _trusted_base(False)
+    except b.BridgeError:
+        return [], False, 'Run budget state store is unavailable or untrusted'
+    if base is None:
+        return [], False, 'Run budget state store is not present'
     path = _state_path()
     try:
         info = path.lstat()
@@ -560,8 +638,22 @@ def _read_state_rows(bot, request_id='', run_id='', limit=MAX_STATES):
             if not {'bot', 'request_id', 'state'} <= cols:
                 return [], False, 'Run budget state store schema is unavailable'
             selected = [col for col in wanted if col in cols]
-            sql = 'SELECT ' + ', '.join(selected) + ' FROM run_states WHERE bot=?'
-            params = [bot]
+            params = []
+            expressions = []
+            for col in selected:
+                if col in ('budget_json', 'observed_json', 'progress_json'):
+                    expressions.append(
+                        f"CASE WHEN typeof({col})='text' AND length({col}) <= ? THEN {col} ELSE NULL END AS {col}"
+                    )
+                    params.append(MAX_STATE_JSON_BYTES)
+                elif col != 'limit_value':
+                    expressions.append(
+                        f"CASE WHEN typeof({col})='text' THEN substr({col},1,4096) ELSE {col} END AS {col}"
+                    )
+                else:
+                    expressions.append(col)
+            sql = 'SELECT ' + ', '.join(expressions) + ' FROM run_states WHERE bot=?'
+            params.append(bot)
             if request_id:
                 if 'request_id' not in cols:
                     return [], True, None
@@ -599,7 +691,7 @@ def _public_state(row):
     state = 'stopped' if row.get('state') == 'stopped' else 'active'
     limit_kind = _safe_text(row.get('limit_kind'), 64) or None
     limit_value = row.get('limit_value')
-    if type(limit_value) is not int:
+    if type(limit_value) is not int or not 0 <= limit_value <= MAX_LIMIT_VALUE:
         limit_value = None
     unavailable_limits = observed.get('unavailable_limits')
     if not isinstance(unavailable_limits, list):
@@ -698,12 +790,17 @@ def _get_row(db, bot, request_id):
 
 def create_run_state(bot, request_id, budget=None, run_id='', session_id='', started_at=None):
     """Create the initial active state snapshot before dispatch when budgets are configured."""
+    if not isinstance(bot, str) or not isinstance(request_id, str):
+        raise b.BridgeError('Invalid run budget state identifier')
     name = bot.strip().lower()
+    if (not name or not request_id or len(request_id) > 255
+            or any(ord(ch) < 33 or ord(ch) > 126 for ch in request_id)):
+        raise b.BridgeError('Invalid run budget state identifier')
     if budget is None:
         budget = resolve_budget(name)
     if not budget.get('configured'):
         return None
-    stamp = started_at or w.now()
+    stamp = _safe_text(started_at if started_at is not None else w.now(), 64) or _safe_text(w.now(), 64)
     values = {field: budget['effective_values'].get(field) for field in LIMIT_FIELDS}
     observed = {
         'tokens': None,
@@ -716,34 +813,55 @@ def create_run_state(bot, request_id, budget=None, run_id='', session_id='', sta
         request_id=_safe_text(request_id, 255),
         run_id=_safe_text(run_id, 128),
         session_id=_safe_text(session_id, 128),
-        started_at=_safe_text(stamp, 64),
-        progress_at=_safe_text(stamp, 64),
-        progress_ts=_safe_text(stamp, 64),
+        started_at=stamp,
+        progress_at=stamp,
+        progress_ts=stamp,
     )
     with _state_db() as db:
+        db.execute('BEGIN IMMEDIATE')
         existing = _get_row(db, name, request_id)
         if existing:
             return _public_state(existing)
-        db.execute(
-            'INSERT INTO run_states (bot, request_id, run_id, session_id, budget_revision, '
-            'budget_json, state, limit_kind, limit_value, observed_json, progress_json, '
-            'created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)',
-            (
-                name, request_id, _safe_text(run_id, 128), _safe_text(session_id, 128),
-                _safe_text(budget.get('revision'), 128),
-                json.dumps(_sanitize(values), sort_keys=True),
-                'active', None, None,
-                json.dumps(_sanitize(observed), sort_keys=True),
-                json.dumps(_sanitize(progress), sort_keys=True),
-                stamp, stamp,
-            ),
-        )
+        try:
+            db.execute(
+                'INSERT INTO run_states (bot, request_id, run_id, session_id, budget_revision, '
+                'budget_json, state, limit_kind, limit_value, observed_json, progress_json, '
+                'created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)',
+                (
+                    name, request_id, _safe_text(run_id, 128), _safe_text(session_id, 128),
+                    _safe_text(budget.get('revision'), 128),
+                    json.dumps(_sanitize(values), sort_keys=True),
+                    'active', None, None,
+                    json.dumps(_sanitize(observed), sort_keys=True),
+                    json.dumps(_sanitize(progress), sort_keys=True),
+                    stamp, stamp,
+                ),
+            )
+        except sqlite3.IntegrityError:
+            existing = _get_row(db, name, request_id)
+            if existing:
+                return _public_state(existing)
+            raise
         row = _get_row(db, name, request_id)
     return _public_state(row)
 
 
 def _nonneg_int(value):
-    return value if type(value) is int and value >= 0 else None
+    if type(value) is not int or not 0 <= value <= MAX_OBSERVED_COUNT:
+        return None
+    return value
+
+
+def _valid_epoch(value):
+    if value is True or value is False:
+        return None
+    try:
+        raw = w.epoch(value)
+    except (TypeError, ValueError, OverflowError, OSError):
+        return None
+    if raw is None or not math.isfinite(raw) or abs(raw) > MAX_EPOCH:
+        return None
+    return raw
 
 
 def _extract_token_usage(data):
@@ -763,7 +881,9 @@ def _extract_token_usage(data):
         inp = _nonneg_int(source.get('input_tokens'))
         out = _nonneg_int(source.get('output_tokens'))
         if inp is not None and out is not None:
-            return inp + out, f'{label}.input_tokens+output_tokens', None
+            total = inp + out
+            if total <= MAX_OBSERVED_COUNT:
+                return total, f'{label}.input_tokens+output_tokens', None
     return None, None, 'Run data has no valid token usage evidence (cache tokens ignored)'
 
 
@@ -794,11 +914,7 @@ def _count_profile_turns(bot, session_id, start_epoch):
                 return None, 'Profile state.db messages table is unavailable or lacks required columns'
             ts_col = next((col for col in ('timestamp', 'created_at', 'ts') if col in cols), None)
             if ts_col is None:
-                count = db.execute(
-                    "SELECT COUNT(*) FROM messages WHERE session_id=? AND lower(role) IN ('assistant','tool')",
-                    (session_id,),
-                ).fetchone()[0]
-                return int(count), 'profile_state_messages (no timestamp column; counts session assistant/tool messages)'
+                return None, 'Profile state.db messages table has no timestamp column; turn count evidence unavailable'
             rows = db.execute(
                 'SELECT lower(role) AS role, ' + ts_col + ' AS ts FROM messages '
                 "WHERE session_id=? AND lower(role) IN ('assistant','tool') LIMIT 50000",
@@ -807,16 +923,12 @@ def _count_profile_turns(bot, session_id, start_epoch):
             if not rows:
                 return 0, 'profile_state_messages (assistant/tool messages since run start)'
             count = 0
-            parsed_any = False
             for row in rows:
-                epoch = w.epoch(row['ts']) if row['ts'] is not None else None
+                epoch = _valid_epoch(row['ts']) if row['ts'] is not None else None
                 if epoch is None:
-                    continue
-                parsed_any = True
+                    return None, 'Message timestamps in profile state.db are unavailable or unparseable'
                 if start_epoch is None or epoch >= start_epoch:
                     count += 1
-            if not parsed_any and len(rows) > 0:
-                return None, 'Message timestamps in profile state.db are unavailable or unparseable'
             return count, 'profile_state_messages (assistant/tool messages since run start)'
     except (b.BridgeError, sqlite3.Error, OSError, ValueError, TypeError):
         return None, 'Profile state.db message evidence is unavailable or untrusted'
@@ -839,7 +951,11 @@ def _route_from_data(data):
 
 
 def _observed_record(value, available, source, reason=None):
-    record = dict(value=value, available=bool(available), source=source)
+    record = dict(
+        value=value,
+        available=bool(available),
+        source=_safe_text(source, 160),
+    )
     if reason:
         record['reason'] = _safe_text(reason, 300)
     return record
@@ -914,7 +1030,7 @@ def evaluate_run(bot, request_id, data=None, run_id='', session_id='',
                 unavailable_evidence={'state_store': 'Stored budget snapshot is malformed'},
             )
         budget_values = {}
-        budget_revision = existing_row.get('budget_revision') or ''
+        budget_revision = _safe_text(existing_row.get('budget_revision'), 128)
         # Validate stored values did not smuggle malformed types or out-of-range limits.
         for field in LIMIT_FIELDS:
             raw_value = stored_budget.get(field)
@@ -958,13 +1074,14 @@ def evaluate_run(bot, request_id, data=None, run_id='', session_id='',
         ) or _safe_text(existing_row.get('session_id'), 128)
         if (new_run_id != _safe_text(existing_row.get('run_id'), 128)
                 or new_session_id != _safe_text(existing_row.get('session_id'), 128)):
-            stamp = now_iso or w.now()
+            stamp = _safe_text(now_iso or w.now(), 64)
             progress.update(
                 request_id=_safe_text(request_id, 255), run_id=new_run_id,
                 session_id=new_session_id, progress_at=stamp, progress_ts=stamp,
             )
             try:
                 with _state_db() as db:
+                    db.execute('BEGIN IMMEDIATE')
                     row = _get_row(db, name, request_id)
                     if row is not None and row.get('state') != 'stopped':
                         db.execute(
@@ -990,18 +1107,21 @@ def evaluate_run(bot, request_id, data=None, run_id='', session_id='',
             stop_pending=False,
         )
 
-    now_value = now_iso or w.now()
-    now_epoch = w.epoch(now_value)
+    now_value = _safe_text(now_iso or w.now(), 64)
+    now_epoch = _valid_epoch(now_value)
     if now_epoch is None:
-        now_epoch = w.epoch(w.now())
-    created_at = (existing_row.get('created_at') if existing_row else None) or started_at or None
+        now_epoch = _valid_epoch(w.now())
+    created_at = _safe_text(
+        (existing_row.get('created_at') if existing_row else None) or started_at or None,
+        64,
+    ) or None
     if not created_at and isinstance(data, dict):
-        created_at = data.get('started_at') or data.get('created_at')
+        created_at = _safe_text(data.get('started_at') or data.get('created_at'), 64) or None
     if not created_at:
         created_at = now_value
-    start_epoch = w.epoch(created_at) if created_at else None
+    start_epoch = _valid_epoch(created_at) if created_at else None
     if start_epoch is None and started_at:
-        start_epoch = w.epoch(started_at)
+        start_epoch = _valid_epoch(_safe_text(started_at, 64))
 
     existing_progress = _parse_json(existing_row.get('progress_json'), {}) if existing_row else {}
     if not isinstance(existing_progress, dict):
@@ -1023,11 +1143,13 @@ def evaluate_run(bot, request_id, data=None, run_id='', session_id='',
 
     token_value, token_source, token_reason = _extract_token_usage(data)
     token_available = token_value is not None
-    if not token_available and isinstance(existing_observed.get('tokens'), int):
-        token_value = existing_observed['tokens']
-        token_available = True
-        token_source = 'previous_observed_run_usage'
-        token_reason = None
+    if not token_available:
+        previous_tokens = _nonneg_int(existing_observed.get('tokens'))
+        if previous_tokens is not None:
+            token_value = previous_tokens
+            token_available = True
+            token_source = 'previous_observed_run_usage'
+            token_reason = None
 
     turn_value, turn_source, turn_reason = _extract_turn_usage(data)
     if turn_value is None:
@@ -1042,17 +1164,29 @@ def evaluate_run(bot, request_id, data=None, run_id='', session_id='',
         else:
             turn_reason = 'Run start time unavailable for profile message turn counting'
     turn_available = turn_value is not None
-    if not turn_available and isinstance(existing_observed.get('turns'), int):
-        turn_value = existing_observed['turns']
-        turn_available = True
-        turn_source = 'previous_observed_run_usage'
-        turn_reason = None
+    if not turn_available:
+        previous_turns = _nonneg_int(existing_observed.get('turns'))
+        if previous_turns is not None:
+            turn_value = previous_turns
+            turn_available = True
+            turn_source = 'previous_observed_run_usage'
+            turn_reason = None
 
     time_value = None
-    if start_epoch is not None and now_epoch is not None:
-        time_value = round(max(0.0, now_epoch - start_epoch), 3)
+    time_reason = 'Run started_at/created_at time evidence is unavailable'
+    terminal_status = ''
+    if isinstance(data, dict) and isinstance(data.get('status'), str):
+        terminal_status = data.get('status').strip().lower()
+    if terminal_status in TERMINAL_RUN_STATUSES:
+        time_reason = 'Run is terminal; elapsed wall-clock time is not run duration evidence'
+    elif start_epoch is not None and now_epoch is not None:
+        elapsed = now_epoch - start_epoch
+        if not math.isfinite(elapsed) or elapsed > MAX_OBSERVED_TIME:
+            time_reason = 'Run started_at/created_at time evidence is out of range'
+        else:
+            time_value = round(max(0.0, elapsed), 3)
+            time_reason = None
     time_available = time_value is not None
-    time_reason = None if time_available else 'Run started_at/created_at time evidence is unavailable'
 
     unavailable_limits = []
     unavailable_evidence = {}
@@ -1078,7 +1212,7 @@ def evaluate_run(bot, request_id, data=None, run_id='', session_id='',
             stop_observed = observed_value
             break
 
-    observed = dict(
+    observed = _sanitize(dict(
         tokens=token_value,
         turns=turn_value,
         time_seconds=time_value,
@@ -1088,7 +1222,9 @@ def evaluate_run(bot, request_id, data=None, run_id='', session_id='',
         unavailable_limits=list(unavailable_limits),
         unavailable_evidence=dict(unavailable_evidence),
         observed_at=now_value,
-    )
+    ))
+    if not isinstance(observed, dict):
+        observed = {}
     progress = dict(existing_progress)
     progress.update(
         request_id=_safe_text(request_id, 255),
@@ -1128,6 +1264,7 @@ def evaluate_run(bot, request_id, data=None, run_id='', session_id='',
     progress_json = json.dumps(_sanitize(progress), sort_keys=True)
     try:
         with _state_db() as db:
+            db.execute('BEGIN IMMEDIATE')
             row = _get_row(db, name, request_id)
             if row is not None and row.get('state') == 'stopped':
                 return _decision_from_stopped_row(row)
@@ -1192,6 +1329,7 @@ def claim_stop(bot, request_id):
     """Atomically claim the single gateway stop attempt for a stopped run state."""
     name = bot.strip().lower()
     with _state_db() as db:
+        db.execute('BEGIN IMMEDIATE')
         row = _get_row(db, name, request_id)
         if row is None or row.get('state') != 'stopped':
             return False
@@ -1215,6 +1353,7 @@ def mark_stop_result(bot, request_id, outcome, error=''):
     name = bot.strip().lower()
     stamp = w.now()
     with _state_db() as db:
+        db.execute('BEGIN IMMEDIATE')
         row = _get_row(db, name, request_id)
         if row is None:
             return False

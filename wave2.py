@@ -117,18 +117,49 @@ def _operation_rows_for_run(bot, run_id):
             if not {'bot', 'request_id'} <= cols:
                 return []
             rows = db.execute(
-                'SELECT * FROM operations WHERE bot=? AND run_id=?', (bot, run_id)
+                'SELECT * FROM operations WHERE bot=? AND run_id=? LIMIT 200', (bot, run_id)
             ).fetchall()
             return [dict(row) for row in rows]
     except (b.BridgeError, sqlite3.Error, OSError, ValueError, TypeError):
         return []
 
 
+def _budget_kind(decision, default=None):
+    raw = decision.get('limit_kind') or decision.get('stopped_reason')
+    if raw is None:
+        return default
+    kind = run_budgets._safe_text(raw, 64)
+    return kind or default
+
+
+def _budget_limit_value(decision):
+    value = decision.get('limit_value')
+    if type(value) is not int or not 0 <= value <= run_budgets.MAX_LIMIT_VALUE:
+        return None
+    return value
+
+
+def _budget_list(values):
+    if not isinstance(values, list):
+        return []
+    return [
+        run_budgets._safe_text(item, 64)
+        for item in values[:20] if isinstance(item, str)
+    ]
+
+
+def _budget_mapping(value):
+    if not isinstance(value, dict):
+        return {}
+    cleaned = run_budgets._sanitize(value)
+    return cleaned if isinstance(cleaned, dict) else {}
+
+
 def _record_budget_cancelled(bot, request_id, decision):
     if not decision or decision.get('state') != 'stopped':
         return
-    kind = decision.get('limit_kind') or decision.get('stopped_reason') or 'unknown'
-    error = ('budget_stopped: ' + str(kind))[:300]
+    kind = _budget_kind(decision, 'unknown')
+    error = ('budget_stopped: ' + kind)[:300]
     stamp = w.now()
     with database('operations') as db:
         db.execute('BEGIN IMMEDIATE')
@@ -143,20 +174,24 @@ def _record_budget_cancelled(bot, request_id, decision):
 
 
 def _budget_fields(decision):
-    kind = decision.get('limit_kind') or decision.get('stopped_reason')
-    observed = decision.get('observed') if isinstance(decision.get('observed'), dict) else {}
-    progress = decision.get('progress') if isinstance(decision.get('progress'), dict) else {}
+    kind = _budget_kind(decision)
+    observed = _budget_mapping(decision.get('observed'))
+    progress = _budget_mapping(decision.get('progress'))
+    limit_value = _budget_limit_value(decision)
+    budget_revision = run_budgets._safe_text(decision.get('budget_revision'), 128)
+    unavailable_limits = _budget_list(decision.get('unavailable_limits'))
+    unavailable_evidence = _budget_mapping(decision.get('unavailable_evidence'))
     summary = dict(
         code='budget_exceeded',
         state='stopped',
         stopped_reason=kind,
         limit_kind=kind,
-        limit_value=decision.get('limit_value'),
+        limit_value=limit_value,
         observed=observed,
         progress=progress,
-        budget_revision=decision.get('budget_revision') or '',
-        unavailable_limits=decision.get('unavailable_limits') or [],
-        unavailable_evidence=decision.get('unavailable_evidence') or {},
+        budget_revision=budget_revision,
+        unavailable_limits=unavailable_limits,
+        unavailable_evidence=unavailable_evidence,
         retry_restart_allowed=False,
         auto_retry=False,
     )
@@ -165,12 +200,12 @@ def _budget_fields(decision):
         state='stopped',
         stopped_reason=kind,
         limit_kind=kind,
-        limit_value=decision.get('limit_value'),
+        limit_value=limit_value,
         observed=observed,
         progress=progress,
-        budget_revision=decision.get('budget_revision') or '',
-        unavailable_limits=decision.get('unavailable_limits') or [],
-        unavailable_evidence=decision.get('unavailable_evidence') or {},
+        budget_revision=budget_revision,
+        unavailable_limits=unavailable_limits,
+        unavailable_evidence=unavailable_evidence,
         retry_restart_allowed=False,
         auto_retry=False,
         budget_stopped=summary,
@@ -183,11 +218,12 @@ def _budget_receipt(bot, request_id, decision):
     if row:
         base = receipt(row)
     else:
-        kind = decision.get('limit_kind') or decision.get('stopped_reason') or 'unknown'
+        kind = _budget_kind(decision, 'unknown')
         base = dict(
             bot=bot, request_id=request_id, status='cancelled',
-            error='budget_stopped: ' + str(kind), mode='runs',
-            run_id=decision.get('run_id') or '', session_id=decision.get('session_id') or '',
+            error='budget_stopped: ' + kind, mode='runs',
+            run_id=run_budgets._safe_text(decision.get('run_id'), 128),
+            session_id=run_budgets._safe_text(decision.get('session_id'), 128),
             result=None, reconcile_required=False,
             audit=dict(action='ask_bot', outcome='cancelled', request_id=request_id),
         )
@@ -198,9 +234,10 @@ def _budget_receipt(bot, request_id, decision):
 async def _ensure_budget_stop(bot, request_id, decision, data=None):
     if not decision or decision.get('state') != 'stopped':
         return decision
-    rid = decision.get('run_id') or ''
-    if not rid:
-        return decision
+    raw_rid = decision.get('run_id')
+    rid = raw_rid.strip() if isinstance(raw_rid, str) else ''
+    if not rid or not b.RUN_ID.fullmatch(rid):
+        return dict(decision, stop_pending=False)
     status = ''
     if isinstance(data, dict) and isinstance(data.get('status'), str):
         status = data.get('status').strip().lower()
@@ -330,7 +367,8 @@ def _budget_stopped_replay(bot, request_id, row):
         return _budget_receipt(bot, request_id, _budget_state_decision(state))
     if (row is not None and row['status'] == 'cancelled'
             and str(row['error'] or '').startswith('budget_stopped:')):
-        kind = str(row['error']).split(':', 1)[1].strip()[:64] or 'unknown'
+        raw_kind = str(row['error'] or '').split(':', 1)[1].strip()
+        kind = run_budgets._safe_text(raw_kind, 64) or 'unknown'
         observed = state.get('observed') if state and isinstance(state.get('observed'), dict) else {}
         progress = state.get('progress') if state and isinstance(state.get('progress'), dict) else {}
         decision = dict(
@@ -481,6 +519,15 @@ async def ask_bot(bot: str, message: str, request_id: str = '', session_id: str 
     if row:
         stopped = _budget_stopped_replay(bot, request_id, row)
         if stopped is not None:
+            try:
+                state = run_budgets.get_state(bot, request_id)
+            except b.BridgeError:
+                state = None
+            if state and state.get('state') == 'stopped':
+                decision = await _ensure_budget_stop(
+                    bot, request_id, _budget_state_decision(state), None,
+                )
+                stopped = _budget_receipt(bot, request_id, decision)
             return dict(stopped, replayed=True)
         if can_wait(row, wait_seconds):
             return dict(await wait_for_run(receipt(row), wait_seconds), replayed=True)

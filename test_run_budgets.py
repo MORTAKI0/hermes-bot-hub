@@ -1,6 +1,7 @@
 """HBH-04 per-bot run budget acceptance using disposable fixtures only."""
 import asyncio
 from datetime import datetime, timedelta, timezone
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -8,6 +9,7 @@ import shutil
 import sqlite3
 import stat
 import tempfile
+import threading
 import unittest
 from unittest import mock
 
@@ -1756,6 +1758,473 @@ class RunBudgetTests(unittest.TestCase):
         self.assertEqual((b.BASE / rb.CONFIG_NAME).read_bytes(), config_before)
         self.assertFalse((b.BASE / 'audit.jsonl').exists())
         self.assertEqual(before, self.snapshot(self.root))
+
+    # ------------------------------------------------------------------
+    # 7b. Security regressions: strict config, races, URL validation, bounds
+    # ------------------------------------------------------------------
+    def test_top_level_null_duplicate_missing_and_nonfinite_config_fail_closed(self):
+        cases = [
+            'null',
+            'true',
+            '1',
+            '"text"',
+            '[]',
+            '{"version":1,"default":{},"bots":{}} {"extra":1}',
+            '{"version":1,"default":{},"default":{"token_limit":1},"bots":{}}',
+            '{"version":1,"default":{"token_limit":1,"token_limit":2},"bots":{}}',
+            '{"version":1,"default":{},"bots":{},"bots":{"alpha":{"token_limit":1}}}',
+            '{"version":1,"default":null,"bots":{}}',
+            '{"version":1,"default":{},"bots":{"alpha":null}}',
+            '{"version":1,"default":{}}',
+            '{"version":1,"bots":{}}',
+            '{"version":1,"default":{"token_limit":NaN},"bots":{}}',
+            '{"version":1,"default":{"token_limit":Infinity},"bots":{}}',
+            '{"version":1,"default":{},"bots":{"Alpha":{"token_limit":1}}}',
+            '{"version":1,"default":{},"bots":{"alpha":{"turn_limit":10001}}}',
+        ]
+        for raw in cases:
+            with self.subTest(raw=raw[:90]):
+                self.write_raw_config(raw)
+                path = b.BASE / rb.CONFIG_NAME
+                before = path.read_bytes()
+                with self.assertRaisesRegex(b.BridgeError, 'Invalid run budget configuration'):
+                    b.get_bot_run_budget('alpha')
+                with self.assertRaisesRegex(b.BridgeError, 'Invalid run budget configuration'):
+                    b.set_bot_run_budget('alpha', token_limit=10)
+                with self.assertRaisesRegex(b.BridgeError, 'Invalid run budget configuration'):
+                    b.set_bot_run_budget('alpha', token_limit=10, dry_run=False)
+                self.assertEqual(path.read_bytes(), before)
+        self.assertFalse((b.BASE / rb.STATE_NAME).exists())
+        self.assertNotIn('CONFIG_SECRET', (b.BASE / 'audit.jsonl').read_text())
+
+    def test_null_budget_config_blocks_ask_bot_before_dispatch(self):
+        self.write_key()
+        self.write_raw_config('null')
+        with mock.patch.object(
+            b, '_api', new_callable=mock.AsyncMock,
+            side_effect=AssertionError('dispatch must not happen'),
+        ) as api, mock.patch.object(
+            b.subprocess, 'run', side_effect=AssertionError('no subprocess'),
+        ), mock.patch.object(
+            b.httpx, 'AsyncClient', side_effect=AssertionError('no network'),
+        ):
+            with self.assertRaisesRegex(b.BridgeError, 'Invalid run budget configuration'):
+                self.call(b.ask_bot('alpha', 'hello', request_id='req-null-config'))
+            api.assert_not_awaited()
+        with v.database('operations') as db:
+            self.assertIsNone(db.execute(
+                "SELECT 1 FROM operations WHERE request_id='req-null-config'"
+            ).fetchone())
+        self.assertFalse((b.BASE / 'audit.jsonl').read_text().count('CONFIG_SECRET'))
+
+    def test_untrusted_base_directory_and_oversized_expected_revision(self):
+        external = self.root / 'external_budget_dir'
+        external.mkdir(mode=0o700)
+        (external / rb.CONFIG_NAME).write_text(json.dumps({
+            'version': 1, 'default': {'token_limit': 10}, 'bots': {},
+        }))
+        os.chmod(external / rb.CONFIG_NAME, 0o600)
+        b.BASE.symlink_to(external)
+        with self.assertRaisesRegex(b.BridgeError, 'untrusted'):
+            b.get_bot_run_budget('alpha')
+        with self.assertRaisesRegex(b.BridgeError, 'untrusted'):
+            b.set_bot_run_budget('alpha', token_limit=20)
+        state = b.get_bot_run_budget_state('alpha')
+        self.assertFalse(state['store_available'])
+        self.assertIn('untrusted', state['unavailable_reason'])
+        self.assertTrue(b.BASE.is_symlink())
+        self.assertFalse((external / rb.STATE_NAME).exists())
+        b.BASE.unlink()
+
+        b.BASE.mkdir(mode=0o755)
+        os.chmod(b.BASE, 0o755)
+        with self.assertRaisesRegex(b.BridgeError, 'untrusted'):
+            b.set_bot_run_budget('alpha', token_limit=20, dry_run=False)
+        self.assertFalse((b.BASE / rb.CONFIG_NAME).exists())
+        os.chmod(b.BASE, 0o700)
+
+        with self.assertRaisesRegex(b.BridgeError, 'expected_revision'):
+            b.set_bot_run_budget('alpha', token_limit=10, expected_revision='r' * 300)
+
+    def test_claim_stop_is_atomic_single_claim_under_concurrency(self):
+        self.write_budget(default={'token_limit': 10})
+        rb.create_run_state(
+            'alpha', 'req-race-stop', run_id='run-race-stop',
+            started_at='2026-01-01T00:00:00+00:00',
+        )
+        decision = rb.evaluate_run(
+            'alpha', 'req-race-stop',
+            data={'status': 'running', 'usage': {'total_tokens': 11}},
+            run_id='run-race-stop',
+            started_at='2026-01-01T00:00:00+00:00',
+            now_iso='2026-01-01T00:00:01+00:00',
+        )
+        self.assertEqual(decision['state'], 'stopped')
+        self.assertFalse(decision['progress'].get('stop_requested'))
+
+        original = rb._get_row
+        first_inside = threading.Event()
+        second_entered = threading.Event()
+        calls = []
+        guard = threading.Lock()
+
+        def wrapped(db, bot, request_id):
+            with guard:
+                calls.append(1)
+                index = len(calls)
+            if index == 2:
+                second_entered.set()
+            row = original(db, bot, request_id)
+            if index == 1:
+                first_inside.set()
+                second_entered.wait(0.4)
+            return row
+
+        results = []
+        with mock.patch.object(rb, '_get_row', side_effect=wrapped):
+            first = threading.Thread(target=lambda: results.append(
+                rb.claim_stop('alpha', 'req-race-stop')))
+            first.start()
+            self.assertTrue(first_inside.wait(2))
+            second = threading.Thread(target=lambda: results.append(
+                rb.claim_stop('alpha', 'req-race-stop')))
+            second.start()
+            first.join(5)
+            second.join(5)
+        self.assertFalse(first.is_alive())
+        self.assertFalse(second.is_alive())
+        self.assertEqual(len(results), 2)
+        self.assertEqual(results.count(True), 1)
+        self.assertEqual(results.count(False), 1)
+        state = b.get_bot_run_budget_state('alpha', request_id='req-race-stop')
+        self.assertTrue(state['states'][0]['progress']['stop_requested'])
+
+    def test_budget_stop_rejects_unvalidated_run_id_path_injection(self):
+        self.write_key()
+        self.write_budget(default={'token_limit': 5})
+        calls = []
+
+        async def transport(bot, method, path, **kwargs):
+            calls.append((method, path))
+            if method == 'POST' and path == '/v1/runs':
+                return {
+                    'run_id': '../escape', 'session_id': 'sess-escape',
+                    'status': 'running', 'usage': {'total_tokens': 10},
+                }
+            raise AssertionError('unexpected API call ' + method + ' ' + path)
+
+        with mock.patch.object(b, '_api', side_effect=transport):
+            result = self.call(b.ask_bot('alpha', 'hello', request_id='req-bad-run'))
+        self.assertEqual(result['state'], 'stopped')
+        self.assertEqual(result['code'], 'budget_exceeded')
+        self.assertFalse([call for call in calls if call[1].endswith('/stop')])
+        self.assertFalse([call for call in calls if '..' in call[1]])
+        state = b.get_bot_run_budget_state('alpha', request_id='req-bad-run')
+        self.assertEqual(state['states'][0]['state'], 'stopped')
+        self.assertFalse(state['states'][0]['progress'].get('stop_requested'))
+
+    def test_budget_stop_error_is_single_attempt_redacted_and_not_completed(self):
+        self.write_key()
+        self.write_budget(default={'token_limit': 5})
+        stop_calls = []
+
+        async def transport(bot, method, path, **kwargs):
+            if method == 'POST' and path == '/v1/runs':
+                return {'run_id': 'run-stop-err', 'session_id': 'sess-stop-err',
+                        'status': 'running'}
+            if method == 'GET' and path == '/v1/runs/run-stop-err':
+                return {'run_id': 'run-stop-err', 'session_id': 'sess-stop-err',
+                        'status': 'running', 'usage': {'total_tokens': 9}}
+            if method == 'POST' and path == '/v1/runs/run-stop-err/stop':
+                stop_calls.append(path)
+                return {'error': 'gateway failed token=STOP_SECRET Bearer STOP_BEARER'}
+            raise AssertionError('unexpected API call ' + method + ' ' + path)
+
+        with mock.patch.object(b, '_api', side_effect=transport), \
+                mock.patch.object(v, 'POLL_INTERVAL_SECONDS', 0):
+            result = self.call(b.ask_bot(
+                'alpha', 'prompt=PROMPT_SECRET', request_id='req-stop-err',
+                wait_seconds=5,
+            ))
+        self.assertEqual(len(stop_calls), 1)
+        self.assertNotEqual(result['status'], 'completed')
+        self.assertEqual(result['state'], 'stopped')
+        self.assertEqual(result['code'], 'budget_exceeded')
+        for text in (json.dumps(result), (b.BASE / 'audit.jsonl').read_text()):
+            self.assertNotIn('STOP_SECRET', text)
+            self.assertNotIn('STOP_BEARER', text)
+            self.assertNotIn('PROMPT_SECRET', text)
+        state = b.get_bot_run_budget_state('alpha', request_id='req-stop-err')
+        self.assertEqual(state['states'][0]['state'], 'stopped')
+        self.assertIn('stop_error', state['states'][0]['progress'])
+        self.assertNotIn('STOP_SECRET', json.dumps(state))
+        self.assertNotIn('STOP_BEARER', json.dumps(state))
+
+        with mock.patch.object(
+            b, '_api', new_callable=mock.AsyncMock,
+            side_effect=AssertionError('replay must not stop again'),
+        ) as api:
+            replay = self.call(b.ask_bot(
+                'alpha', 'prompt=PROMPT_SECRET', request_id='req-stop-err',
+                wait_seconds=5,
+            ))
+            api.assert_not_awaited()
+        self.assertTrue(replay['replayed'])
+        self.assertEqual(len(stop_calls), 1)
+        self.assertEqual(replay['state'], 'stopped')
+
+    def test_replay_completes_pending_budget_stop_at_most_once(self):
+        self.write_key()
+        self.write_budget(default={'token_limit': 10})
+        digest = hashlib.sha256(
+            json.dumps(['hello', '', '', False]).encode()
+        ).hexdigest()
+        self.write_operations([self.op(
+            request_id='req-crash-stop', payload_hash=digest,
+            status='running', run_id='run-crash-stop', session_id='sess-crash',
+        )])
+        rb.create_run_state(
+            'alpha', 'req-crash-stop', run_id='run-crash-stop',
+            session_id='sess-crash',
+            started_at='2026-01-01T00:00:00+00:00',
+        )
+        decision = rb.evaluate_run(
+            'alpha', 'req-crash-stop',
+            data={'status': 'running', 'usage': {'total_tokens': 11}},
+            run_id='run-crash-stop', session_id='sess-crash',
+            started_at='2026-01-01T00:00:00+00:00',
+            now_iso='2026-01-01T00:00:01+00:00',
+        )
+        self.assertEqual(decision['state'], 'stopped')
+        self.assertFalse(decision['progress'].get('stop_requested'))
+        stop_calls = []
+
+        async def transport(bot, method, path, **kwargs):
+            if method == 'POST' and path == '/v1/runs/run-crash-stop/stop':
+                stop_calls.append(path)
+                return {'status': 'cancelled'}
+            raise AssertionError('unexpected API call ' + method + ' ' + path)
+
+        with mock.patch.object(b, '_api', side_effect=transport):
+            replay = self.call(b.ask_bot('alpha', 'hello', request_id='req-crash-stop'))
+        self.assertTrue(replay['replayed'])
+        self.assertEqual(replay['state'], 'stopped')
+        self.assertEqual(stop_calls, ['/v1/runs/run-crash-stop/stop'])
+        with mock.patch.object(
+            b, '_api', new_callable=mock.AsyncMock,
+            side_effect=AssertionError('second replay must not stop again'),
+        ) as api:
+            replay_again = self.call(b.ask_bot('alpha', 'hello', request_id='req-crash-stop'))
+            api.assert_not_awaited()
+        self.assertEqual(stop_calls, ['/v1/runs/run-crash-stop/stop'])
+        self.assertEqual(replay_again['state'], 'stopped')
+
+    def test_evaluate_run_redacts_planted_active_state_and_rejects_bool_or_huge_evidence(self):
+        self.write_budget(default={
+            'token_limit': 100, 'turn_limit': 5, 'time_limit_seconds': 60,
+        })
+        created = '2026-01-01T00:00:00+00:00'
+        with rb._state_db() as db:
+            db.execute(
+                'INSERT INTO run_states (bot, request_id, run_id, session_id, '
+                'budget_revision, budget_json, state, limit_kind, limit_value, '
+                'observed_json, progress_json, created_at, updated_at) '
+                'VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)',
+                (
+                    'alpha', 'req-planted-active', 'run-planted-active',
+                    'sess-planted', 'sk-REV_SECRET',
+                    json.dumps({
+                        'token_limit': 100, 'turn_limit': 5,
+                        'time_limit_seconds': 60, 'max_concurrent_runs': None,
+                    }),
+                    'active', None, None,
+                    json.dumps({'tokens': True, 'turns': -4}),
+                    json.dumps({'note': 'password=PROGRESS_SECRET'}),
+                    created, created,
+                ),
+            )
+        decision = rb.evaluate_run(
+            'alpha', 'req-planted-active',
+            data={'status': 'running', 'usage': {'total_tokens': True, 'turns': False}},
+            run_id='run-planted-active', session_id='',
+            started_at=created, now_iso='2026-01-01T00:00:10+00:00',
+        )
+        self.assertEqual(decision['state'], 'active')
+        self.assertIsNone(decision['observed']['tokens'])
+        self.assertIsNone(decision['observed']['turns'])
+        self.assertFalse(decision['observed']['token']['available'])
+        self.assertFalse(decision['observed']['turn']['available'])
+        self.assertIn('token_limit', decision['unavailable_limits'])
+        self.assertIn('turn_limit', decision['unavailable_limits'])
+        serialized = json.dumps(decision)
+        self.assertNotIn('REV_SECRET', serialized)
+        self.assertNotIn('PROGRESS_SECRET', serialized)
+
+        for index, payload in enumerate((
+            {'usage': {'total_tokens': 10 ** 30}},
+            {'usage': {'turn_count': 10 ** 30}},
+            {'usage': {'input_tokens': 10 ** 15, 'output_tokens': 10 ** 15}},
+        )):
+            huge = rb.evaluate_run(
+                'alpha', f'req-huge-{index}',
+                data=dict(payload, status='running'),
+                run_id=f'run-huge-{index}', started_at=created,
+                now_iso='2026-01-01T00:00:10+00:00',
+            )
+            self.assertEqual(huge['state'], 'active')
+            self.assertIsNone(huge['observed']['tokens'])
+            self.assertIsNone(huge['observed']['turns'])
+            self.assertIn('token_limit', huge['unavailable_limits'])
+
+        for bad_time in ('nan', '1e300', 'not-a-timestamp'):
+            bad = rb.evaluate_run(
+                'alpha', 'req-bad-time-' + bad_time.replace('.', '_'),
+                data={'status': 'running'}, run_id='run-bad-time',
+                started_at=bad_time, now_iso=created,
+            )
+            self.assertEqual(bad['state'], 'active')
+            self.assertIsNone(bad['observed']['time_seconds'])
+            self.assertIn('time_limit_seconds', bad['unavailable_limits'])
+        terminal = rb.evaluate_run(
+            'alpha', 'req-terminal-time', data={'status': 'completed'},
+            run_id='run-terminal-time', started_at=created,
+            now_iso='2026-01-02T00:00:00+00:00',
+        )
+        self.assertEqual(terminal['state'], 'active')
+        self.assertIsNone(terminal['observed']['time_seconds'])
+        self.assertIn('time_limit_seconds', terminal['unavailable_limits'])
+
+    def test_turn_limit_profile_messages_without_valid_timestamps_are_unavailable(self):
+        self.write_budget(default={'turn_limit': 1})
+        self._write_db(
+            self.home / 'state.db',
+            ['CREATE TABLE messages (session_id TEXT, role TEXT, content TEXT);'],
+            [('messages', dict(session_id='sess-no-ts', role='assistant',
+                               content='old message'))],
+        )
+        no_ts = rb.evaluate_run(
+            'alpha', 'req-no-ts', data={'status': 'running', 'session_id': 'sess-no-ts'},
+            run_id='run-no-ts', started_at='2026-01-01T00:00:00+00:00',
+            now_iso='2026-01-01T00:00:05+00:00',
+        )
+        self.assertEqual(no_ts['state'], 'active')
+        self.assertIsNone(no_ts['observed']['turns'])
+        self.assertFalse(no_ts['observed']['turn']['available'])
+        self.assertIn('turn_limit', no_ts['unavailable_limits'])
+        self.assertIn('timestamp', no_ts['unavailable_evidence']['turn_limit'])
+
+        self._write_db(self.home / 'state.db', [MESSAGES_SCHEMA], [
+            ('messages', dict(
+                session_id='sess-mixed', role='assistant', content='new',
+                timestamp='2026-01-01T00:00:02+00:00',
+            )),
+            ('messages', dict(
+                session_id='sess-mixed', role='assistant', content='bad',
+                timestamp='not-a-timestamp',
+            )),
+        ])
+        mixed = rb.evaluate_run(
+            'alpha', 'req-mixed', data={'status': 'running', 'session_id': 'sess-mixed'},
+            run_id='run-mixed', started_at='2026-01-01T00:00:00+00:00',
+            now_iso='2026-01-01T00:00:05+00:00',
+        )
+        self.assertEqual(mixed['state'], 'active')
+        self.assertIsNone(mixed['observed']['turns'])
+        self.assertFalse(mixed['observed']['turn']['available'])
+        self.assertIn('turn_limit', mixed['unavailable_limits'])
+
+    def test_planted_operations_budget_error_is_redacted_on_replay(self):
+        digest = hashlib.sha256(
+            json.dumps(['hello', '', '', False]).encode()
+        ).hexdigest()
+        self.write_operations([self.op(
+            request_id='req-planted-op', payload_hash=digest,
+            status='cancelled', error='budget_stopped: sk-OPS_SECRET',
+        )])
+        with mock.patch.object(
+            b, '_api', new_callable=mock.AsyncMock,
+            side_effect=AssertionError('replay must not call API'),
+        ) as api:
+            result = self.call(b.ask_bot('alpha', 'hello', request_id='req-planted-op'))
+            api.assert_not_awaited()
+        self.assertTrue(result['replayed'])
+        self.assertNotIn('OPS_SECRET', json.dumps(result))
+        with v.database('operations') as db:
+            row = db.execute(
+                "SELECT status, error FROM operations WHERE request_id='req-planted-op'"
+            ).fetchone()
+        self.assertEqual(row['status'], 'cancelled')
+        self.assertNotIn('OPS_SECRET', row['error'])
+
+    def test_explicit_session_conversation_cannot_bypass_concurrency_limit(self):
+        self.write_key()
+        self.write_budget(default={'max_concurrent_runs': 1})
+        self.write_operations([self.op(
+            bot='alpha', request_id='already-active', status='running',
+        )])
+        row = {'id': 'sess-owned'}
+        with mock.patch.object(
+            b.wave4, 'ownership', return_value=(row, None),
+        ), mock.patch.object(
+            b, '_api', new_callable=mock.AsyncMock,
+            side_effect=AssertionError('blocked session chat must not dispatch'),
+        ) as api:
+            blocked = self.call(b.ask_bot(
+                'alpha', 'hello', session_id='sess-owned', request_id='req-session-blocked',
+            ))
+            api.assert_not_awaited()
+        self.assertEqual(blocked['status'], 'blocked')
+        self.assertEqual(blocked['code'], 'budget_exceeded')
+        self.assertEqual(blocked['limit_kind'], 'max_concurrent_runs')
+        self.assertEqual(blocked['limit_value'], 1)
+        self.assertEqual(blocked['active_runs'], 1)
+        self.assertFalse(blocked['retry_restart_allowed'])
+        with v.database('operations') as db:
+            self.assertIsNone(db.execute(
+                "SELECT 1 FROM operations WHERE request_id='req-session-blocked'"
+            ).fetchone())
+
+    def test_oversized_planted_state_json_is_bounded_and_not_returned(self):
+        self.write_budget(default={'token_limit': 100})
+        created = '2026-01-01T00:00:00+00:00'
+        huge = json.dumps({'pad': 'X' * (rb.MAX_STATE_JSON_BYTES + 100)})
+        with rb._state_db() as db:
+            db.execute(
+                'INSERT INTO run_states (bot, request_id, run_id, session_id, '
+                'budget_revision, budget_json, state, limit_kind, limit_value, '
+                'observed_json, progress_json, created_at, updated_at) '
+                'VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)',
+                (
+                    'alpha', 'req-huge-json', 'run-huge-json', '',
+                    'rev', json.dumps({'token_limit': 100}),
+                    'active', None, None, huge, huge, created, created,
+                ),
+            )
+        result = b.get_bot_run_budget_state('alpha', request_id='req-huge-json')
+        self.assertEqual(result['count'], 1)
+        row = result['states'][0]
+        self.assertEqual(row['observed'], {})
+        self.assertEqual(row['progress'], {})
+        self.assertLess(len(json.dumps(result)), 10000)
+        self.assertNotIn('XXXX', json.dumps(result))
+
+        with rb._state_db() as db:
+            db.execute(
+                'INSERT INTO run_states (bot, request_id, run_id, session_id, '
+                'budget_revision, budget_json, state, limit_kind, limit_value, '
+                'observed_json, progress_json, created_at, updated_at) '
+                'VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)',
+                (
+                    'alpha', 'req-huge-blob', 'run-huge-blob', '',
+                    'rev', json.dumps({'token_limit': 100}),
+                    'active', None, None, sqlite3.Binary(b'X' * 4096),
+                    sqlite3.Binary(b'Y' * 4096), created, created,
+                ),
+            )
+        blob = b.get_bot_run_budget_state('alpha', request_id='req-huge-blob')
+        self.assertEqual(blob['count'], 1)
+        self.assertEqual(blob['states'][0]['observed'], {})
+        self.assertEqual(blob['states'][0]['progress'], {})
 
     # ------------------------------------------------------------------
     # 8. MCP registration compatibility
