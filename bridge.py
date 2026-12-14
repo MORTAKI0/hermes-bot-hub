@@ -54,6 +54,8 @@ import capabilities
 capabilities.b = sys.modules[__name__]
 import run_timeline
 run_timeline.b = sys.modules[__name__]
+import run_budgets
+run_budgets.b = sys.modules[__name__]
 wave4.b = sys.modules[__name__]
 wave3.b = sys.modules[__name__]
 wave2.b = sys.modules[__name__]
@@ -1799,6 +1801,9 @@ for _tool_name, _tier in (
 
 globals()['get_bot_capabilities'] = mcp.tool()(_govern('read')(getattr(capabilities, 'get_bot_capabilities')))
 globals()['get_bot_run_timeline'] = mcp.tool()(_govern('read')(getattr(run_timeline, 'get_bot_run_timeline')))
+globals()['get_bot_run_budget'] = mcp.tool()(_govern('read')(getattr(run_budgets, 'get_bot_run_budget')))
+globals()['set_bot_run_budget'] = mcp.tool()(_govern('operate')(getattr(run_budgets, 'set_bot_run_budget')))
+globals()['get_bot_run_budget_state'] = mcp.tool()(_govern('read')(getattr(run_budgets, 'get_bot_run_budget_state')))
 
 if __name__ == "__main__":
     if len(sys.argv) == 2 and sys.argv[1] == "--check":
