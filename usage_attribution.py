@@ -415,7 +415,7 @@ def _provenance_measurement(available, rows, blocks, source):
     if not available:
         return 'unavailable', None
     if not rows:
-        return 'measured', None
+        return 'unavailable', f'{source} has no usage records in the requested window'
     statuses = []
     for row in rows:
         block = row.get('usage') or row.get('cache') or {}
@@ -704,8 +704,8 @@ def _read_state(home, start, end):
 
             if not smu_cols:
                 smu_reason = 'session_model_usage table is unavailable'
-            elif 'session_id' not in smu_cols or 'task' not in smu_cols:
-                smu_reason = 'session_model_usage table lacks required session_id or task column'
+            elif 'session_id' not in smu_cols:
+                smu_reason = 'session_model_usage table lacks required session_id column'
             elif sess_reason is not None:
                 smu_reason = 'session_model_usage cannot be joined without sessions window'
             else:
@@ -744,14 +744,17 @@ def _read_state(home, start, end):
                     smu_records = len(fetched)
                     for row in fetched:
                         data = dict(row)
-                        task = data.get('task') if 'task' in smu_cols else None
-                        if task is None or (isinstance(task, str) and not task.strip()):
-                            category = 'main'
-                        elif isinstance(task, str):
-                            cleaned = _safe_task(task)
-                            category = 'aux:' + cleaned if cleaned else 'unknown'
-                        else:
+                        if 'task' not in smu_cols:
                             category = 'unknown'
+                        else:
+                            task = data.get('task')
+                            if task is None or (isinstance(task, str) and not task.strip()):
+                                category = 'main'
+                            elif isinstance(task, str):
+                                cleaned = _safe_task(task)
+                                category = 'aux:' + cleaned if cleaned else 'unknown'
+                            else:
+                                category = 'unknown'
                         model = _bucket(data.get('model')) if 'model' in smu_cols else 'unknown'
                         input_m = _session_metric(data, smu_cols, 'input_tokens', SMU_SOURCE)
                         output_m = _session_metric(data, smu_cols, 'output_tokens', SMU_SOURCE)
@@ -914,15 +917,17 @@ def _read_operations(bot_name, start, end):
         request_id = _safe_id(data.get('request_id'))
         run_id = _safe_id(data.get('run_id'))
         session_id = _safe_id(data.get('session_id'))
+        created_out = _ts_out(created) if ce is not None else None
+        updated_out = _ts_out(updated) if ue is not None else None
         rows.append({
             'request_id': request_id or None,
             'run_id': run_id or None,
             'session_id': session_id or None,
             '_session_key': _raw_key(data.get('session_id')),
             'models': models,
-            'created_at': _ts_out(created),
-            'updated_at': _ts_out(updated),
-            'ts': _ts_out(created) or _ts_out(updated),
+            'created_at': created_out,
+            'updated_at': updated_out,
+            'ts': created_out or updated_out,
             'created_epoch': ce,
             'updated_epoch': ue,
         })
@@ -993,7 +998,10 @@ def _build_by_run(cron_rows, sessions, smu_rows, operations):
             entry_run_id = key
             notes = []
             if not op['run_id']:
-                notes.append('Run ID unavailable; keyed by dispatch request_id')
+                if op['request_id']:
+                    notes.append('Run ID unavailable; keyed by dispatch request_id')
+                else:
+                    notes.append('Run ID and dispatch request_id unavailable; keyed by session')
             entry = {
                 'run_id': entry_run_id,
                 'source': 'session_store',
@@ -1659,7 +1667,10 @@ def _aggregate_model_extra(entries):
         cache_blocks = []
         provenance = []
         for bot_name, extra in group:
-            source_label = '+'.join(extra.get('provenance', [])) or 'usage_attribution'
+            extra_provenance = extra.get('provenance')
+            if not isinstance(extra_provenance, list):
+                extra_provenance = []
+            source_label = '+'.join(extra_provenance) or 'usage_attribution'
             usage_blocks.append((
                 source_label,
                 extra.get('usage', _unavailable_usage_block(
@@ -1670,7 +1681,7 @@ def _aggregate_model_extra(entries):
                 extra.get('cache', _unavailable_cache_block(
                     'usage_attribution', f'Cache unavailable for {bot_name}')),
             ))
-            for item in extra.get('provenance', []):
+            for item in extra_provenance:
                 if item not in provenance:
                     provenance.append(item)
         entry = _public_usage(counts)
@@ -1687,12 +1698,19 @@ def aggregate_fleet(entries, existing_totals=None):
     """Aggregate per-bot attribution blocks into root-level fields."""
     entries = [entry for entry in entries if isinstance(entry, dict) and entry.get('bot')]
     by_run_items = []
+    by_run_total = 0
     any_truncated = False
     for entry in entries:
         bot_name = entry['bot']
         if entry.get('by_run_truncated'):
             any_truncated = True
         bot_runs = entry.get('by_run')
+        count = len(bot_runs) if isinstance(bot_runs, dict) else 0
+        declared_total = entry.get('by_run_total')
+        if type(declared_total) is int and declared_total >= count:
+            by_run_total += declared_total
+        else:
+            by_run_total += count
         if isinstance(bot_runs, dict):
             for run in bot_runs.values():
                 if isinstance(run, dict):
@@ -1702,9 +1720,8 @@ def aggregate_fleet(entries, existing_totals=None):
     by_run_items.sort(
         key=lambda item: (item.get('ts') or '', item.get('bot') or '', item.get('run_id') or '')
     )
-    by_run_total = len(by_run_items)
     by_run = by_run_items[:MAX_RUNS]
-    if by_run_total > MAX_RUNS:
+    if len(by_run_items) > MAX_RUNS or by_run_total > len(by_run_items):
         any_truncated = True
 
     categories = defaultdict(list)
@@ -1719,17 +1736,23 @@ def aggregate_fleet(entries, existing_totals=None):
         for category, group in sorted(categories.items())
     }
 
+    source_entries = []
+    for entry in entries:
+        bot_sources = entry.get('by_source')
+        if not isinstance(bot_sources, dict):
+            bot_sources = {}
+        source_entries.append((entry['bot'], bot_sources))
     by_source = {
         'cron_usage_audit': _aggregate_source_entries(
             'cron_usage_audit',
-            [(entry['bot'], entry.get('by_source', {}).get('cron_usage_audit', {}))
-             for entry in entries],
+            [(bot_name, sources.get('cron_usage_audit', {}))
+             for bot_name, sources in source_entries],
             CRON_SOURCE,
         ),
         'session_store': _aggregate_source_entries(
             'session_store',
-            [(entry['bot'], entry.get('by_source', {}).get('session_store', {}))
-             for entry in entries],
+            [(bot_name, sources.get('session_store', {}))
+             for bot_name, sources in source_entries],
             SESSION_SOURCE,
         ),
     }

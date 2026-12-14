@@ -214,7 +214,7 @@ def get_bot_usage(bot: str = '', days: int = 7) -> dict:
         public_models = {key: public_usage(counts) for key, counts in models.items()}
         public_jobs = {key: public_usage(counts) for key, counts in jobs.items()}
         usage_attribution.b = b
-        existing_totals = dict(totals)
+        existing_totals = {key: totals.get(key, 0) for key in COUNTERS + DURATION}
         try:
             attr = usage_attribution.attribute_bot(
                 name, home, start, end, existing_totals=existing_totals
@@ -255,19 +255,20 @@ def get_bot_usage(bot: str = '', days: int = 7) -> dict:
         bot_attributions.append(dict(bot=name, **attr, model_extra=model_extra))
 
     fleet_totals = public_usage(fleet)
+    fleet_existing_totals = {key: fleet.get(key, 0) for key in COUNTERS + DURATION}
     root_models = {key: public_usage(counts) for key, counts in fleet_models.items()}
     usage_attribution.b = b
     try:
         root_attr = usage_attribution.aggregate_fleet(
-            bot_attributions, existing_totals=dict(fleet)
+            bot_attributions, existing_totals=fleet_existing_totals
         )
     except Exception as exc:
         reason = _error_text(exc)
         fallback = usage_attribution.unavailable_attribution(
-            'fleet', existing_totals=dict(fleet), reason=reason
+            'fleet', existing_totals=fleet_existing_totals, reason=reason
         )
         root_attr = usage_attribution.aggregate_fleet(
-            [fallback], existing_totals=dict(fleet)
+            [fallback], existing_totals=fleet_existing_totals
         )
     root_model_extra = root_attr.pop('model_extra', {}) or {}
     root_models_merged = {}

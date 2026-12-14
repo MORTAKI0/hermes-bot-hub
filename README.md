@@ -34,7 +34,7 @@ Wave 5 adds bounded waiting to fresh, unlocked `ask_bot` runs. Set `wait_seconds
 
 - `get_fleet_overview` (`read`) summarizes gateway health, visible bot status, jobs, delivery failures, and open incidents.
 - `provision_bot_api_key` (`admin`) previews by default. Apply creates a missing key with 0600 permissions and returns a credential status. A served profile may require a gateway reload or profile refresh.
-- `get_bot_usage` (`read`) reports cron and session token counts for a 1–90 day window, with cron breakdowns by model and job. Session counts use session start time. Cron, session, and daily gateway counts are separate sources and may overlap.
+- `get_bot_usage` (`read`) reports cron and session token counts for a 1–90 day window, with cron breakdowns by model and job plus per-run, per-model, per-context, and per-source attribution where local evidence exists. Attribution counts carry measured/unavailable status with provenance and reconciliation, cache counters stay separate from total tokens, unknown context categories remain unknown, and provider charges are never estimated or labeled as billed cost. Session counts use session start time. Cron, session, and daily gateway counts are separate sources and may overlap.
 
 Wave 6 adds saved profile controls for memory, skills, toolsets, MCP servers, and model routing.
 

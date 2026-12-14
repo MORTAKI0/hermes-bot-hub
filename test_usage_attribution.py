@@ -1708,6 +1708,194 @@ class UsageAttributionTests(unittest.TestCase):
             b.get_bot_usage('alpha')
 
     # ------------------------------------------------------------------
+    # 4b. Edge-case regressions: empty evidence, taskless SMU, operations time,
+    # raw fire_id dedupe and root truncation totals
+    # ------------------------------------------------------------------
+    def test_empty_available_sources_are_unavailable_and_reconcile_zero(self):
+        # Absent stores still reconcile supplied legacy zero totals.
+        result = b.get_bot_usage('alpha', days=7)
+        alpha = result['bots'][0]
+        self.assertEqual(alpha['reconciliation']['cron']['totals_tokens'], 0)
+        self.assertIsNone(alpha['reconciliation']['cron']['attributed_tokens'])
+        self.assertIsNone(alpha['reconciliation']['cron']['reconciled'])
+        self.assertIn('unavailable', alpha['reconciliation']['cron']['note'])
+        self.assertNotIn('not provided', alpha['reconciliation']['cron']['note'])
+        self.assertEqual(alpha['reconciliation']['session']['totals_tokens'], 0)
+        self.assertIsNone(alpha['reconciliation']['session']['attributed_tokens'])
+        self.assertIn('unavailable', alpha['reconciliation']['session']['note'])
+        self.assertEqual(result['reconciliation']['cron']['totals_tokens'], 0)
+        self.assertIn('unavailable', result['reconciliation']['cron']['note'])
+
+        # Present but empty sources are available with no measured records.
+        self.write_audit(self.alpha, [])
+        self.write_state(self.alpha, sessions=[], smu=[])
+        result = b.get_bot_usage('alpha', days=7)
+        self.assert_metric_tree(result)
+        alpha = result['bots'][0]
+        prov = {item['name']: item for item in alpha['provenance']}
+        for name in (ua.CRON_SOURCE, ua.SESSION_SOURCE, ua.SMU_SOURCE):
+            self.assertIs(prov[name]['present'], True, name)
+            self.assertIs(prov[name]['available'], True, name)
+            self.assertEqual(prov[name]['measurement'], 'unavailable', name)
+            self.assertIn('no usage records', prov[name]['reason'], name)
+        for key in ('cron_usage_audit', 'session_store'):
+            source = alpha['by_source'][key]
+            self.assertEqual(source['usage']['total_tokens']['status'], 'unavailable')
+            self.assertIsNone(source['usage']['total_tokens']['value'])
+            self.assertEqual(source['records']['status'], 'measured')
+            self.assertEqual(source['records']['value'], 0)
+        self.assertEqual(alpha['reconciliation']['cron']['totals_tokens'], 0)
+        self.assertIsNone(alpha['reconciliation']['cron']['attributed_tokens'])
+        self.assertIn('unavailable', alpha['reconciliation']['cron']['note'])
+        self.assertEqual(alpha['by_context']['unknown']['usage']['total_tokens']['status'],
+                         'unavailable')
+        self.assertIsNone(alpha['by_context']['unknown']['usage']['total_tokens']['value'])
+
+    def test_smu_without_task_column_keeps_measured_unknown_context(self):
+        now = datetime.now(timezone.utc)
+        self.write_state(
+            self.alpha,
+            sessions=[self.session(
+                id='sess-taskless', model='model-a',
+                started_at=(now - timedelta(minutes=20)).timestamp(),
+                ended_at=(now - timedelta(minutes=5)).timestamp(),
+                input_tokens=10, output_tokens=5, total_tokens=15,
+                cache_read_tokens=2, cache_write_tokens=1, reasoning_tokens=1,
+            )],
+            smu=[dict(
+                session_id='sess-taskless', model='model-a', api_call_count=3,
+                input_tokens=7, output_tokens=3,
+                cache_read_tokens=1, cache_write_tokens=1, reasoning_tokens=1,
+            )],
+            smu_schema='''CREATE TABLE session_model_usage (
+                session_id TEXT, model TEXT, api_call_count INTEGER,
+                input_tokens INTEGER, output_tokens INTEGER,
+                cache_read_tokens INTEGER, cache_write_tokens INTEGER,
+                reasoning_tokens INTEGER);''',
+        )
+        result = b.get_bot_usage('alpha', days=7)
+        self.assert_metric_tree(result)
+        alpha = result['bots'][0]
+        self.assertEqual(set(alpha['by_context']), {'unknown'})
+        ctx = alpha['by_context']['unknown']
+        self.assertEqual(ctx['category'], 'unknown')
+        self.assert_usage_block(ctx['usage'], 'taskless unknown context usage')
+        self.assert_cache_block(ctx['cache'], 'taskless unknown context cache')
+        self.assertEqual(
+            {field: ctx['usage'][field]['value'] for field in USAGE_FIELDS},
+            {'input_tokens': 7, 'output_tokens': 3, 'total_tokens': 10},
+        )
+        self.assertEqual(ctx['api_calls']['value'], 3)
+        self.assertEqual(ctx['api_calls']['status'], 'measured')
+        self.assertEqual(ctx['models'], ['model-a'])
+        self.assertEqual(ctx['provenance'], [ua.SMU_SOURCE])
+        smu_prov = {item['name']: item for item in alpha['provenance']}[ua.SMU_SOURCE]
+        self.assertEqual(smu_prov['measurement'], 'measured')
+        root_ctx = result['by_context']['unknown']
+        self.assertEqual(root_ctx['usage']['total_tokens']['value'], 10)
+        self.assertEqual(root_ctx['usage']['total_tokens']['status'], 'measured')
+        self.assertEqual(root_ctx['bots'], ['alpha'])
+
+    def test_operations_invalid_created_timestamp_and_missing_ids(self):
+        now = datetime.now(timezone.utc)
+        recent = (now - timedelta(minutes=20)).isoformat()
+        self.write_state(
+            self.alpha,
+            sessions=[
+                self.session(id='sess-one', input_tokens=10, output_tokens=5,
+                             total_tokens=15, cache_read_tokens=1,
+                             cache_write_tokens=1, reasoning_tokens=1),
+                self.session(id='sess-no-ids', input_tokens=4, output_tokens=6,
+                             total_tokens=10, cache_read_tokens=1,
+                             cache_write_tokens=1, reasoning_tokens=1),
+            ],
+            smu_schema=None,
+        )
+        self.write_operations([
+            self.op(
+                request_id='req-bad-created', session_id='sess-one',
+                run_id='run-valid-updated',
+                created_at='Bearer malformed-created-secret',
+                updated_at=recent,
+            ),
+            self.op(
+                request_id='', session_id='sess-no-ids', run_id=None,
+                created_at=recent, updated_at=recent,
+            ),
+            self.op(
+                request_id='req-orphan-bad-created', session_id='sess-missing',
+                run_id='run-orphan-updated',
+                created_at='Bearer malformed-created-secret',
+                updated_at=recent,
+            ),
+        ])
+        result = b.get_bot_usage('alpha', days=7)
+        self.assert_metric_tree(result)
+        alpha = result['bots'][0]
+        run = alpha['by_run']['run-valid-updated']
+        self.assertEqual(run['source'], 'session_store')
+        self.assertEqual(run['usage']['total_tokens']['value'], 15)
+        orphan = alpha['by_run']['run-orphan-updated']
+        self.assertEqual(orphan['source'], 'dispatch_only')
+        self.assertEqual(orphan['started_at'], None)
+        self.assertEqual(orphan['ended_at'], recent)
+        self.assertEqual(orphan['ts'], recent)
+        self.assertEqual(orphan['usage']['total_tokens']['status'], 'unavailable')
+        self.assertIsNone(orphan['usage']['total_tokens']['value'])
+        fallback = alpha['by_run']['session:sess-no-ids']
+        self.assertEqual(fallback['source'], 'session_store')
+        self.assertTrue(any(
+            'Run ID and dispatch request_id unavailable' in note
+            for note in fallback['notes']
+        ))
+        self.assertEqual(fallback['usage']['total_tokens']['value'], 10)
+        serialized = json.dumps(result)
+        self.assertNotIn('malformed-created-secret', serialized)
+
+    def test_raw_fire_id_distinct_and_root_by_run_total_after_truncation(self):
+        now = datetime.now(timezone.utc)
+        self.write_audit(self.alpha, [
+            self.cron(
+                fire_id='token=fire-raw-secret-a',
+                ts=(now - timedelta(minutes=30)).isoformat(),
+                prompt_tokens=10, completion_tokens=1, total_tokens=11,
+            ),
+            self.cron(
+                fire_id='token=fire-raw-secret-b',
+                ts=(now - timedelta(minutes=20)).isoformat(),
+                prompt_tokens=20, completion_tokens=2, total_tokens=22,
+            ),
+        ])
+        result = b.get_bot_usage('alpha', days=7)
+        alpha = result['bots'][0]
+        self.assertEqual(alpha['cron_runs'], 2)
+        self.assertEqual(alpha['cron_total_tokens'], 33)
+        self.assertEqual(set(alpha['by_run']), {'token=[REDACTED]', 'token=[REDACTED]#1'})
+        serialized = json.dumps(result)
+        self.assertNotIn('fire-raw-secret-a', serialized)
+        self.assertNotIn('fire-raw-secret-b', serialized)
+
+        total_runs = ua.MAX_RUNS + 5
+        self.write_audit(self.alpha, [
+            self.cron(
+                fire_id=f'fire-{index:03d}',
+                ts=(now - timedelta(minutes=index + 1)).isoformat(),
+                prompt_tokens=1, completion_tokens=1, total_tokens=2,
+            )
+            for index in range(total_runs)
+        ])
+        result = b.get_bot_usage('alpha', days=7)
+        alpha = result['bots'][0]
+        self.assertTrue(alpha['by_run_truncated'])
+        self.assertEqual(alpha['by_run_total'], total_runs)
+        self.assertEqual(len(alpha['by_run']), ua.MAX_RUNS)
+        self.assertTrue(any('truncated' in note for note in alpha['notes']))
+        self.assertTrue(result['by_run_truncated'])
+        self.assertEqual(result['by_run_total'], total_runs)
+        self.assertEqual(len(result['by_run']), ua.MAX_RUNS)
+        self.assertTrue(any('bounded' in note for note in result['notes']))
+
+    # ------------------------------------------------------------------
     # 5. Read-only invariant: no live/network/subprocess/audit writes
     # ------------------------------------------------------------------
     def test_read_only_invariant_no_network_subprocess_or_audit_write(self):
