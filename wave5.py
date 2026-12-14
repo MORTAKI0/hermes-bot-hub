@@ -7,6 +7,7 @@ import time
 
 import wave1 as w
 from wave2 import allowed
+import usage_attribution
 
 b = None
 
@@ -110,27 +111,9 @@ def bucket(value):
 
 
 def cron_usage(home, start, end):
-    raw = b._trusted_read_text(w.cron_home(home) / 'usage_audit.jsonl') or ''
-    for line in raw.splitlines():
-        try:
-            row = json.loads(line)
-        except (ValueError, RecursionError):
-            continue
-        if not isinstance(row, dict):
-            continue
-        stamp = w.epoch(row.get('ts'))
-        if stamp is None or not start <= stamp <= end:
-            continue
-        prompt = counter(row.get('prompt_tokens'))
-        completion = counter(row.get('completion_tokens'))
-        total = row.get('total_tokens')
-        duration = row.get('duration_ms')
-        counts = dict(cron_runs=1, cron_prompt_tokens=prompt, cron_completion_tokens=completion,
-                      cron_total_tokens=counter(total) if total is not None else prompt + completion,
-                      cron_errors=int(bool(row.get('error'))))
-        if type(duration) is int and 0 <= duration <= 2**63 - 1:
-            counts.update(duration_sum=duration, duration_count=1)
-        yield bucket(row.get('model')), bucket(row.get('job_id')), counts
+    usage_attribution.b = b
+    for row in usage_attribution.cron_usage_rows(home, start, end):
+        yield row['model'], row['job_id'], row['counts']
 
 
 def session_usage(home, start, end):
@@ -173,6 +156,17 @@ def gateway_metrics_today():
     return result
 
 
+def _merge_attribution(target, extra):
+    if not isinstance(extra, dict):
+        return
+    preserved = {key: target[key] for key in COUNTERS + ('avg_duration_ms',) if key in target}
+    for key, value in extra.items():
+        if key in COUNTERS or key == 'avg_duration_ms':
+            continue
+        target[key] = value
+    target.update(preserved)
+
+
 def get_bot_usage(bot: str = '', days: int = 7) -> dict:
     """Read cron and session usage in the requested window for policy-visible bots."""
     if type(days) is not int or not 1 <= days <= 90:
@@ -182,6 +176,7 @@ def get_bot_usage(bot: str = '', days: int = 7) -> dict:
     end = observed.timestamp()
     start = end - days * 86400
     bots = []
+    bot_attributions = []
     fleet = defaultdict(int)
     fleet_models = defaultdict(lambda: defaultdict(int))
     for name in names:
@@ -209,12 +204,80 @@ def get_bot_usage(bot: str = '', days: int = 7) -> dict:
             for key in COUNTERS + DURATION:
                 totals[key] += counts[key]
                 fleet[key] += counts[key]
-        bots.append(dict(bot=name, **public_usage(totals), errors=errors,
-                         by_model={key: public_usage(counts) for key, counts in models.items()},
-                         by_job={key: public_usage(counts) for key, counts in jobs.items()}))
-    return dict(days=days, bots=bots, totals=public_usage(fleet),
-                by_model={key: public_usage(counts) for key, counts in fleet_models.items()},
-                gateway_metrics_today=gateway_metrics_today(), observed_at=observed.isoformat())
+        public_models = {key: public_usage(counts) for key, counts in models.items()}
+        public_jobs = {key: public_usage(counts) for key, counts in jobs.items()}
+        usage_attribution.b = b
+        existing_totals = dict(totals)
+        try:
+            attr = usage_attribution.attribute_bot(
+                name, home, start, end, existing_totals=existing_totals
+            )
+        except Exception as exc:
+            reason = w.redact(str(exc))
+            errors['attribution'] = reason
+            attr = usage_attribution.unavailable_attribution(
+                name, existing_totals=existing_totals, reason=reason
+            )
+        model_extra = attr.pop('model_extra', {}) or {}
+        job_extra = attr.pop('job_extra', {}) or {}
+        attr.pop('by_model', None)
+        attr.pop('by_job', None)
+        attr.pop('bot', None)
+        merged_models = {}
+        for key, base in public_models.items():
+            entry = dict(base)
+            _merge_attribution(entry, model_extra.get(key))
+            merged_models[key] = entry
+        for key, extra in model_extra.items():
+            if key not in merged_models and isinstance(extra, dict):
+                merged_models[key] = dict(extra)
+        merged_jobs = {}
+        for key, base in public_jobs.items():
+            entry = dict(base)
+            _merge_attribution(entry, job_extra.get(key))
+            merged_jobs[key] = entry
+        for key, extra in job_extra.items():
+            if key not in merged_jobs and isinstance(extra, dict):
+                merged_jobs[key] = dict(extra)
+        bot_entry = dict(bot=name, **public_usage(totals), errors=errors,
+                         by_model=merged_models, by_job=merged_jobs)
+        for key in ('by_run', 'by_run_truncated', 'by_run_total', 'by_context', 'by_source',
+                    'cache', 'provenance', 'reconciliation', 'measurement_policy', 'notes'):
+            bot_entry[key] = attr.get(key)
+        bots.append(bot_entry)
+        bot_attributions.append(dict(bot=name, **attr, model_extra=model_extra))
+
+    fleet_totals = public_usage(fleet)
+    root_models = {key: public_usage(counts) for key, counts in fleet_models.items()}
+    usage_attribution.b = b
+    try:
+        root_attr = usage_attribution.aggregate_fleet(
+            bot_attributions, existing_totals=dict(fleet)
+        )
+    except Exception as exc:
+        reason = w.redact(str(exc))
+        fallback = usage_attribution.unavailable_attribution(
+            'fleet', existing_totals=dict(fleet), reason=reason
+        )
+        root_attr = usage_attribution.aggregate_fleet(
+            [fallback], existing_totals=dict(fleet)
+        )
+    root_model_extra = root_attr.pop('model_extra', {}) or {}
+    root_models_merged = {}
+    for key, base in root_models.items():
+        entry = dict(base)
+        _merge_attribution(entry, root_model_extra.get(key))
+        root_models_merged[key] = entry
+    for key, extra in root_model_extra.items():
+        if key not in root_models_merged and isinstance(extra, dict):
+            root_models_merged[key] = dict(extra)
+    result = dict(days=days, bots=bots, totals=fleet_totals,
+                  by_model=root_models_merged,
+                  gateway_metrics_today=gateway_metrics_today(), observed_at=observed.isoformat())
+    for key in ('by_run', 'by_run_truncated', 'by_run_total', 'by_context', 'by_source',
+                'cache', 'provenance', 'reconciliation', 'measurement_policy', 'notes'):
+        result[key] = root_attr.get(key)
+    return result
 
 
 # Allowlisted inference-provider environment variable mappings.
