@@ -1693,7 +1693,7 @@ class UsageAttributionTests(unittest.TestCase):
         self.assertFalse((b.BASE / 'audit.jsonl').exists())
 
         tools = {tool.name: tool for tool in asyncio.run(b.mcp.list_tools())}
-        self.assertEqual(len(tools), 71)
+        self.assertEqual(len(tools), 74)
         self.assertIn('get_bot_usage', tools)
         schema = tools['get_bot_usage'].inputSchema
         self.assertIn('bot', schema['properties'])
