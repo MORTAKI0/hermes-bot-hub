@@ -28,6 +28,13 @@ NOTE = (
     'Read-only local timeline assembled from hub and profile records. Excludes transcripts, '
     'raw prompts, tool arguments, result content, and secrets.'
 )
+MAX_ROWS = 100
+MAX_REDACT_INPUT = 4096
+MAX_TOOL_CALLS_CHARS = 65536
+MAX_TOOL_NAMES = 100
+MAX_AUDIT_BYTES = 4 * 1024 * 1024
+MAX_AUDIT_LINE_CHARS = 16384
+MAX_APPROVALS = 100
 
 
 def _clean(value, limit=300):
@@ -35,8 +42,11 @@ def _clean(value, limit=300):
         return ''
     try:
         text = value if isinstance(value, str) else str(value)
+        cap = max(limit * 4, MAX_REDACT_INPUT)
+        if len(text) > cap:
+            text = text[:cap]
         return w.redact(text).strip()[:limit]
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, RecursionError):
         return ''
 
 
@@ -74,6 +84,14 @@ def _table_columns(db, table):
         return set()
 
 
+def _text_expr(column):
+    return (
+        "CASE WHEN typeof(" + column + ") IN ('text', 'blob') "
+        "THEN substr(" + column + ", 1, " + str(MAX_REDACT_INPUT) + ") "
+        "ELSE " + column + " END AS " + column
+    )
+
+
 def _read_db(path, label, fn):
     try:
         with b._read_sqlite(path, allow_closed_wal=True) as db:
@@ -85,18 +103,22 @@ def _read_db(path, label, fn):
     return result, None
 
 
-def _select_rows(db, table, wanted, where_column, value):
+def _select_rows(db, table, wanted, where_column, value, order_by=None):
     cols = _table_columns(db, table)
     if not cols or where_column not in cols:
         return None
-    selected = [col for col in wanted if col in cols]
+    selected = [_text_expr(col) for col in wanted if col in cols]
     if not selected:
         return None
+    sql = (
+        'SELECT ' + ', '.join(selected) + ' FROM ' + table
+        + ' WHERE ' + where_column + '=?'
+    )
+    if order_by and order_by in cols:
+        sql += ' ORDER BY ' + order_by + ' DESC'
+    sql += ' LIMIT ?'
     try:
-        rows = db.execute(
-            'SELECT ' + ', '.join(selected) + ' FROM ' + table + ' WHERE ' + where_column + '=?',
-            (value,),
-        ).fetchall()
+        rows = db.execute(sql, (value, MAX_ROWS)).fetchall()
     except sqlite3.Error:
         return None
     return [dict(row) for row in rows]
@@ -109,16 +131,22 @@ def _query_operations(db, name, rid):
     id_cols = [col for col in ('run_id', 'request_id') if col in cols]
     if not id_cols:
         return None
-    selected = [col for col in OPS_COLUMNS if col in cols]
-    if 'bot' not in selected:
+    selected = [_text_expr(col) for col in OPS_COLUMNS if col in cols]
+    if 'bot' not in cols:
         return None
     where = ' OR '.join(col + '=?' for col in id_cols)
     params = [name] + [rid] * len(id_cols)
+    sql = (
+        'SELECT ' + ', '.join(selected) + ' FROM operations WHERE bot=? AND ('
+        + where + ')'
+    )
+    order_cols = [col for col in ('updated_at', 'created_at', 'request_id') if col in cols]
+    if order_cols:
+        sql += ' ORDER BY ' + ', '.join(col + ' DESC' for col in order_cols)
+    sql += ' LIMIT ?'
+    params.append(MAX_ROWS)
     try:
-        rows = db.execute(
-            'SELECT ' + ', '.join(selected) + ' FROM operations WHERE bot=? AND (' + where + ')',
-            params,
-        ).fetchall()
+        rows = db.execute(sql, params).fetchall()
     except sqlite3.Error:
         return None
     return [dict(row) for row in rows]
@@ -130,15 +158,16 @@ def _query_messages(db, session_id):
         return None
     if not session_id:
         return []
-    timestamp_sql = 'timestamp' if 'timestamp' in cols else 'NULL AS timestamp'
+    timestamp_sql = _text_expr('timestamp') if 'timestamp' in cols else 'NULL AS timestamp'
     entries = []
     if 'tool_name' in cols:
         try:
             rows = db.execute(
-                'SELECT id, tool_name, ' + timestamp_sql + ' FROM messages '
+                'SELECT id, ' + _text_expr('tool_name') + ', ' + timestamp_sql
+                + ' FROM messages '
                 "WHERE session_id=? AND role='tool' AND tool_name IS NOT NULL "
-                "AND trim(tool_name) != '' ORDER BY id LIMIT 100",
-                (session_id,),
+                "AND trim(CAST(tool_name AS TEXT)) != '' ORDER BY id LIMIT ?",
+                (session_id, MAX_ROWS),
             ).fetchall()
         except sqlite3.Error:
             rows = []
@@ -149,22 +178,28 @@ def _query_messages(db, session_id):
             rows = db.execute(
                 'SELECT id, tool_calls, ' + timestamp_sql + ' FROM messages '
                 "WHERE session_id=? AND role='assistant' AND tool_calls IS NOT NULL "
-                "AND tool_calls != '' ORDER BY id LIMIT 100",
-                (session_id,),
+                "AND typeof(tool_calls) IN ('text', 'blob') "
+                "AND length(tool_calls) BETWEEN 1 AND ? ORDER BY id LIMIT ?",
+                (session_id, MAX_TOOL_CALLS_CHARS, MAX_ROWS),
             ).fetchall()
         except sqlite3.Error:
             rows = []
         for row in rows:
             for tool_name in _extract_tool_names(row['tool_calls']):
                 entries.append((tool_name, row['timestamp']))
-                if len(entries) >= 100:
+                if len(entries) >= MAX_ROWS:
                     break
-            if len(entries) >= 100:
+            if len(entries) >= MAX_ROWS:
                 break
-    return entries[:100]
+    return entries[:MAX_ROWS]
 
 
-def _extract_tool_names(raw):
+def _extract_tool_names(raw, limit=MAX_TOOL_NAMES):
+    if isinstance(raw, (str, bytes, bytearray)):
+        if len(raw) > MAX_TOOL_CALLS_CHARS:
+            return []
+    else:
+        return []
     try:
         data = json.loads(raw)
     except (TypeError, ValueError, RecursionError):
@@ -187,6 +222,8 @@ def _extract_tool_names(raw):
             name = item['tool']
         if isinstance(name, str) and name.strip():
             names.append(name)
+            if len(names) >= limit:
+                break
     return names
 
 
@@ -288,13 +325,49 @@ def _event(at, stage, status, summary, provenance):
     )
 
 
-def _scrub(value):
+def _replace_identifier(text, token, marker):
+    if not token:
+        return text, False
+    parts = []
+    pos = 0
+    replaced = False
+    while True:
+        index = text.find(token, pos)
+        if index < 0:
+            parts.append(text[pos:])
+            break
+        before = text[index - 1] if index > 0 else ''
+        end = index + len(token)
+        after = text[end] if end < len(text) else ''
+        if (not before or before in ' \t=;') and (not after or after in ' \t=;'):
+            parts.append(text[pos:index])
+            parts.append(marker)
+            replaced = True
+        else:
+            parts.append(text[pos:end])
+        pos = end
+    return ''.join(parts), replaced
+
+
+def _scrub(value, keep=()):
     if isinstance(value, dict):
-        return {key: _scrub(item) for key, item in value.items()}
+        return {key: _scrub(item, keep) for key, item in value.items()}
     if isinstance(value, list):
-        return [_scrub(item) for item in value]
+        return [_scrub(item, keep) for item in value]
     if isinstance(value, str):
-        return w.redact(value)[:1000]
+        text = value
+        saved = []
+        for index, token in enumerate(keep):
+            if not token or token not in text:
+                continue
+            marker = '\x00KEEP' + str(index) + '\x00'
+            text, replaced = _replace_identifier(text, token, marker)
+            if replaced:
+                saved.append((marker, token))
+        text = w.redact(text)[:1000]
+        for marker, token in saved:
+            text = text.replace(marker, token)
+        return text
     return value
 
 
@@ -382,22 +455,21 @@ def get_bot_run_timeline(bot: str, run_id: str) -> dict:
 
     def query_retries(db):
         cols = _table_columns(db, 'delivery_retries')
-        if not cols or 'execution_id' not in cols:
+        if not cols or not {'execution_id', 'bot'} <= cols:
             return None
-        selected = [col for col in RETRY_COLUMNS if col in cols]
+        selected = [_text_expr(col) for col in RETRY_COLUMNS if col in cols]
         if not selected:
             return None
-        conditions = ['execution_id=?']
-        params = [rid]
-        if 'bot' in cols:
-            conditions.insert(0, 'bot=?')
-            params.insert(0, name)
+        sql = (
+            'SELECT ' + ', '.join(selected)
+            + ' FROM delivery_retries WHERE bot=? AND execution_id=?'
+        )
+        order_cols = [col for col in ('created_at', 'attempt_id') if col in cols]
+        if order_cols:
+            sql += ' ORDER BY ' + ', '.join(col + ' DESC' for col in order_cols)
+        sql += ' LIMIT ?'
         try:
-            rows = db.execute(
-                'SELECT ' + ', '.join(selected) + ' FROM delivery_retries WHERE '
-                + ' AND '.join(conditions),
-                params,
-            ).fetchall()
+            rows = db.execute(sql, (name, rid, MAX_ROWS)).fetchall()
         except sqlite3.Error:
             return None
         return [dict(row) for row in rows]
@@ -443,7 +515,9 @@ def get_bot_run_timeline(bot: str, run_id: str) -> dict:
     exec_reason = 'Profile cron directory is unavailable or untrusted'
     if exec_path is not None:
         def query_executions(db):
-            return _select_rows(db, 'executions', EXEC_COLUMNS, 'id', rid)
+            return _select_rows(
+                db, 'executions', EXEC_COLUMNS, 'id', rid, order_by='finished_at'
+            )
 
         result, error = _read_db(exec_path, 'cron executions.db', query_executions)
         if error is not None or result is None:
@@ -476,16 +550,22 @@ def get_bot_run_timeline(bot: str, run_id: str) -> dict:
                 if not cols or 'execution_id' not in cols:
                     tables[table] = None
                     continue
-                selected = [col for col in wanted if col in cols]
+                selected = [_text_expr(col) for col in wanted if col in cols]
                 if not selected:
                     tables[table] = None
                     continue
+                sql = (
+                    'SELECT ' + ', '.join(selected) + ' FROM ' + table
+                    + ' WHERE execution_id=?'
+                )
+                order_cols = [
+                    col for col in ('created_at', 'finished_at') if col in cols
+                ]
+                if order_cols:
+                    sql += ' ORDER BY ' + ', '.join(col + ' DESC' for col in order_cols)
+                sql += ' LIMIT ?'
                 try:
-                    rows = db.execute(
-                        'SELECT ' + ', '.join(selected) + ' FROM ' + table
-                        + ' WHERE execution_id=?',
-                        (rid,),
-                    ).fetchall()
+                    rows = db.execute(sql, (rid, MAX_ROWS)).fetchall()
                 except sqlite3.Error:
                     tables[table] = None
                     continue
@@ -521,7 +601,9 @@ def get_bot_run_timeline(bot: str, run_id: str) -> dict:
     audit_readable = False
     audit_raw = None
     try:
-        audit_raw = b._trusted_read_text(audit_path, True)
+        audit_raw = b._trusted_read_text(
+            audit_path, True, max_bytes=MAX_AUDIT_BYTES
+        )
         if audit_raw is not None:
             audit_readable = True
     except (b.BridgeError, OSError):
@@ -532,10 +614,20 @@ def get_bot_run_timeline(bot: str, run_id: str) -> dict:
     earliest = min(timestamps) if timestamps else None
     latest = max(timestamps) if timestamps else None
     window_exists = earliest is not None and latest is not None
+    def approval_sort_key(item):
+        epoch = w.epoch(item.get('ts'))
+        return (
+            epoch is None,
+            epoch if epoch is not None else 0.0,
+            str(item.get('ts') or ''),
+            str(item.get('outcome') or ''),
+            str(item.get('error') or ''),
+        )
+
     approvals = []
     if audit_readable and window_exists and audit_raw:
         for line in audit_raw.splitlines():
-            if not line.strip():
+            if not line.strip() or len(line) > MAX_AUDIT_LINE_CHARS:
                 continue
             try:
                 row = json.loads(line)
@@ -554,12 +646,12 @@ def get_bot_run_timeline(bot: str, run_id: str) -> dict:
                 outcome=_clean(row.get('outcome'), 100),
                 error=_clean(row.get('error'), 300),
             ))
-    approvals.sort(key=lambda item: (
-        w.epoch(item.get('ts')) is None,
-        w.epoch(item.get('ts')) or 0,
-        str(item.get('ts') or ''),
-        str(item.get('outcome') or ''),
-    ))
+            if len(approvals) >= MAX_APPROVALS * 2:
+                approvals.sort(key=approval_sort_key)
+                del approvals[:-MAX_APPROVALS]
+    approvals.sort(key=approval_sort_key)
+    if len(approvals) > MAX_APPROVALS:
+        approvals = approvals[-MAX_APPROVALS:]
 
     # ---------------- stages ----------------
     provenance_ops = _prov(
@@ -981,4 +1073,4 @@ def get_bot_run_timeline(bot: str, run_id: str) -> dict:
         observed_at=w.now(),
         note=NOTE,
     )
-    return _scrub(result)
+    return _scrub(result, keep=(name, rid))

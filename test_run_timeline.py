@@ -1378,5 +1378,224 @@ class RunTimelineTests(unittest.TestCase):
         self.assertEqual(before, self.snapshot(self.root))
 
 
+    def test_oversized_inputs_rows_and_audit_bounded_and_redacted(self):
+        self.write_operations([self.ops(
+            run_id='run-oversize-1', request_id='req-oversize',
+            session_id='sess-oversize', status='failed',
+            error='token=huge-ops-secret ' + 'O' * 200000,
+            created_at='2026-12-01T10:00:00+00:00',
+            updated_at='2026-12-01T12:00:00+00:00',
+        )])
+        retries = []
+        for i in range(150):
+            retries.append(dict(
+                attempt_id='attempt-%03d' % i, bot='alpha', job_id='job-many',
+                execution_id='run-oversize-1', destination='telegram:many-dest',
+                status='delivered' if i == 149 else 'failed',
+                error='token=many-retry-secret-%03d' % i,
+                created_at='2026-12-01T10:%02d:%02d+00:00' % (i // 60, i % 60),
+            ))
+        self.write_retries(retries)
+        audit_lines = []
+        for i in range(150):
+            audit_lines.append(dict(
+                ts='2026-12-01T10:%02d:%02d+00:00' % (i // 60, i % 60),
+                bot='alpha', action='approve_bot_run', outcome='success',
+                error='token=many-approval-secret-%03d' % i,
+            ))
+        # A single oversized audit line is skipped without exposing its payload.
+        audit_lines.append(dict(
+            ts='2026-12-01T10:30:00+00:00', bot='alpha',
+            action='approve_bot_run', outcome='denied',
+            error='token=giant-audit-secret ' + 'A' * 20000,
+        ))
+        self.write_audit(audit_lines)
+        many_names = json.dumps({
+            'tool_calls': [{'name': 'tool_%03d' % i} for i in range(150)],
+        })
+        huge_calls = json.dumps({
+            'tool_calls': [{
+                'function': {
+                    'name': 'oversized_tool',
+                    'arguments': json.dumps({
+                        'note': 'token=oversized-tool-secret ' + 'T' * 70000,
+                    }),
+                },
+            }],
+        })
+        long_tool_name = 'sk-huge-tool-secret_' + 'x' * 6000
+        self.write_messages(self.home, [
+            dict(session_id='sess-oversize', role='assistant',
+                 tool_calls=many_names, timestamp='2026-12-01T10:01:00+00:00'),
+            dict(session_id='sess-huge-calls', role='assistant',
+                 tool_calls=huge_calls, timestamp='2026-12-01T10:02:00+00:00'),
+            dict(session_id='sess-long-tool', role='tool',
+                 tool_name=long_tool_name, content='ignored',
+                 timestamp='2026-12-01T10:02:30+00:00'),
+        ])
+        # Additional operations rows give sessions with only oversized fields.
+        self.write_operations([
+            self.ops(
+                run_id='run-oversize-1', request_id='req-oversize',
+                session_id='sess-oversize', status='failed',
+                error='token=huge-ops-secret ' + 'O' * 200000,
+                created_at='2026-12-01T10:00:00+00:00',
+                updated_at='2026-12-01T12:00:00+00:00',
+            ),
+            self.ops(
+                run_id='run-huge-calls', request_id='req-huge-calls',
+                session_id='sess-huge-calls', status='completed',
+                error='', created_at='2026-12-01T10:00:00+00:00',
+                updated_at='2026-12-01T10:02:00+00:00',
+            ),
+            self.ops(
+                run_id='run-long-tool', request_id='req-long-tool',
+                session_id='sess-long-tool', status='completed',
+                error='', created_at='2026-12-01T10:00:00+00:00',
+                updated_at='2026-12-01T10:02:30+00:00',
+            ),
+        ])
+
+        result = b.get_bot_run_timeline('alpha', 'run-oversize-1')
+        queue_error = result['stages']['queue']['error']
+        self.assertLessEqual(len(queue_error), 300)
+        self.assertIn('[REDACTED]', queue_error)
+        retries_stage = result['stages']['retries']
+        self.assertLessEqual(retries_stage['count'], 100)
+        self.assertEqual(retries_stage['status'], 'delivered')
+        self.assertGreater(len(retries_stage['retries']), 0)
+        self.assertEqual(retries_stage['retries'][-1]['attempt_id'],
+                         'attempt-149')
+        approvals = result['stages']['approvals']
+        self.assertLessEqual(approvals['count'], 100)
+        self.assertEqual(
+            approvals['approvals'][-1]['ts'],
+            '2026-12-01T10:02:29+00:00',
+        )
+        tools = result['stages']['tools']
+        self.assertEqual(tools['unique_tool_count'], 100)
+        self.assertEqual(tools['tool_count'], 100)
+        self.assertEqual(tools['tools'][0]['name'], 'tool_000')
+
+        huge = b.get_bot_run_timeline('alpha', 'run-huge-calls')
+        self.assertEqual(huge['stages']['tools']['status'], 'unknown')
+        self.assertEqual(huge['stages']['tools']['tools'], [])
+        long_tool = b.get_bot_run_timeline('alpha', 'run-long-tool')
+        long_name = long_tool['stages']['tools']['tools'][0]['name']
+        self.assertLessEqual(len(long_name), 200)
+        self.assertEqual(long_name, '[REDACTED]')
+        serialized = json.dumps(result) + json.dumps(huge) + json.dumps(long_tool)
+        for secret in (
+            'huge-ops-secret', 'many-retry-secret-', 'many-approval-secret-',
+            'giant-audit-secret', 'oversized-tool-secret', 'oversized_tool',
+            'sk-huge-tool-secret',
+        ):
+            self.assertNotIn(secret, serialized, secret)
+
+        # An oversized audit file degrades safely/fails closed.
+        self.write_audit([
+            dict(ts='2026-12-01T10:01:00+00:00', bot='alpha',
+                 action='approve_bot_run', outcome='success',
+                 error='token=audit-too-large-secret ' + 'L' * 4000),
+        ])
+        with mock.patch.object(b.run_timeline, 'MAX_AUDIT_BYTES', 512):
+            limited = b.get_bot_run_timeline('alpha', 'run-oversize-1')
+        self.assertEqual(limited['stages']['approvals']['status'], 'unknown')
+        self.assertEqual(limited['stages']['approvals']['reason'],
+                         'Audit store is unavailable or untrusted')
+        self.assertNotIn('audit-too-large-secret', json.dumps(limited))
+
+    def test_delivery_retries_without_bot_column_fails_closed(self):
+        schema = '''CREATE TABLE delivery_retries (
+            attempt_id TEXT PRIMARY KEY, job_id TEXT, execution_id TEXT,
+            destination TEXT, status TEXT, error TEXT, created_at TEXT);'''
+        self._write_db(
+            b.BASE / 'delivery_retries.db', [schema],
+            [('delivery_retries', dict(
+                attempt_id='attempt-nobot', job_id='job-nobot',
+                execution_id='run-nobot-1', destination='telegram:other-bot-dest',
+                status='delivered', error='token=other-bot-retry-secret',
+                created_at='2026-12-01T10:00:00+00:00',
+            ))],
+        )
+        result = b.get_bot_run_timeline('alpha', 'run-nobot-1')
+        self.assertFalse(result['found'])
+        self.assertEqual(result['stages']['retries']['status'], 'unknown')
+        self.assertEqual(result['stages']['retries']['retries'], [])
+        source = {item['name']: item for item in result['sources']}['delivery_retries.db']
+        self.assertTrue(source['present'])
+        self.assertTrue(source['unavailable'])
+        self.assertEqual(source['matched'], 0)
+        serialized = json.dumps(result)
+        for secret in ('other-bot-dest', 'other-bot-retry-secret',
+                       'attempt-nobot'):
+            self.assertNotIn(secret, serialized, secret)
+
+    def test_bot_and_run_id_matching_redaction_pattern_preserved(self):
+        self.profile('sk-alpha')
+        self.write_operations([self.ops(
+            bot='sk-alpha', request_id='req-sk', run_id='sk-run-1',
+            session_id='sess-sk', status='failed',
+            error='token=sk-op-secret',
+        )])
+        self.policy(allowed_bots=['sk-alpha'], allowed_tiers=['read'])
+        result = b.get_bot_run_timeline('sk-alpha', 'sk-run-1')
+        self.assertTrue(result['found'])
+        self.assertEqual(result['bot'], 'sk-alpha')
+        self.assertEqual(result['run_id'], 'sk-run-1')
+        self.assertEqual(result['bot_scope'], {
+            'bot': 'sk-alpha', 'source': 'local-profile',
+            'policy_active': True,
+        })
+        self.assertEqual(result['stages']['queue']['error'], 'token=[REDACTED]')
+        self.assertIn('bot=sk-alpha', result['stages']['queue']['provenance'][0]['filter'])
+        self.assertIn('sk-run-1', result['stages']['queue']['provenance'][0]['filter'])
+        self.assertNotIn('sk-op-secret', json.dumps(result))
+        self.assertNotIn(
+            'sk-alpha-secret',
+            b.run_timeline._scrub('sk-alpha-secret', keep=('sk-alpha',)),
+        )
+        self.assertEqual(
+            b.run_timeline._scrub('bot=sk-alpha;', keep=('sk-alpha',)),
+            'bot=sk-alpha;',
+        )
+
+    def test_hardlinked_and_special_stores_degrade_without_blocking(self):
+        external = self.root / 'external'
+        external.mkdir()
+        self._write_db(
+            external / 'operations.db', [OPS_SCHEMA],
+            [('operations', self.ops(
+                run_id='run-hard-1', request_id='req-hard',
+                result='HARDLINK_RESULT_SECRET',
+                error='token=hardlink-op-secret',
+            ))],
+        )
+        b.BASE.mkdir(parents=True, exist_ok=True)
+        os.link(external / 'operations.db', b.BASE / 'operations.db')
+        result = b.get_bot_run_timeline('alpha', 'run-hard-1')
+        self.assertFalse(result['found'])
+        source = {item['name']: item for item in result['sources']}['operations.db']
+        self.assertTrue(source['present'])
+        self.assertTrue(source['unavailable'])
+        serialized = json.dumps(result)
+        self.assertNotIn('hardlink-op-secret', serialized)
+        self.assertNotIn('HARDLINK_RESULT_SECRET', serialized)
+
+        (b.BASE / 'operations.db').unlink()
+        os.mkfifo(b.BASE / 'audit.jsonl')
+        (self.home / 'state.db').unlink(missing_ok=True)
+        os.mkfifo(self.home / 'state.db')
+        result = b.get_bot_run_timeline('alpha', 'run-fifo-1')
+        self.assertFalse(result['found'])
+        sources = {item['name']: item for item in result['sources']}
+        for name in ('state.db', 'audit.jsonl'):
+            self.assertTrue(sources[name]['present'], name)
+            self.assertTrue(sources[name]['unavailable'], name)
+            self.assertTrue(sources[name]['reason'], name)
+        self.assertEqual(result['stages']['tools']['status'], 'unknown')
+        self.assertEqual(result['stages']['approvals']['status'], 'unknown')
+
+
 if __name__ == '__main__':
     unittest.main()

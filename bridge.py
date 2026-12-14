@@ -695,7 +695,10 @@ def _read_store(bot):
 @contextmanager
 def _read_sqlite(path, allow_closed_wal: bool = False):
     try:
-        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+        fd = os.open(
+            path,
+            os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0),
+        )
         try:
             info = os.fstat(fd)
             if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_nlink != 1:
@@ -806,13 +809,16 @@ MAX_SOUL_CHARS = 200000
 MAX_MODEL_CHARS = 200
 
 
-def _trusted_read_text(path, allow_missing=True):
+def _trusted_read_text(path, allow_missing=True, max_bytes=None):
     if not path.exists():
         if allow_missing:
             return None
         raise BridgeError(f"{path.name} is unavailable")
     try:
-        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+        fd = os.open(
+            path,
+            os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0),
+        )
     except OSError as exc:
         raise BridgeError(f"Cannot read {path.name}: {exc.strerror or 'I/O error'}") from None
     try:
@@ -820,10 +826,14 @@ def _trusted_read_text(path, allow_missing=True):
         if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_nlink != 1:
             raise BridgeError(f"Refusing {path.name}: untrusted file")
         chunks = []
+        total = 0
         while True:
             data = os.read(fd, 65536)
             if not data:
                 break
+            total += len(data)
+            if max_bytes is not None and total > max_bytes:
+                raise BridgeError(f"Refusing {path.name}: file is too large")
             chunks.append(data)
     finally:
         os.close(fd)
