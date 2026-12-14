@@ -50,6 +50,8 @@ import wave6
 wave6.b = sys.modules[__name__]
 import wave7
 wave7.b = sys.modules[__name__]
+import capabilities
+capabilities.b = sys.modules[__name__]
 wave4.b = sys.modules[__name__]
 wave3.b = sys.modules[__name__]
 wave2.b = sys.modules[__name__]
@@ -1782,6 +1784,8 @@ for _tool_name, _tier in (
     globals()[_tool_name] = mcp.tool()(
         _govern(_tier, scoped=_tool_name.endswith(('_card', '_cards')))(getattr(wave7, _tool_name))
     )
+
+globals()['get_bot_capabilities'] = mcp.tool()(_govern('read')(getattr(capabilities, 'get_bot_capabilities')))
 
 if __name__ == "__main__":
     if len(sys.argv) == 2 and sys.argv[1] == "--check":
