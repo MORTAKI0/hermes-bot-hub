@@ -1768,6 +1768,7 @@ for _tool_name, _tier in (
     ('upsert_bot_skill', 'operate'), ('copy_bot_skill', 'operate'),
     ('delete_bot_skill', 'operate'), ('rollback_bot_skill', 'operate'),
     ('list_bot_toolsets', 'read'), ('set_bot_toolsets', 'operate'), ('toggle_bot_mcp_server', 'operate'),
+    ('attach_readonly_fleet_mcp', 'admin'),
     ('get_bot_model_routing', 'read'), ('set_bot_fallback_models', 'operate'),
     ('set_bot_auxiliary_model', 'operate'),
 ):

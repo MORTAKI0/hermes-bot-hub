@@ -512,15 +512,39 @@ def server_summary(server):
                 else w.redact(executable) if identifier(executable) else '[REDACTED]')
 
 
+TOOLSET_PLATFORMS = (
+    'api_server', 'cron', 'cli', 'desktop', 'acp',
+    'telegram', 'discord', 'slack', 'whatsapp', 'signal', 'matrix', 'email',
+)
+DEFAULT_RUNTIME_PLATFORMS = ('api_server', 'cron', 'cli')
+
+
+def platform_toolsets_summary(config):
+    raw = mapping(config.get('platform_toolsets'))
+    return {plat: toolset_names(items) for plat, items in raw.items() if isinstance(plat, str)}
+
+
+def disabled_toolsets_summary(config):
+    agent_cfg = mapping(config.get('agent'))
+    merged = toolset_names(agent_cfg.get('disabled_toolsets'))
+    for item in toolset_names(config.get('disabled_toolsets')):
+        if item not in merged:
+            merged.append(item)
+    return merged
+
+
 def list_bot_toolsets(bot: str) -> dict:
-    """Read saved toolsets and credential-free MCP server summaries."""
+    """Read saved toolsets, platform_toolsets, disabled_toolsets, and credential-free MCP summaries."""
     name, home = b._profile_home(bot)
     config = load_config(home)
     servers = {w.redact(key): server_summary(server)
                for key, server in mapping(config.get('mcp_servers')).items()
                if isinstance(key, str) and isinstance(server, dict)}
     return dict(bot=name, toolsets=toolset_names(config.get('toolsets')),
-                enabled_toolsets=toolset_names(config.get('enabled_toolsets')), mcp_servers=servers,
+                enabled_toolsets=toolset_names(config.get('enabled_toolsets')),
+                platform_toolsets=platform_toolsets_summary(config),
+                disabled_toolsets=disabled_toolsets_summary(config),
+                mcp_servers=servers,
                 revision=w.profile_revision(home), observed_at=w.now())
 
 
@@ -546,17 +570,134 @@ def edit_config(bot, expected_revision, dry_run, action, update):
         return dict(result, applied=True, previous_revision=previous, revision=revision)
 
 
-def set_bot_toolsets(bot: str, enabled_toolsets: list[str], expected_revision: str = '', dry_run: bool = True) -> dict:
-    """Preview or replace the saved enabled_toolsets list."""
+def set_bot_toolsets(
+    bot: str,
+    enabled_toolsets: list[str],
+    expected_revision: str = '',
+    dry_run: bool = True,
+    platforms: list[str] | None = None,
+    disabled_toolsets: list[str] | None = None,
+) -> dict:
+    """Preview or replace saved enabled_toolsets, optional platform_toolsets, and agent.disabled_toolsets."""
     if not isinstance(enabled_toolsets, list) or not all(map(identifier, enabled_toolsets)):
         raise b.BridgeError('Invalid enabled_toolsets list')
+    resolved_platforms = None
+    if platforms is not None:
+        if not isinstance(platforms, list) or not platforms or not all(isinstance(p, str) and p.strip() for p in platforms):
+            raise b.BridgeError('platforms must be a non-empty list of platform names')
+        resolved_platforms = []
+        for raw_plat in platforms:
+            plat = raw_plat.strip().lower()
+            if plat == 'default':
+                for item in DEFAULT_RUNTIME_PLATFORMS:
+                    if item not in resolved_platforms:
+                        resolved_platforms.append(item)
+            elif plat in TOOLSET_PLATFORMS:
+                if plat not in resolved_platforms:
+                    resolved_platforms.append(plat)
+            else:
+                raise b.BridgeError(f'Unsupported toolset platform: {plat}')
+    if disabled_toolsets is not None:
+        if not isinstance(disabled_toolsets, list) or not all(map(identifier, disabled_toolsets)):
+            raise b.BridgeError('Invalid disabled_toolsets list')
 
     def update(name, config):
         before = toolset_names(config.get('enabled_toolsets'))
-        config['enabled_toolsets'] = enabled_toolsets
-        return dict(before=before, after=toolset_names(enabled_toolsets))
+        before_platforms = platform_toolsets_summary(config)
+        before_disabled = disabled_toolsets_summary(config)
+        config['enabled_toolsets'] = list(enabled_toolsets)
+        if resolved_platforms is not None:
+            plat_map = config.get('platform_toolsets')
+            if not isinstance(plat_map, dict):
+                plat_map = {}
+                config['platform_toolsets'] = plat_map
+            for plat in resolved_platforms:
+                plat_map[plat] = list(enabled_toolsets)
+        if disabled_toolsets is not None:
+            agent_cfg = config.get('agent')
+            if not isinstance(agent_cfg, dict):
+                agent_cfg = {}
+                config['agent'] = agent_cfg
+            agent_cfg['disabled_toolsets'] = list(disabled_toolsets)
+        out = dict(
+            before=before,
+            after=toolset_names(enabled_toolsets),
+            before_platform_toolsets=before_platforms,
+            after_platform_toolsets=platform_toolsets_summary(config),
+            before_disabled_toolsets=before_disabled,
+            after_disabled_toolsets=disabled_toolsets_summary(config),
+        )
+        if not dry_run and (resolved_platforms is not None or disabled_toolsets is not None):
+            out['gateway_reload_note'] = (
+                'Hermes gateway may require reload/profile refresh for updated platform_toolsets '
+                'or agent.disabled_toolsets to take effect in new sessions.'
+            )
+        return out
 
     return edit_config(bot, expected_revision, dry_run, 'set_bot_toolsets', update)
+
+
+def attach_readonly_fleet_mcp(
+    bot: str,
+    allowed_bots: list[str] | None = None,
+    server_name: str = 'hermes-bot-hub-ro',
+    expected_revision: str = '',
+    dry_run: bool = True,
+) -> dict:
+    """Attach a strictly read-only Hermes Bot Hub MCP server to a bot profile.
+
+    Writes a dedicated policy file granting ONLY tier='read' for the specified fleet bots
+    (never operate/admin/bot_creation/provider_credentials) and registers it under mcp_servers.
+    """
+    if not isinstance(server_name, str) or not identifier(server_name):
+        raise b.BridgeError('Invalid MCP server_name')
+    if allowed_bots is not None:
+        if not isinstance(allowed_bots, list) or not allowed_bots or not all(isinstance(x, str) and b.PROFILE_ID.fullmatch(x.strip().lower()) for x in allowed_bots):
+            raise b.BridgeError('allowed_bots must be a non-empty list of valid profile IDs')
+        scoped_bots = sorted({x.strip().lower() for x in allowed_bots})
+        for member in scoped_bots:
+            w.authorize(member, 'read')
+    else:
+        scoped_bots = sorted(b.wave5.visible_bots())
+        if not scoped_bots:
+            raise b.BridgeError('No readable bots available to include in read-only fleet policy')
+
+    name, _ = b._profile_home(bot)
+    ro_policy_path = b.BASE / f'policy-{name}-ro.json'
+    ro_policy = dict(allowed_bots=scoped_bots, allowed_tiers=['read'])
+    bridge_script = str(Path(b.__file__).resolve())
+    python_exec = str(Path(b.sys.executable).resolve())
+
+    def update(profile_name, config):
+        servers = config.get('mcp_servers')
+        if not isinstance(servers, dict):
+            servers = {}
+            config['mcp_servers'] = servers
+        existed = server_name in servers
+        servers[server_name] = dict(
+            command=python_exec,
+            args=[bridge_script],
+            env=dict(HERMES_BRIDGE_POLICY=str(ro_policy_path)),
+            enabled=True,
+        )
+        if not dry_run:
+            b.BASE.mkdir(parents=True, exist_ok=True, mode=0o700)
+            b._atomic_write_text(ro_policy_path, json.dumps(ro_policy, indent=2) + '\n', 0o600)
+        out = dict(
+            server_name=server_name,
+            toolset_name=f'mcp-{server_name}',
+            already_present=existed,
+            readonly_policy_path=str(ro_policy_path),
+            allowed_bots=scoped_bots,
+            allowed_tiers=['read'],
+        )
+        if not dry_run:
+            out['gateway_reload_note'] = (
+                'Restart or reload hermes-gateway so the profile loads the new read-only MCP server.'
+            )
+        return out
+
+    return edit_config(bot, expected_revision, dry_run, 'attach_readonly_fleet_mcp', update)
 
 
 def toggle_bot_mcp_server(bot: str, server_name: str, enabled: bool, expected_revision: str = '',
