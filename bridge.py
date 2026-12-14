@@ -56,6 +56,8 @@ import run_timeline
 run_timeline.b = sys.modules[__name__]
 import run_budgets
 run_budgets.b = sys.modules[__name__]
+import job_preview
+job_preview.b = sys.modules[__name__]
 wave4.b = sys.modules[__name__]
 wave3.b = sys.modules[__name__]
 wave2.b = sys.modules[__name__]
@@ -1804,6 +1806,7 @@ globals()['get_bot_run_timeline'] = mcp.tool()(_govern('read')(getattr(run_timel
 globals()['get_bot_run_budget'] = mcp.tool()(_govern('read')(getattr(run_budgets, 'get_bot_run_budget')))
 globals()['set_bot_run_budget'] = mcp.tool()(_govern('operate')(getattr(run_budgets, 'set_bot_run_budget')))
 globals()['get_bot_run_budget_state'] = mcp.tool()(_govern('read')(getattr(run_budgets, 'get_bot_run_budget_state')))
+globals()['preview_bot_job_schedule'] = mcp.tool()(_govern('read')(getattr(job_preview, 'preview_bot_job_schedule')))
 
 if __name__ == "__main__":
     if len(sys.argv) == 2 and sys.argv[1] == "--check":
