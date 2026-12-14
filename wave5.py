@@ -460,6 +460,10 @@ def sync_bot_provider_credentials(
         result['applied'] = True
         result['copied_keys'] = sorted(to_write.keys())
         result['status'] = 'synced' if not missing_in_source else 'partial_sync'
+        result['gateway_reload_note'] = (
+            'Hermes gateway may require reload/profile refresh if the profile was previously served '
+            'without these provider credentials.'
+        )
     else:
         result['status'] = 'missing_in_source' if missing_in_source else 'already_configured'
 
@@ -509,13 +513,20 @@ async def test_bot_inference(
         return dict(base, ready=False, code='provider_not_authenticated',
                     error=f'Provider "{prov}" has no usable credential in this profile .env')
 
+    api_model = 'hermes-agent'
+    models_resp = await b._api(name, 'GET', '/v1/models', timeout=min(5.0, float(timeout_seconds)), existing_only=True)
+    if isinstance(models_resp, dict) and isinstance(models_resp.get('data'), list) and models_resp['data']:
+        first = models_resp['data'][0]
+        if isinstance(first, dict) and isinstance(first.get('id'), str) and first['id'].strip():
+            api_model = first['id'].strip()
+
     started = time.monotonic()
     resp = await b._api(
         name,
         'POST',
         '/v1/chat/completions',
         payload={
-            'model': model,
+            'model': api_model,
             'messages': [{'role': 'user', 'content': prompt.strip()}],
             'max_tokens': max_tokens,
             'temperature': 0,

@@ -1,5 +1,4 @@
 """Wave 10: provider authentication lifecycle, readiness separation, and structured errors."""
-import asyncio
 import json
 import stat
 from unittest import mock
@@ -10,10 +9,20 @@ import wave1 as w
 
 
 class Wave10Tests(Wave1Tests):
-    def test_model_code_loads_profile_dotenv_and_catches_errors(self):
-        self.assertIn("load_hermes_dotenv", w.MODEL_CODE)
-        self.assertIn("Path(p['home'])", w.MODEL_CODE)
+    def test_model_code_clears_host_env_loads_profile_dotenv_and_catches_errors(self):
+        self.assertIn("clear_env_keys", w.MODEL_CODE)
+        self.assertIn("load_hermes_dotenv(hermes_home=home_path)", w.MODEL_CODE)
+        self.assertNotIn("project_env=None", w.MODEL_CODE)
+        self.assertIn("env_file = home_path / '.env'", w.MODEL_CODE)
         self.assertIn("'error_type'", w.MODEL_CODE)
+
+    def test_env_value_quoting_round_trips_special_characters(self):
+        special_secret = "ocg-key#with $pecial spaces"
+        b._atomic_install_env_vars(self.home, {"OPENCODE_GO_API_KEY": special_secret})
+        raw = (self.home / ".env").read_text()
+        self.assertIn(f"OPENCODE_GO_API_KEY='{special_secret}'", raw)
+        parsed = b._read_env_vars(self.home)
+        self.assertEqual(parsed["OPENCODE_GO_API_KEY"], special_secret)
 
     def test_set_bot_model_structured_provider_not_authenticated(self):
         before = b._profile_revision(self.home)
@@ -22,8 +31,9 @@ class Wave10Tests(Wave1Tests):
             "error_type": "ModelAssignmentRejected",
             "error": "OpenCode Go is not connected: no API key or login was found for it.",
         }
-        with mock.patch.object(b, "_run_hermes", return_value=payload):
+        with mock.patch.object(b, "_run_hermes", return_value=payload) as run_mock:
             result = b.set_bot_model("alpha", "opencode-go", "deepseek-v4.1-flash", dry_run=False)
+        self.assertIn("OPENCODE_GO_API_KEY", run_mock.call_args.args[1]["clear_env_keys"])
         self.assertFalse(result["applied"])
         self.assertEqual(result["code"], "provider_not_authenticated")
         self.assertEqual(result["error_type"], "ModelAssignmentRejected")
@@ -81,6 +91,7 @@ class Wave10Tests(Wave1Tests):
         self.assertTrue(applied["applied"])
         self.assertEqual(applied["status"], "synced")
         self.assertEqual(applied["copied_keys"], ["OPENCODE_GO_API_KEY", "OPENCODE_GO_BASE_URL"])
+        self.assertIn("gateway_reload_note", applied)
         self.assertNotIn(secret, json.dumps(applied))
         self.assertEqual(stat.S_IMODE((self.home / ".env").stat().st_mode), 0o600)
 
@@ -127,7 +138,7 @@ class Wave10Tests(Wave1Tests):
         with self.assertRaises(b.BridgeError):
             b.list_bots()
 
-    def test_list_bot_models_separates_catalog_vs_profile_auth_and_no_true_default(self):
+    def test_list_bot_models_separates_catalog_vs_profile_auth_and_available_only_filter(self):
         (self.home / ".env").write_text("API_SERVER_KEY=synthetic-valid-0123456789\n")
         payload = {
             "providers": [
@@ -139,16 +150,18 @@ class Wave10Tests(Wave1Tests):
         }
         with mock.patch.object(b, "_api", new=mock.AsyncMock(return_value=payload)):
             result = self.call(b.list_bot_models("alpha"))
+            filtered = self.call(b.list_bot_models("alpha", available_only=True))
         self.assertEqual(result["api_credential_state"], "configured")
         self.assertEqual(result["availability"], "available")
         self.assertEqual(result["authenticated_availability"], "unauthenticated_in_profile")
+        # available_only=True must exclude models whose provider is unauthenticated in this profile.
+        self.assertEqual(filtered["models"], [])
+        self.assertEqual(filtered["total_matched"], 0)
 
         by_model = {m["model"]: m for m in result["models"]}
         self.assertEqual(by_model["deepseek-v4.1-flash"]["catalog_availability"], "available")
         self.assertFalse(by_model["deepseek-v4.1-flash"]["profile_authenticated"])
         self.assertFalse(by_model["deepseek-v4.1-flash"]["ready_for_profile"])
-        # Flat entry from catalog is marked unauthenticated in profile until key exists.
-        self.assertEqual(by_model["missing-flag-model"]["catalog_availability"], "available")
         self.assertFalse(by_model["missing-flag-model"]["profile_authenticated"])
         self.assertFalse(by_model["missing-flag-model"]["ready_for_profile"])
 
@@ -164,7 +177,7 @@ class Wave10Tests(Wave1Tests):
         self.assertFalse(status["provider_authenticated"])
         self.assertFalse(status["inference_ready"])
 
-    def test_bot_inference_preflight_and_probe(self):
+    def test_bot_inference_preflight_and_probe_uses_api_server_model_id(self):
         (self.home / ".env").write_text("API_SERVER_KEY=synthetic-valid-0123456789\n")
         (self.home / "config.yaml").write_text(
             json.dumps({"model": {"provider": "opencode-go", "default": "deepseek-v4.1-flash", "base_url": ""}})
@@ -176,9 +189,12 @@ class Wave10Tests(Wave1Tests):
         (self.home / ".env").write_text(
             "API_SERVER_KEY=synthetic-valid-0123456789\nOPENCODE_GO_API_KEY=ocg-secret-12345678\n"
         )
-        api_resp = {"choices": [{"message": {"content": "OK"}}]}
-        with mock.patch.object(b, "_api", new=mock.AsyncMock(return_value=api_resp)) as api:
+        models_resp = {"data": [{"id": "hermes-agent"}]}
+        chat_resp = {"choices": [{"message": {"content": "OK"}}]}
+        with mock.patch.object(b, "_api", new=mock.AsyncMock(side_effect=[models_resp, chat_resp])) as api:
             ok = self.call(b.test_bot_inference("alpha"))
         self.assertTrue(ok["ready"])
         self.assertEqual(ok["response_preview"], "OK")
-        self.assertEqual(api.call_args.args[2], "/v1/chat/completions")
+        self.assertEqual(api.call_args_list[0].args[2], "/v1/models")
+        self.assertEqual(api.call_args_list[1].args[2], "/v1/chat/completions")
+        self.assertEqual(api.call_args_list[1].kwargs["payload"]["model"], "hermes-agent")

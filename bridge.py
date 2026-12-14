@@ -241,6 +241,19 @@ def _read_env_vars(home):
     return _parse_env_bytes(data)
 
 
+def _format_env_value(value):
+    """Format a .env value so special characters (#, $, quotes, whitespace) round-trip safely."""
+    if not value:
+        return ""
+    needs_quote = any(c in value for c in " \t#$'\"") or value != value.strip()
+    if not needs_quote:
+        return value
+    if "'" not in value:
+        return f"'{value}'"
+    escaped = value.replace("\\", "\\\\").replace('"', '\\"').replace("$", "\\$")
+    return f'"{escaped}"'
+
+
 def _with_env_vars(data, updates):
     """Return new .env bytes with *updates* installed, preserving untouched lines."""
     newline = "\r\n" if b"\r\n" in data else "\n"
@@ -255,12 +268,12 @@ def _with_env_vars(data, updates):
             key = match.group(1)
             if key in remaining:
                 ending = raw_line[len(raw_line.rstrip("\r\n")):] or newline
-                out.append(f"{key}={remaining.pop(key)}{ending}")
+                out.append(f"{key}={_format_env_value(remaining.pop(key))}{ending}")
             # Drop duplicate older assignments for updated keys so last-wins is unambiguous.
             continue
         out.append(raw_line)
     for key, val in remaining.items():
-        out.append(f"{key}={val}{newline}")
+        out.append(f"{key}={_format_env_value(val)}{newline}")
     return "".join(out).encode("utf-8", "surrogateescape")
 
 

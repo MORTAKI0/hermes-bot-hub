@@ -324,16 +324,37 @@ def route(home):
     return config_route(b._yaml_load(home / 'config.yaml'))
 
 
-MODEL_CODE = '''import json, sys, os
+MODEL_CODE = '''import json, sys, os, re
 from pathlib import Path
 import hermes_yaml as yaml
 p = json.load(sys.stdin)
-os.environ['HERMES_HOME'] = p['home']
+home_path = Path(p['home'])
+os.environ['HERMES_HOME'] = str(home_path)
+for env_key in p.get('clear_env_keys', ()):
+    os.environ.pop(env_key, None)
+loaded = False
 try:
     from hermes_cli.env_loader import load_hermes_dotenv
-    load_hermes_dotenv(hermes_home=Path(p['home']), project_env=None)
-except ImportError:
-    pass
+    load_hermes_dotenv(hermes_home=home_path)
+    loaded = True
+except (ImportError, TypeError, AttributeError):
+    loaded = False
+if not loaded:
+    env_file = home_path / '.env'
+    if env_file.is_file() and not env_file.is_symlink():
+        line_re = re.compile(r'^[ \t]*(?:export[ \t]+)?([A-Za-z_][A-Za-z0-9_]*)[ \t]*=(.*)$')
+        for raw in env_file.read_text(encoding='utf-8', errors='surrogateescape').splitlines():
+            m = line_re.match(raw)
+            if not m:
+                continue
+            k, v = m.group(1), m.group(2).strip()
+            if k in ('HERMES_HOME', 'HERMES_MANAGED_DIR'):
+                continue
+            if len(v) >= 2 and v[0] == v[-1] and v[0] in ('"', "'"):
+                v = v[1:-1]
+            else:
+                v = re.split(r'[ \t]+#', v, maxsplit=1)[0].strip()
+            os.environ[k] = v
 from hermes_cli.model_assignment import validated_main_model_selection, apply_main_model_assignment
 cfg = yaml.safe_load(p['content']) or {}
 try:
@@ -386,8 +407,15 @@ def validate_route(provider, model, base_url):
 def prepare_model(home, provider, model, base_url):
     validate_route(provider, model, base_url)
     # Tests stub this boundary; native validation errors always fail closed.
+    clear_env_keys = sorted({
+        key
+        for group in (b.wave5.PROVIDER_ENV_KEYS, b.wave5.PROVIDER_OPTIONAL_ENV_KEYS)
+        for keys in group.values()
+        for key in keys
+    })
     res = b._run_hermes(MODEL_CODE, dict(home=str(home), content=b._trusted_read_text(home / 'config.yaml') or '{}',
-                                         provider=provider, model=model, base_url=base_url))
+                                         provider=provider, model=model, base_url=base_url,
+                                         clear_env_keys=clear_env_keys))
     if isinstance(res, dict) and res.get('ok') is False:
         details = _model_error_payload(home.name, provider, model, res.get('error_type'), res.get('error'))
         exc = b.BridgeError(f"{details['error_type']}: {details['error']}")
@@ -600,7 +628,7 @@ async def list_bot_models(bot: str, refresh: bool = False, provider: str = '', q
         result['authenticated_availability'] = 'configured_only'
     matched = [entry for entry in result['models']
                if (not provider_filter or entry['provider'].casefold() == provider_filter)
-               and (not available_only or entry['availability'] == 'available')
+               and (not available_only or entry['ready_for_profile'])
                and (not query or any(query in str(entry.get(field, '')).casefold()
                                      for field in ('provider', 'model', 'name')))]
     result['models'] = matched[:limit] if limit else matched
