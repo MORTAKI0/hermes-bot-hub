@@ -132,24 +132,25 @@ def _query_operations(db, name, rid):
     if not id_cols:
         return None
     selected = [_text_expr(col) for col in OPS_COLUMNS if col in cols]
-    if 'bot' not in cols:
-        return None
-    where = ' OR '.join(col + '=?' for col in id_cols)
-    params = [name] + [rid] * len(id_cols)
-    sql = (
-        'SELECT ' + ', '.join(selected) + ' FROM operations WHERE bot=? AND ('
-        + where + ')'
-    )
     order_cols = [col for col in ('updated_at', 'created_at', 'request_id') if col in cols]
-    if order_cols:
-        sql += ' ORDER BY ' + ', '.join(col + ' DESC' for col in order_cols)
-    sql += ' LIMIT ?'
-    params.append(MAX_ROWS)
-    try:
-        rows = db.execute(sql, params).fetchall()
-    except sqlite3.Error:
-        return None
-    return [dict(row) for row in rows]
+    # Prefer exact run-id matches; fall back to request-id only when no run row matches.
+    for id_col in ('run_id', 'request_id'):
+        if id_col not in cols:
+            continue
+        sql = (
+            'SELECT ' + ', '.join(selected) + ' FROM operations WHERE bot=? AND '
+            + id_col + '=?'
+        )
+        if order_cols:
+            sql += ' ORDER BY ' + ', '.join(col + ' DESC' for col in order_cols)
+        sql += ' LIMIT ?'
+        try:
+            rows = db.execute(sql, (name, rid, MAX_ROWS)).fetchall()
+        except sqlite3.Error:
+            return None
+        if rows:
+            return [dict(row) for row in rows]
+    return []
 
 
 def _query_messages(db, session_id):
@@ -760,6 +761,9 @@ def get_bot_run_timeline(bot: str, run_id: str) -> dict:
         retries_reason = (
             'Latest delivery retry status is unknown' if retries_status == 'unknown' else None
         )
+    elif retries_present and retries_unavailable:
+        retries_status = 'unknown'
+        retries_reason = retries_reason or 'delivery_retries.db is unavailable or untrusted'
     elif has_delivery_evidence:
         retries_status, retries_reason = 'none', None
     else:
@@ -793,11 +797,15 @@ def get_bot_run_timeline(bot: str, run_id: str) -> dict:
         )
 
     delivery_rows_sorted = sorted(
-        delivery_rows, key=lambda row: _sort_time(row, 'created_at', ('finished_at',))
+        delivery_rows,
+        key=lambda row: _sort_time(
+            row, 'created_at', ('finished_at', 'status', 'error', 'destination', 'for_failure')
+        ),
     )
     delivery_row = delivery_rows_sorted[-1] if delivery_rows_sorted else None
     tombstone_rows_sorted = sorted(
-        tombstone_rows, key=lambda row: _sort_time(row, 'finished_at', ('execution_id',))
+        tombstone_rows,
+        key=lambda row: _sort_time(row, 'finished_at', ('execution_id', 'terminal_status')),
     )
     tombstone_row = tombstone_rows_sorted[-1] if tombstone_rows_sorted else None
 
@@ -863,7 +871,7 @@ def get_bot_run_timeline(bot: str, run_id: str) -> dict:
         )
 
     latest_retry_status = retry_items[-1]['status'] if retry_items else None
-    if latest_retry_status in ('delivered', 'failed', 'unknown'):
+    if latest_retry_status is not None:
         final_status = latest_retry_status
         delivery_reason = (
             'Latest delivery retry status is unknown' if final_status == 'unknown' else None
@@ -873,9 +881,9 @@ def get_bot_run_timeline(bot: str, run_id: str) -> dict:
         delivery_reason = (
             'Original delivery status is unknown' if final_status == 'unknown' else None
         )
-    elif latest_retry_status is not None:
-        final_status = latest_retry_status
-        delivery_reason = None
+    elif original_info is not None:
+        final_status = 'unknown'
+        delivery_reason = 'Delivery status is unavailable or unrecognized'
     elif execution_info is not None:
         final_status = 'unverified'
         delivery_reason = None

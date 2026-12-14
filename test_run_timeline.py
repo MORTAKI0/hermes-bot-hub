@@ -1596,6 +1596,138 @@ class RunTimelineTests(unittest.TestCase):
         self.assertEqual(result['stages']['tools']['status'], 'unknown')
         self.assertEqual(result['stages']['approvals']['status'], 'unknown')
 
+    def test_operations_run_id_precedence_and_request_id_fallback(self):
+        self.write_operations([
+            self.ops(
+                bot='alpha', request_id='run-collide-1', run_id='other-run',
+                session_id='sess-other', status='failed',
+                error='token=collision-ops-secret',
+                updated_at='2026-12-01T12:00:00+00:00',
+            ),
+            self.ops(
+                bot='alpha', request_id='req-collide', run_id='run-collide-1',
+                session_id='sess-collide', status='completed',
+                error='', updated_at='2026-12-01T10:05:00+00:00',
+            ),
+        ])
+        result = b.get_bot_run_timeline('alpha', 'run-collide-1')
+        self.assertTrue(result['found'])
+        queue = result['stages']['queue']
+        self.assertEqual(queue['request_id'], 'req-collide')
+        self.assertEqual(queue['status'], 'completed')
+        self.assertEqual(queue['session_id'], 'sess-collide')
+        self.assertNotIn('collision-ops-secret', json.dumps(result))
+
+        # Request-id lookup remains available when no run-id row matches.
+        fallback = b.get_bot_run_timeline('alpha', 'req-collide')
+        self.assertTrue(fallback['found'])
+        self.assertEqual(fallback['stages']['queue']['request_id'], 'req-collide')
+        self.assertEqual(fallback['stages']['queue']['status'], 'completed')
+
+    def test_untrusted_retries_store_not_reported_as_no_retries(self):
+        self.write_executions(self.home, [
+            dict(id='run-bad-retry-1', job_id='job-r', source='cron',
+                 status='completed', claimed_at='2026-12-01T10:00:00+00:00',
+                 finished_at='2026-12-01T10:01:00+00:00'),
+        ])
+        b.BASE.mkdir(parents=True, exist_ok=True)
+        (b.BASE / 'delivery_retries.db').write_bytes(
+            b'not-sqlite token=bad-retry-store-secret'
+        )
+        result = b.get_bot_run_timeline('alpha', 'run-bad-retry-1')
+        self.assertTrue(result['found'])
+        retries = result['stages']['retries']
+        self.assertEqual(retries['status'], 'unknown')
+        self.assertFalse(retries['available'])
+        self.assertEqual(retries['reason'],
+                         'delivery_retries.db is unavailable or untrusted')
+        self.assertEqual(retries['retries'], [])
+        self.assertIn('retries', result['missing_stages'])
+        source = {item['name']: item for item in result['sources']}['delivery_retries.db']
+        self.assertTrue(source['present'])
+        self.assertTrue(source['unavailable'])
+        self.assertNotIn('bad-retry-store-secret', json.dumps(result))
+
+        # A malformed retry store without delivery evidence also reports why.
+        result = b.get_bot_run_timeline('alpha', 'run-bad-retry-2')
+        self.assertFalse(result['found'])
+        self.assertEqual(result['stages']['retries']['status'], 'unknown')
+        self.assertEqual(result['stages']['retries']['reason'],
+                         'delivery_retries.db is unavailable or untrusted')
+
+    def test_pending_retry_after_failed_original_and_missing_delivery_status(self):
+        self.write_deliveries(self.home, deliveries=[
+            dict(execution_id='run-pending-retry-1', for_failure=0,
+                 status='failed', created_at='2026-12-01T10:04:00+00:00',
+                 finished_at='2026-12-01T10:04:30+00:00',
+                 error='token=original-failed-secret',
+                 destination='telegram:pending-dest', job_json='{}', content='secret'),
+        ])
+        self.write_retries([
+            dict(attempt_id='attempt-pending', bot='alpha', job_id='job-p',
+                 execution_id='run-pending-retry-1',
+                 destination='telegram:pending-dest', status='delivering',
+                 error='', created_at='2026-12-01T10:04:40+00:00'),
+        ])
+        result = b.get_bot_run_timeline('alpha', 'run-pending-retry-1')
+        self.assertEqual(result['stages']['retries']['status'], 'pending')
+        delivery = result['stages']['delivery']
+        self.assertEqual(delivery['status'], 'pending')
+        self.assertEqual(delivery['effective_status'], 'pending')
+        self.assertTrue(delivery['available'])
+        self.assertIsNone(delivery['reason'])
+        self.assertEqual(delivery['original']['status'], 'failed')
+        self.assertNotIn('delivery', result['missing_stages'])
+
+        # A delivery receipt with no usable status stays unknown, not unverified.
+        self.write_deliveries(self.home, deliveries=[
+            dict(execution_id='run-no-status-1', for_failure=0,
+                 status=None, created_at='2026-12-01T10:04:00+00:00',
+                 finished_at=None, error='', destination='local',
+                 job_json='{}', content='secret'),
+        ])
+        result = b.get_bot_run_timeline('alpha', 'run-no-status-1')
+        self.assertTrue(result['found'])
+        delivery = result['stages']['delivery']
+        self.assertEqual(delivery['status'], 'unknown')
+        self.assertFalse(delivery['available'])
+        self.assertEqual(delivery['reason'],
+                         'Delivery status is unavailable or unrecognized')
+        self.assertIn('delivery', result['missing_stages'])
+
+    def test_delivery_tie_ordering_deterministic(self):
+        self.write_deliveries(self.home, deliveries=[
+            dict(execution_id='run-tie-1', for_failure=0, status='failed',
+                 created_at='2026-12-01T10:04:00+00:00',
+                 finished_at='2026-12-01T10:04:10+00:00',
+                 error='token=tie-failed-secret', destination='local',
+                 job_json='{}', content='secret'),
+            dict(execution_id='run-tie-1', for_failure=0, status='delivered',
+                 created_at='2026-12-01T10:04:00+00:00',
+                 finished_at='2026-12-01T10:04:10+00:00',
+                 error='', destination='local',
+                 job_json='{}', content='secret'),
+        ])
+        first = b.get_bot_run_timeline('alpha', 'run-tie-1')
+        second = b.get_bot_run_timeline('alpha', 'run-tie-1')
+        first.pop('observed_at')
+        second.pop('observed_at')
+        self.assertEqual(first, second)
+        self.assertEqual(first['stages']['delivery']['status'], 'failed')
+        self.assertNotIn('tie-failed-secret', json.dumps(first))
+
+    def test_trusted_read_text_max_bytes_backward_compatible(self):
+        path = self.root / 'note.txt'
+        path.write_text('hello')
+        self.assertEqual(b._trusted_read_text(path), 'hello')
+        self.assertEqual(b._trusted_read_text(path, allow_missing=False), 'hello')
+        self.assertEqual(b._trusted_read_text(path, max_bytes=5), 'hello')
+        with self.assertRaisesRegex(b.BridgeError, 'file is too large'):
+            b._trusted_read_text(path, max_bytes=4)
+        self.assertIsNone(b._trusted_read_text(self.root / 'absent.txt'))
+        with self.assertRaises(b.BridgeError):
+            b._trusted_read_text(self.root / 'absent.txt', allow_missing=False)
+
 
 if __name__ == '__main__':
     unittest.main()
