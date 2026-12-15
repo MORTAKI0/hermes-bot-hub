@@ -105,19 +105,49 @@ def _safe_summary(server):
     }
 
 
+def _summary_toolsets(value):
+    """Redacted names preserving explicit wildcards and scalar config entries."""
+    if isinstance(value, str):
+        value = [value]
+    if not isinstance(value, list):
+        return []
+    names = []
+    for item in value:
+        if not isinstance(item, str):
+            continue
+        stripped = item.strip()
+        if stripped in ('all', '*'):
+            if stripped not in names:
+                names.append(stripped)
+        elif wave6.identifier(stripped):
+            names.append(w.redact(stripped))
+    return names
+
+
+def _summary_disabled_toolsets(config):
+    agent_cfg = wave6.mapping(config.get('agent'))
+    merged = _summary_toolsets(agent_cfg.get('disabled_toolsets'))
+    for item in _summary_toolsets(config.get('disabled_toolsets')):
+        if item not in merged:
+            merged.append(item)
+    return merged
+
+
 def _profile_summary(home):
     config = wave6.load_config(home)
+    raw_platforms = wave6.mapping(config.get('platform_toolsets'))
     platforms = {
-        w.redact(platform): [w.redact(item) for item in items]
-        for platform, items in wave6.platform_toolsets_summary(config).items()
+        w.redact(platform): _summary_toolsets(items)
+        for platform, items in raw_platforms.items()
+        if isinstance(platform, str)
     }
     servers = {}
     for key, server in wave6.mapping(config.get('mcp_servers')).items():
         if isinstance(key, str) and isinstance(server, dict):
             servers[w.redact(key)] = _safe_summary(server)
     return dict(
-        enabled_toolsets=wave6.toolset_names(config.get('enabled_toolsets')),
-        disabled_toolsets=wave6.disabled_toolsets_summary(config),
+        enabled_toolsets=_summary_toolsets(config.get('enabled_toolsets')),
+        disabled_toolsets=_summary_disabled_toolsets(config),
         platform_toolsets=platforms,
         mcp_servers=servers,
     )

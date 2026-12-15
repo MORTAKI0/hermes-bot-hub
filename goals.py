@@ -1547,6 +1547,7 @@ def list_bot_goals(bot: str, limit: int = 50) -> dict:
         goals.append(dict(
             session_id=record['session_id'],
             **summary,
+            budget_exhausted=summary['turns_used'] >= summary['max_turns'],
             guard=_guard_public(guard),
         ))
     truncated = scan_truncated or len(records) > limit

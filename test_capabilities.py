@@ -654,6 +654,40 @@ class CapabilityTests(unittest.TestCase):
         self.assertEqual(features['memory_management']['status'], 'enabled')
         self.assertEqual(features['skill_management']['status'], 'enabled')
 
+    def test_profile_wildcard_and_scalar_toolset_configuration(self):
+        self.state()
+        for config in (
+            {'disabled_toolsets': ['*']},
+            {'disabled_toolsets': ['all']},
+            {'agent': {'disabled_toolsets': ['*']}},
+            {'disabled_toolsets': '*'},
+        ):
+            with self.subTest(config=config):
+                self.set_config(self.home, config)
+                result = self.get()
+                self.assert_consistent(result)
+                features = self.features(result)
+                for feature_id in ('memory_management', 'skill_management',
+                                   'job_management'):
+                    self.assertEqual(features[feature_id]['status'], 'disabled',
+                                     feature_id)
+                    self.assertFalse(features[feature_id]['profile_enabled'],
+                                     feature_id)
+
+        self.set_config(self.home, {
+            'enabled_toolsets': '*',
+            'platform_toolsets': {'api_server': ['*']},
+        })
+        features = self.features(self.get())
+        for feature_id in ('memory_management', 'skill_management',
+                           'job_management'):
+            self.assertEqual(features[feature_id]['status'], 'enabled', feature_id)
+
+        self.set_config(self.home, {'disabled_toolsets': 'memory'})
+        features = self.features(self.get())
+        self.assertEqual(features['memory_management']['status'], 'disabled')
+        self.assertEqual(features['skill_management']['status'], 'enabled')
+
     def test_profile_platform_toolsets_api_server_gating(self):
         self.state()
         self.set_config(self.home, {'platform_toolsets': {'api_server': ['memory']}})

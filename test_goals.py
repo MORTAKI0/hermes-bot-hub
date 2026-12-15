@@ -1670,6 +1670,9 @@ class GoalsTestCase(unittest.TestCase):
         self.assertEqual(listing['goals'][1]['budget_remaining'], 0)
         self.assertEqual(listing['goals'][1]['turns_used'],
                          listing['goals'][1]['max_turns'])
+        self.assertTrue(listing['goals'][1]['budget_exhausted'])
+        self.assertFalse(listing['goals'][0]['budget_exhausted'])
+        self.assertFalse(listing['goals'][2]['budget_exhausted'])
         self.assert_no_secrets(listing)
         self.assertIn('[REDACTED]', listing['goals'][1]['objective'])
         self.assertIn('[REDACTED]', listing['goals'][1]['last_reason'])
