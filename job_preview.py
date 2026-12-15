@@ -3,7 +3,10 @@
 This module never writes profile files, ledgers, audit receipts or scheduler state. The only
 subprocess boundary computes Hermes schedule occurrences with bytecode writes disabled.
 """
+import math
+import os
 import re
+import stat
 from datetime import datetime, timezone as utc_timezone
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -17,9 +20,17 @@ MAX_TEXT = 300
 MAX_SCHEDULE_CHARS = 500
 MAX_DEST_CHARS = 200
 MAX_CONTEXT_ITEMS = 20
+MAX_CONTEXT_SCAN = 1000
 MAX_GRAPH_NODES = 200
 MAX_CONFLICT_JOBS = 100
+MAX_CONFLICTS = 200
+MAX_JOBS = 500
 MAX_DEPTH = 50
+MAX_OCCURRENCE_SCAN = 200
+MAX_CONFIG_BYTES = 1024 * 1024
+MAX_AFTER_CHARS = 100
+MAX_LEDGER_ROWS = 5000
+MAX_TIMESTAMP = 10 ** 12
 WINDOW_SECONDS = 60
 LEVELS = ('minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra')
 DISABLED_TOKENS = frozenset({'none', 'false', 'disabled'})
@@ -125,6 +136,27 @@ print(json.dumps({'results': results}))
 '''
 
 
+SECRET_PATTERNS = (
+    re.compile(r'(?i)(authorization\s*[:=]\s*)(?:(?:basic|bearer|token)\s+)?[^\s,;"\']+'),
+    re.compile(r'(?i)((?:[a-z0-9_-]*(?:key|token|secret|password))["\']?\s*[=:]\s*["\']?)[^\s,;"\']+'),
+    re.compile(r'(?i)\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]+'),
+    re.compile(r'(?i)\b(?:xox[baprs]|xapp)-[A-Za-z0-9-]+'),
+    re.compile(r'\bAKIA[0-9A-Z]+'),
+    re.compile(r'\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+'),
+    re.compile(r'-----BEGIN [A-Z ]*PRIVATE KEY-----.*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)', re.S),
+)
+
+
+def _redact_text(text):
+    text = w.redact(text)
+    for pattern in SECRET_PATTERNS:
+        if pattern.groups:
+            text = pattern.sub(r'\1[REDACTED]', text)
+        else:
+            text = pattern.sub('[REDACTED]', text)
+    return text
+
+
 def _clean(value, limit=MAX_TEXT):
     if value is None:
         return ''
@@ -133,8 +165,8 @@ def _clean(value, limit=MAX_TEXT):
         cap = max(limit * 4, 1024)
         if len(text) > cap:
             text = text[:cap]
-        return w.redact(text).strip()[:limit]
-    except (TypeError, ValueError, RecursionError):
+        return _redact_text(text).strip()[:limit]
+    except (TypeError, ValueError, RecursionError, OverflowError):
         return ''
 
 
@@ -153,27 +185,53 @@ def _add(items, entry):
         items.append(entry)
 
 
-def _scrub(value, limit=1000):
+def _scrub(value, limit=1000, depth=0):
+    if depth > 12:
+        return '[TRUNCATED]'
     if isinstance(value, dict):
-        return {str(k): _scrub(v, limit) for k, v in value.items()}
+        items = list(value.items())
+        result = {_clean(str(k), 100): _scrub(v, limit, depth + 1) for k, v in items[:500]}
+        if len(items) > 500:
+            result['...'] = '[TRUNCATED]'
+        return result
     if isinstance(value, list):
-        return [_scrub(item, limit) for item in value]
+        result = [_scrub(item, limit, depth + 1) for item in value[:500]]
+        if len(value) > 500:
+            result.append('[TRUNCATED]')
+        return result
     if isinstance(value, bool) or value is None:
         return value
-    if isinstance(value, (int, float)):
+    if isinstance(value, int):
+        if abs(value) > 10 ** 18:
+            return '[TRUNCATED]'
         return value
-    if isinstance(value, str):
-        return _clean(value, limit)
+    if isinstance(value, float):
+        if not math.isfinite(value) or abs(value) > 10 ** 18:
+            return '[TRUNCATED]'
+        return value
     return _clean(value, limit)
+
+
+def _safe_url(value):
+    if not isinstance(value, str):
+        return value
+    text = value.strip()
+    text = re.sub(r'(?i)([a-z][a-z0-9+.-]*://)[^/@\s]+@', r'\1[REDACTED]@', text)
+    text = re.sub(
+        r'(?i)([?&](?:api[_-]?key|key|token|secret|password|access[_-]?token|auth[_-]?token|sig|signature)=)[^&\s]+',
+        r'\1[REDACTED]', text)
+    text = re.sub(
+        r'(?i)(https?://[^/\s]*hooks\.slack\.com/services/)[^\s]+', r'\1[REDACTED]', text)
+    text = re.sub(
+        r'(?i)(https?://(?:[a-z0-9-]+\.)?discord(?:app)?\.com/api/webhooks/\d+/)[^\s]+',
+        r'\1[REDACTED]', text)
+    return text
 
 
 def _safe_base_url(value):
     if not isinstance(value, str) or not value.strip():
         return None
-    text = value.strip()
-    text = re.sub(r'(?i)(https?://)[^/@\s]+@', r'\1[REDACTED]@', text)
-    text = re.sub(r'(?i)([?&](?:api[_-]?key|key|token|secret|password)=)[^&\s]+', r'\1[REDACTED]', text)
-    cleaned = _clean(text, MAX_TEXT)
+    cleaned = _clean(_safe_url(value), MAX_TEXT)
     return cleaned or None
 
 
@@ -316,12 +374,16 @@ def _job_enabled(job):
 
 def _normalize_context(value):
     raw_items = []
+    truncated = False
     if isinstance(value, str):
         text = value.strip()
         if text:
             raw_items = [text]
     elif isinstance(value, (list, tuple)):
         for item in value:
+            if len(raw_items) >= MAX_CONTEXT_SCAN:
+                truncated = True
+                break
             text = str(item).strip() if item is not None else ''
             if text:
                 raw_items.append(text)
@@ -338,20 +400,56 @@ def _normalize_context(value):
         result.append(item)
         if len(result) >= MAX_CONTEXT_ITEMS:
             break
-    return result, len(raw_items) > len(result)
+    return result, truncated or len(raw_items) > len(result)
 
 
 def _safe_ledger(home, filename, table, warnings, ledger_failed):
-    try:
-        rows = w.ledger(home, filename, table)
-        return rows if isinstance(rows, list) else []
-    except Exception:
+    def warn_unavailable():
         if not ledger_failed[0]:
             ledger_failed[0] = True
             _add(warnings, _entry(
                 'ledger_unavailable', 'ledgers',
                 'Execution or delivery ledger evidence is unavailable or untrusted'))
+
+    try:
+        rows = w.ledger(home, filename, table)
+    except Exception:
+        warn_unavailable()
         return []
+    if not isinstance(rows, list):
+        warn_unavailable()
+        return []
+    dict_rows = [row for row in rows if isinstance(row, dict)]
+    if len(dict_rows) != len(rows):
+        warn_unavailable()
+    if len(dict_rows) > MAX_LEDGER_ROWS:
+        dict_rows = dict_rows[:MAX_LEDGER_ROWS]
+        _add(warnings, _entry(
+            'ledger_truncated', 'ledgers',
+            f'Ledger evidence was capped at {MAX_LEDGER_ROWS} rows'))
+    return dict_rows
+
+
+def _row_sort_value(value):
+    if isinstance(value, str):
+        return value[:200]
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        if isinstance(value, float) and not math.isfinite(value):
+            return ''
+        if abs(value) > 10 ** 12:
+            return ''
+        return str(value)
+    return ''
+
+
+def _status_value(value):
+    if isinstance(value, str):
+        return _clean(value, 64) or 'unknown'
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        if isinstance(value, float) and not math.isfinite(value):
+            return 'unknown'
+        return _clean(value, 64) or 'unknown'
+    return 'unknown'
 
 
 def _latest_execution(job_id, executions):
@@ -362,15 +460,17 @@ def _latest_execution(job_id, executions):
     if not rows:
         return None
     return max(rows, key=lambda row: (
-        str(row.get('claimed_at') or ''),
-        str(row.get('scheduled_instant') or ''),
-        str(row.get('finished_at') or ''),
-        str(row.get('id') or ''),
+        _row_sort_value(row.get('claimed_at')),
+        _row_sort_value(row.get('scheduled_instant')),
+        _row_sort_value(row.get('finished_at')),
+        _row_sort_value(row.get('id')),
     ))
 
 
 def _normalize_delivery_status(value):
-    status = str(value or '').strip().lower()
+    if not isinstance(value, str):
+        return ''
+    status = value[:64].strip().lower()
     if status == 'delivering':
         return 'pending'
     if status in ('delivered', 'failed', 'unverified', 'pending', 'unknown'):
@@ -381,15 +481,17 @@ def _normalize_delivery_status(value):
 def _delivery_status(job, latest, deliveries, tombstones):
     exec_id = latest.get('id') if isinstance(latest, dict) else None
     if exec_id:
-        tomb = [row for row in tombstones if row.get('execution_id') == exec_id
-                and isinstance(row, dict)]
+        tomb = [row for row in tombstones if isinstance(row, dict)
+                and row.get('execution_id') == exec_id]
         for row in tomb:
             status = _normalize_delivery_status(row.get('terminal_status'))
             if status == 'delivered':
                 return 'delivered'
         rows = [row for row in deliveries if isinstance(row, dict) and row.get('execution_id') == exec_id]
         if rows:
-            row = max(rows, key=lambda item: (str(item.get('created_at') or ''), str(item.get('finished_at') or '')))
+            row = max(rows, key=lambda item: (
+                _row_sort_value(item.get('created_at')),
+                _row_sort_value(item.get('finished_at'))))
             status = _normalize_delivery_status(row.get('status'))
             if status:
                 return status
@@ -437,7 +539,9 @@ def _sanitize_occurrences(value, count):
         return []
     result = []
     seen = set()
-    for item in value:
+    for index, item in enumerate(value):
+        if index >= MAX_OCCURRENCE_SCAN:
+            break
         if not isinstance(item, dict):
             continue
         at = _clean(item.get('at'), 80)
@@ -449,8 +553,15 @@ def _sanitize_occurrences(value, count):
         if not isinstance(timestamp, (int, float)) or isinstance(timestamp, bool):
             try:
                 timestamp = int(datetime.fromisoformat(at).timestamp())
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, OverflowError, OSError):
                 continue
+        if not isinstance(timestamp, (int, float)) or isinstance(timestamp, bool):
+            continue
+        if isinstance(timestamp, int):
+            if abs(timestamp) > MAX_TIMESTAMP:
+                continue
+        elif not math.isfinite(timestamp) or abs(timestamp) > MAX_TIMESTAMP:
+            continue
         if timestamp in seen:
             continue
         seen.add(timestamp)
@@ -473,6 +584,35 @@ def _run_schedules(requests):
     if len(results) != len(requests):
         return [{'ok': False, 'error': 'resolution_failed'} for _ in requests]
     return results
+
+
+def _load_jobs(home):
+    try:
+        return w.jobs_raw(home)
+    except b.BridgeError:
+        raise
+    except Exception:
+        raise b.BridgeError('Invalid jobs file') from None
+
+
+def _load_config(home):
+    path = home / 'config.yaml'
+    if path.is_symlink():
+        raise b.BridgeError('Refusing config.yaml: untrusted file')
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return {}
+    except OSError:
+        raise b.BridgeError('Cannot inspect config.yaml') from None
+    if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_nlink != 1:
+        raise b.BridgeError('Refusing config.yaml: untrusted file')
+    if info.st_size > MAX_CONFIG_BYTES:
+        raise b.BridgeError('Refusing config.yaml: file is too large')
+    loaded = b._yaml_load(path)
+    if not isinstance(loaded, dict):
+        raise b.BridgeError('Invalid config.yaml')
+    return loaded
 
 
 def _empty_response(name, job_id, code, message, *, schedule='', timezone_name='UTC',
@@ -516,7 +656,7 @@ def _empty_response(name, job_id, code, message, *, schedule='', timezone_name='
             'reason': 'Job was not resolved; reasoning effort was not evaluated',
         },
         'destination': {
-            'value': _clean(deliver or 'local', MAX_DEST_CHARS),
+            'value': _clean(_safe_url(deliver or 'local'), MAX_DEST_CHARS) or 'local',
             'allowed': False,
             'reason': 'Job was not resolved; destination was not evaluated',
             'source': 'unresolved',
@@ -552,6 +692,8 @@ def preview_bot_job_schedule(bot: str, job_id: str = '', schedule: str = '', tim
 
     if not isinstance(schedule, str):
         raise b.BridgeError('schedule must be a string')
+    if len(schedule) > MAX_SCHEDULE_CHARS:
+        raise b.BridgeError('schedule is too long')
     if not isinstance(timezone, str):
         raise b.BridgeError('timezone must be a string')
     if not isinstance(deliver, str):
@@ -576,10 +718,12 @@ def preview_bot_job_schedule(bot: str, job_id: str = '', schedule: str = '', tim
             raise b.BridgeError('after must be an ISO datetime string')
         after_text = after.strip()
         if after_text:
+            if len(after_text) > MAX_AFTER_CHARS:
+                raise b.BridgeError('after must be a valid ISO datetime')
             try:
                 normalized_after = after_text[:-1] + '+00:00' if after_text.endswith(('Z', 'z')) else after_text
                 after_dt = datetime.fromisoformat(normalized_after)
-            except ValueError:
+            except (ValueError, OverflowError):
                 raise b.BridgeError('after must be a valid ISO datetime') from None
 
     warnings = []
@@ -589,7 +733,11 @@ def preview_bot_job_schedule(bot: str, job_id: str = '', schedule: str = '', tim
     warnings_out = warnings
     material_unverified = [False]
 
-    jobs = w.jobs_raw(home)
+    jobs = _load_jobs(home)
+    if len(jobs) > MAX_JOBS:
+        jobs = jobs[:MAX_JOBS]
+        _add(warnings, _entry(
+            'jobs_truncated', 'jobs', f'Job scan capped at {MAX_JOBS} jobs'))
     existing = None
     if job_id:
         existing = next((job for job in jobs if job.get('id') == job_id), None)
@@ -611,6 +759,7 @@ def preview_bot_job_schedule(bot: str, job_id: str = '', schedule: str = '', tim
         schedule_input = _schedule_input_from_job(effective_job)
     if not job_id and not schedule_input:
         raise b.BridgeError('schedule is required')
+    schedule_too_long = len(schedule_input) > MAX_SCHEDULE_CHARS
 
     timezone_override = timezone.strip()
     if timezone_override:
@@ -632,7 +781,7 @@ def preview_bot_job_schedule(bot: str, job_id: str = '', schedule: str = '', tim
     timezone_valid = False
     timezone_zone = None
     try:
-        if not timezone_raw:
+        if not timezone_raw or len(timezone_raw) > 100:
             raise ValueError
         timezone_zone = ZoneInfo(timezone_raw)
         timezone_valid = True
@@ -650,13 +799,12 @@ def preview_bot_job_schedule(bot: str, job_id: str = '', schedule: str = '', tim
     # Model route resolution.
     config = {}
     try:
-        loaded = b._yaml_load(home / 'config.yaml')
-        config = loaded if isinstance(loaded, dict) else {}
+        config = _load_config(home)
     except Exception:
         config = {}
         _add(warnings, _entry('config_unavailable', 'config', 'Profile config could not be read safely'))
     try:
-        route = w.route(home)
+        route = w.config_route(config) if config else {}
         if not isinstance(route, dict):
             route = {}
     except Exception:
@@ -881,7 +1029,7 @@ def preview_bot_job_schedule(bot: str, job_id: str = '', schedule: str = '', tim
         else:
             destination_raw = 'local'
             destination_source = 'default'
-    destination_value = _clean(destination_raw, MAX_DEST_CHARS) or 'local'
+    destination_value = _clean(_safe_url(destination_raw), MAX_DEST_CHARS) or 'local'
     destination_allowed = True
     destination_reason = None
     policy_data = w.policy()
@@ -960,7 +1108,7 @@ def preview_bot_job_schedule(bot: str, job_id: str = '', schedule: str = '', tim
         enabled_flag = _job_enabled(dep_job)
         state = _clean(dep_job.get('state') or ('scheduled' if enabled_flag else 'paused'), 64)
         latest = _latest_execution(dep, executions)
-        last_exec = _clean(latest.get('status') or 'unknown', 64) if latest else 'unknown'
+        last_exec = _status_value(latest.get('status')) if latest else 'unknown'
         delivery_status = _delivery_status(dep_job, latest, deliveries, tombstones)
         dep_name = _opt(dep_job.get('name'), 120)
         last_run = _opt(dep_job.get('last_run_at'), 64)
@@ -1000,8 +1148,14 @@ def preview_bot_job_schedule(bot: str, job_id: str = '', schedule: str = '', tim
         })
 
     # Schedule occurrences and conflict detection.
-    proposed_request_needed = bool(schedule_input) and timezone_valid
-    if not schedule_input:
+    proposed_request_needed = bool(schedule_input) and timezone_valid and not schedule_too_long
+    if schedule_too_long:
+        _add(blockers, _entry(
+            'schedule_invalid', 'schedule', 'Schedule exceeds the maximum supported length'))
+        _add(unverified, _entry(
+            'schedule_unverified', 'schedule', 'No verified schedule occurrence evidence'))
+        material_unverified[0] = True
+    elif not schedule_input:
         _add(blockers, _entry('schedule_invalid', 'schedule', 'Schedule is missing'))
         _add(unverified, _entry(
             'schedule_unverified', 'schedule', 'No schedule evidence is available'))
@@ -1034,13 +1188,15 @@ def preview_bot_job_schedule(bot: str, job_id: str = '', schedule: str = '', tim
             if not _job_enabled(job):
                 continue
             other_schedule = _schedule_input_from_job(job)
-            if not other_schedule:
+            if not other_schedule or len(other_schedule) > MAX_SCHEDULE_CHARS:
                 continue
             other_tz = job.get('timezone')
             if not isinstance(other_tz, str) or not other_tz.strip():
                 other_tz = 'UTC'
             else:
                 other_tz = other_tz.strip()
+            if len(other_tz) > 100:
+                continue
             try:
                 ZoneInfo(other_tz)
             except (ZoneInfoNotFoundError, ValueError, OSError):
@@ -1122,6 +1278,11 @@ def preview_bot_job_schedule(bot: str, job_id: str = '', schedule: str = '', tim
                     }
                     internal.append((p_ts, o_ts, other_id, conflict))
         internal.sort(key=lambda item: (item[0], item[2], item[1]))
+        if len(internal) > MAX_CONFLICTS:
+            _add(warnings, _entry(
+                'conflicts_truncated', 'conflicts',
+                f'Conflict output capped at {MAX_CONFLICTS} entries'))
+            internal = internal[:MAX_CONFLICTS]
         conflicts = [item[3] for item in internal]
         for conflict in conflicts:
             message = (

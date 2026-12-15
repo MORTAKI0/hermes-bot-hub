@@ -1256,12 +1256,14 @@ class JobPreviewTests(unittest.TestCase):
         self.write_jobs(dict(
             id='dep', name='Dependency', enabled=True, schedule='0 3 * * *', timezone='UTC'))
 
-        # Malformed jobs.json raises safely without echoing its content.
+        # Malformed jobs.json fails closed as a safe BridgeError without echoing content.
         jobs_path = self.home / 'cron' / 'jobs.json'
         jobs_path.write_text('{"jobs": [ broken token=jobs-secret-value')
-        with self.assertRaises((ValueError, b.BridgeError)) as caught:
+        with self.assertRaises(b.BridgeError) as caught:
             self.base_call()
+        self.assertEqual(str(caught.exception), 'Invalid jobs file')
         self.assertNotIn('jobs-secret-value', str(caught.exception))
+        self.assertNotIn('Expecting', str(caught.exception))
 
         # Untrusted symlinked jobs.json is refused safely.
         external_jobs = self.root / 'external-jobs.json'
@@ -1270,6 +1272,18 @@ class JobPreviewTests(unittest.TestCase):
             schedule='0 9 * * *', prompt='external prompt secret')]}))
         jobs_path.unlink()
         jobs_path.symlink_to(external_jobs)
+        with self.assertRaises(b.BridgeError) as caught:
+            self.base_call()
+        self.assertNotIn('external-jobs-secret', str(caught.exception))
+        jobs_path.unlink()
+        # Dangling symlinked jobs.json also fails closed instead of looking empty.
+        jobs_path.symlink_to(self.root / 'missing-jobs.json')
+        with self.assertRaises(b.BridgeError) as caught:
+            self.base_call()
+        self.assertEqual(str(caught.exception), 'Refusing jobs.json: untrusted file')
+        jobs_path.unlink()
+        # Hardlinked jobs.json is untrusted too.
+        os.link(external_jobs, jobs_path)
         with self.assertRaises(b.BridgeError) as caught:
             self.base_call()
         self.assertNotIn('external-jobs-secret', str(caught.exception))
@@ -1315,6 +1329,11 @@ class JobPreviewTests(unittest.TestCase):
         self.assertNotIn('config-symlink-secret', serialized_config)
         self.assertIn('config_unavailable', self.codes(symlinked_config['warnings']))
         config_path.unlink()
+        config_path.symlink_to(self.root / 'missing-config.yaml')
+        dangling_config = self.base_call(context_from=['dep'])
+        self.assertIn('config_unavailable', self.codes(dangling_config['warnings']))
+        self.assertEqual(dangling_config['model']['effective'], {'provider': '', 'model': ''})
+        config_path.unlink()
         self.write_config({'model': {'provider': 'old', 'default': 'm0'}})
 
         # Malformed SQLite ledger degrades to an unverified prerequisite warning.
@@ -1349,6 +1368,170 @@ class JobPreviewTests(unittest.TestCase):
         self.assertIn('ledger_unavailable', self.codes(symlink_ledger['warnings']))
         self.assertFalse(symlink_ledger['prerequisites'][0]['verified'])
         self.assertEqual(symlink_ledger['status'], 'unverified')
+
+        # Dangling ledger symlink is also refused rather than treated as absent.
+        ledger_path.unlink()
+        ledger_path.symlink_to(self.root / 'missing-executions.db')
+        dangling_ledger = self.base_call(context_from=['dep'])
+        self.assertIn('ledger_unavailable', self.codes(dangling_ledger['warnings']))
+        self.assertFalse(dangling_ledger['prerequisites'][0]['verified'])
+        ledger_path.unlink()
+
+        # Malformed ledger rows (non-dict values and bad status types) never crash.
+        def malformed_rows(home, filename, table):
+            if table == 'executions':
+                return [{
+                    'id': 'ex1', 'job_id': 'dep', 'status': 'completed',
+                    'claimed_at': '2026-01-01T00:00:00Z', 'scheduled_instant': '',
+                    'finished_at': '2026-01-01T00:01:00Z',
+                }]
+            if table == 'deliveries':
+                return [None, 'bad', {
+                    'execution_id': 'ex1', 'job_id': 'dep', 'status': 123,
+                    'content': 'token=row-secret', 'created_at': None, 'finished_at': None,
+                }]
+            return [None, 'bad', {'execution_id': 'ex1', 'terminal_status': {'x': 1}}]
+
+        with mock.patch.object(jp.w, 'ledger', side_effect=malformed_rows):
+            malformed_rows_result = self.base_call(context_from=['dep'])
+        serialized_rows = json.dumps(malformed_rows_result)
+        self.assertNotIn('row-secret', serialized_rows)
+        self.assertIn('ledger_unavailable', self.codes(malformed_rows_result['warnings']))
+        dep = malformed_rows_result['prerequisites'][0]
+        self.assertEqual(dep['last_execution_status'], 'completed')
+        self.assertEqual(dep['delivery_status'], 'unverified')
+        self.assertTrue(dep['verified'])
+
+        # Oversized ledger results are capped and reported.
+        warnings = []
+        failed = [False]
+        with mock.patch.object(jp.w, 'ledger', return_value=[{'id': str(i)} for i in range(jp.MAX_LEDGER_ROWS + 5)]):
+            rows = jp._safe_ledger(self.home, 'executions.db', 'executions', warnings, failed)
+        self.assertEqual(len(rows), jp.MAX_LEDGER_ROWS)
+        self.assertIn('ledger_truncated', self.codes(warnings))
+
+    def test_secret_redaction_common_token_formats_and_url_userinfo(self):
+        planted = {
+            'github': 'ghp_abcdefgh12345678',
+            'slack': 'xoxb-123456-abcdef',
+            'aws': 'AKIAABCDEFGHIJKLMNOP',
+            'jwt': 'eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.signaturepart',
+            'private': 'secretkeymaterial',
+            'base_pass': 'basepassvalue',
+            'base_key': 'basekeyvalue',
+            'dest_pass': 'destpassvalue',
+            'dest_token': 'desttokenvalue',
+            'dest_sig': 'destsigvalue',
+        }
+        long_name = (
+            f"Routine {planted['github']} {planted['slack']} {planted['aws']} {planted['jwt']} "
+            f"-----BEGIN PRIVATE KEY----- {planted['private']} -----END PRIVATE KEY-----"
+        )
+        self.write_jobs(dict(
+            id='secret-formats', name=long_name, enabled=True,
+            schedule='0 9 * * *', timezone='UTC',
+            provider='new', model='m1',
+            base_url=(f"https://user:{planted['base_pass']}@host.invalid/v1"
+                      f"?api_key={planted['base_key']}"),
+            deliver=(f"https://user:{planted['dest_pass']}@hooks.invalid/hook"
+                     f"?access_token={planted['dest_token']}&sig={planted['dest_sig']}"),
+        ))
+        result = b.preview_bot_job_schedule(
+            'alpha', job_id='secret-formats', after='2026-01-01T00:00:00Z', occurrences=1)
+        serialized = json.dumps(result)
+        for label, secret in planted.items():
+            with self.subTest(secret=label):
+                self.assertNotIn(secret, serialized)
+        self.assertIn('[REDACTED]', result['destination']['value'])
+        self.assertIn('[REDACTED]', result['model']['effective']['base_url'])
+
+        arg_result = self.base_call(deliver='https://user:argsecretpass@hooks.invalid/a?token=argsecret')
+        arg_serialized = json.dumps(arg_result)
+        self.assertNotIn('argsecretpass', arg_serialized)
+        self.assertNotIn('argsecret', arg_serialized)
+        self.assertIn('[REDACTED]', arg_result['destination']['value'])
+
+    def test_bounded_inputs_jobs_conflicts_and_malformed_boundary(self):
+        calls_before = len(self.hermes_codes)
+        with self.assertRaisesRegex(b.BridgeError, 'schedule is too long'):
+            self.base_call(schedule='0 9 * * * ' + 'x' * 600)
+        with self.assertRaisesRegex(b.BridgeError, 'after must be a valid ISO datetime'):
+            self.base_call(after='2026-01-01T00:00:00Z' + '0' * 200)
+        long_tz = self.base_call(timezone='A' * 200)
+        self.assertIn('timezone_invalid', self.codes(long_tz['blockers']))
+        self.assertEqual(long_tz['schedule']['occurrences'], [])
+        self.assertEqual(len(self.hermes_codes), calls_before)
+
+        self.write_jobs(dict(
+            id='long-schedule', name='Long', enabled=True,
+            schedule='0 9 * * * ' + 'x' * 600, timezone='UTC'))
+        long_job = b.preview_bot_job_schedule(
+            'alpha', job_id='long-schedule', after='2026-01-01T00:00:00Z', occurrences=1)
+        self.assertIn('schedule_invalid', self.codes(long_job['blockers']))
+        self.assertEqual(long_job['schedule']['occurrences'], [])
+        self.assertEqual(len(self.hermes_codes), calls_before)
+        self.assertLess(len(json.dumps(long_job)), 20000)
+
+        self.write_jobs()
+        huge_ctx = self.base_call(context_from=[f'ghost-{i}' for i in range(1500)])
+        self.assertEqual(len(huge_ctx['prerequisites']), jp.MAX_CONTEXT_ITEMS)
+        self.assertIn('context_from_truncated', self.codes(huge_ctx['warnings']))
+        self.assertLess(len(json.dumps(huge_ctx)), 40000)
+
+        self.write_jobs(*[
+            dict(id=f'job-{i:03d}', name=f'Job {i:03d}', enabled=True,
+                 schedule='1m', timezone='UTC')
+            for i in range(jp.MAX_CONFLICT_JOBS)
+        ])
+        bounded = self.base_call(
+            schedule='1m', after='2026-01-01T09:00:00Z', occurrences=20)
+        self.assertIn('conflicts_truncated', self.codes(bounded['warnings']))
+        self.assertEqual(len(bounded['conflicts']), jp.MAX_CONFLICTS)
+        self.assertEqual(bounded['conflict_count'], jp.MAX_CONFLICTS)
+        self.assertEqual(bounded['conflicts_count'], jp.MAX_CONFLICTS)
+        self.assertEqual(len(self.hermes_payloads[-1]['requests']), 1 + jp.MAX_CONFLICT_JOBS)
+        self.assertLess(len(json.dumps(bounded)), 200000)
+
+        self.write_jobs(*[
+            dict(id=f'j-{i:03d}', name=f'J {i:03d}', enabled=True,
+                 schedule='1h', timezone='UTC')
+            for i in range(jp.MAX_JOBS + 5)
+        ])
+        capped = self.base_call(
+            schedule='1h', after='2026-01-01T09:00:00Z', occurrences=1)
+        self.assertIn('jobs_truncated', self.codes(capped['warnings']))
+        self.assertLessEqual(len(self.hermes_payloads[-1]['requests']), 1 + jp.MAX_CONFLICT_JOBS)
+        self.assertLessEqual(len(capped['conflicts']), jp.MAX_CONFLICTS)
+        self.assertLess(len(json.dumps(capped)), 200000)
+
+        self.write_jobs()
+        valid_occ = self.render_occurrence(
+            datetime(2026, 1, 2, 9, 0, tzinfo=timezone.utc), ZoneInfo('UTC'))
+        deep = 'leaf'
+        for _ in range(100):
+            deep = {'a': deep}
+        payload = {
+            'ok': True,
+            'resolved': {
+                'kind': 'cron', 'huge': 10 ** 400, 'bad': float('nan'),
+                'items': list(range(2000)), 'deep': deep,
+            },
+            'occurrences': [
+                valid_occ,
+                dict(valid_occ, timestamp=float('nan')),
+                dict(valid_occ, timestamp=float('inf')),
+                dict(valid_occ, timestamp=10 ** 400),
+                dict(valid_occ, at='bad-time', timestamp='bad'),
+            ],
+        }
+        with mock.patch.object(jp, '_run_schedules', return_value=[payload]):
+            result = self.base_call(
+                schedule='0 9 * * *', after='2026-01-01T00:00:00Z', occurrences=2)
+        json.dumps(result)
+        self.assertEqual(result['schedule']['count'], 1)
+        self.assertEqual(result['schedule']['occurrences'][0]['timestamp'], valid_occ['timestamp'])
+        self.assertEqual(result['schedule']['resolved']['huge'], '[TRUNCATED]')
+        self.assertEqual(result['schedule']['resolved']['bad'], '[TRUNCATED]')
 
     # ------------------------------------------------------------------
     # 7. MCP catalog count and read-governed schema registration

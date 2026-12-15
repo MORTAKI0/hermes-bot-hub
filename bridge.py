@@ -881,7 +881,7 @@ def _yaml_load(path):
         return {}
     content = _trusted_read_text(path, allow_missing=False)
     result = _run_hermes(
-        "import json, sys\nimport hermes_yaml as yaml\n"
+        "import json, sys\nsys.dont_write_bytecode = True\nimport hermes_yaml as yaml\n"
         "payload = json.load(sys.stdin)\n"
         "data = yaml.safe_load(payload['content'])\n"
         "if data is None:\n    data = {}\n"

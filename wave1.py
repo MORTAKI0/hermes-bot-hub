@@ -435,9 +435,18 @@ def cron_home(home):
     return path
 
 
+MAX_JOBS_FILE_BYTES = 8 * 1024 * 1024
+
+
 def jobs_raw(home):
-    raw = b._trusted_read_text(cron_home(home) / 'jobs.json')
-    data = json.loads(raw) if raw else []
+    path = cron_home(home) / 'jobs.json'
+    if path.is_symlink():
+        raise b.BridgeError('Refusing jobs.json: untrusted file')
+    raw = b._trusted_read_text(path, max_bytes=MAX_JOBS_FILE_BYTES)
+    try:
+        data = json.loads(raw) if raw else []
+    except (ValueError, TypeError, RecursionError, OverflowError):
+        raise b.BridgeError('Invalid jobs file') from None
     rows = data.get('jobs', []) if isinstance(data, dict) else data
     if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
         raise b.BridgeError('Invalid jobs file')
@@ -739,6 +748,8 @@ def get_bot_status(bot: str, stale_after_seconds: int = 120) -> dict:
 
 def ledger(home, filename, table):
     path = cron_home(home) / filename
+    if path.is_symlink():
+        raise b.BridgeError(f'Refusing {filename}: untrusted file')
     if not path.exists():
         return []
     # Reuse the audited SQLite opener, including ownership, WAL sidecar and inode checks.
