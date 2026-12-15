@@ -76,6 +76,8 @@ import context_audit
 context_audit.b = sys.modules[__name__]
 import script_jobs
 script_jobs.b = sys.modules[__name__]
+import event_triggers
+event_triggers.b = sys.modules[__name__]
 wave4.b = sys.modules[__name__]
 wave3.b = sys.modules[__name__]
 wave2.b = sys.modules[__name__]
@@ -1867,6 +1869,13 @@ for _tool_name, _tier in (
     ('get_collector_job', 'read'),
 ):
     globals()[_tool_name] = mcp.tool()(_govern(_tier)(getattr(script_jobs, _tool_name)))
+for _tool_name, _tier in (
+    ('configure_event_trigger', 'operate'),
+    ('simulate_event_trigger', 'read'),
+    ('ingest_event_trigger', 'operate'),
+    ('get_event_trigger', 'read'),
+):
+    globals()[_tool_name] = mcp.tool()(_govern(_tier)(getattr(event_triggers, _tool_name)))
 
 if __name__ == "__main__":
     if len(sys.argv) == 2 and sys.argv[1] == "--check":
