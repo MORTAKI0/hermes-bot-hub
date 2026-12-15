@@ -1661,8 +1661,10 @@ class JobPreviewTests(unittest.TestCase):
     # ------------------------------------------------------------------
     def test_mcp_catalog_count_and_preview_schema(self):
         tools = {tool.name: tool for tool in asyncio.run(b.mcp.list_tools())}
-        self.assertEqual(len(tools), 78)
+        self.assertEqual(len(tools), 80)
         self.assertIn('preview_bot_job_schedule', tools)
+        self.assertIn('ingest_gateway_heartbeat_observation', tools)
+        self.assertIn('get_external_heartbeat_status', tools)
         schema = tools['preview_bot_job_schedule'].inputSchema
         self.assertEqual(schema.get('type'), 'object')
         props = schema['properties']
