@@ -84,6 +84,8 @@ import clone_canary
 clone_canary.b = sys.modules[__name__]
 import plugin_updates
 plugin_updates.b = sys.modules[__name__]
+import fleet_audit
+fleet_audit.b = sys.modules[__name__]
 wave4.b = sys.modules[__name__]
 wave3.b = sys.modules[__name__]
 wave2.b = sys.modules[__name__]
@@ -1901,6 +1903,9 @@ for _tool_name, _tier in (
     ('set_plugin_update_pin', 'operate'),
 ):
     globals()[_tool_name] = mcp.tool()(_govern(_tier)(getattr(plugin_updates, _tool_name)))
+
+globals()['generate_fleet_audit_report'] = mcp.tool()(
+    _govern('read')(getattr(fleet_audit, 'generate_fleet_audit_report')))
 
 if __name__ == "__main__":
     if len(sys.argv) == 2 and sys.argv[1] == "--check":
