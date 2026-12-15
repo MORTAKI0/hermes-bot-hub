@@ -336,11 +336,7 @@ class CanaryUpgradeTests(CloneCanaryTests):
         self.assertIs(approved_preview['approved'], True)
         self.assertEqual(snapshot_tree(self.root), before_root)
 
-    @unittest.expectedFailure
     def test_stage_apply_requires_explicit_approval_without_writes(self):
-        # Known HBH-19 production defect: the approval_required branch references
-        # undefined public_row in canary_upgrades.stage_canary_upgrade (line 1655).
-        # This test becomes an unexpected success once that branch is fixed.
         plan_id, canary_id = self.setup_rollout()
         before_root = snapshot_tree(self.root)
         before_source = snapshot_tree(self.home)

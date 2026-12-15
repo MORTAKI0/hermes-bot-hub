@@ -1652,7 +1652,7 @@ def stage_canary_upgrade(plan_id: str, bot: str, canary_id: str,
             'fleet_rollout_performed': False,
             'automatic_rollout_supported': False,
             'auto_upgrade_allowed': False,
-            'before': public_row,
+            'before': _row_public(same) if same is not None else {},
             'observed_at': w.now(),
         }
 
