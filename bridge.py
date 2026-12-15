@@ -74,6 +74,8 @@ import replay_lab
 replay_lab.b = sys.modules[__name__]
 import context_audit
 context_audit.b = sys.modules[__name__]
+import script_jobs
+script_jobs.b = sys.modules[__name__]
 wave4.b = sys.modules[__name__]
 wave3.b = sys.modules[__name__]
 wave2.b = sys.modules[__name__]
@@ -1858,6 +1860,13 @@ globals()['run_replay_experiment'] = mcp.tool()(
     _govern('operate')(getattr(replay_lab, 'run_replay_experiment')))
 globals()['audit_bot_context'] = mcp.tool()(
     _govern('read')(getattr(context_audit, 'audit_bot_context')))
+for _tool_name, _tier in (
+    ('list_job_collectors', 'read'),
+    ('run_approved_collector', 'read'),
+    ('create_collector_job', 'operate'),
+    ('get_collector_job', 'read'),
+):
+    globals()[_tool_name] = mcp.tool()(_govern(_tier)(getattr(script_jobs, _tool_name)))
 
 if __name__ == "__main__":
     if len(sys.argv) == 2 and sys.argv[1] == "--check":
