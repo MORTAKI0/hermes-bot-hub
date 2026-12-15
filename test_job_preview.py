@@ -355,6 +355,40 @@ class JobPreviewTests(unittest.TestCase):
         first = datetime.fromisoformat(exact['schedule']['occurrences'][0]['at'])
         self.assertEqual(first, datetime(2026, 6, 15, 9, 0, tzinfo=zone))
 
+    def test_real_hermes_casablanca_dst_offsets_match_zoneinfo(self):
+        if not b.HERMES_PYTHON.is_file() or not (b.HERMES_AGENT / 'cron' / 'jobs.py').is_file():
+            self.skipTest('Real Hermes runtime is unavailable')
+        zone = ZoneInfo('Africa/Casablanca')
+        cases = [
+            ('2026-02-14T00:00:00Z', [datetime(2026, 2, 14, 9, 0, tzinfo=zone),
+                                       datetime(2026, 2, 15, 9, 0, tzinfo=zone)]),
+            ('2026-03-21T00:00:00Z', [datetime(2026, 3, 21, 9, 0, tzinfo=zone),
+                                       datetime(2026, 3, 22, 9, 0, tzinfo=zone)]),
+            ('2026-09-19T00:00:00Z', [datetime(2026, 9, 19, 9, 0, tzinfo=zone),
+                                       datetime(2026, 9, 20, 9, 0, tzinfo=zone)]),
+        ]
+        with mock.patch.object(b, '_run_hermes', side_effect=self.real_run_hermes):
+            for after, expected in cases:
+                with self.subTest(after=after):
+                    result = b.preview_bot_job_schedule(
+                        'alpha', schedule='0 9 * * *', timezone='Africa/Casablanca',
+                        after=after, occurrences=2,
+                    )
+                    self.assertEqual([item['at'] for item in result['schedule']['occurrences']],
+                                     [item.isoformat() for item in expected])
+                    self.assertEqual(
+                        [item['utc'] for item in result['schedule']['occurrences']],
+                        [item.astimezone(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
+                         for item in expected])
+                    self.assertEqual(
+                        [item['timestamp'] for item in result['schedule']['occurrences']],
+                        [int(item.timestamp()) for item in expected])
+        # Offset transitions actually flip between +01:00 and +00:00 in both directions.
+        self.assertEqual(datetime(2026, 2, 14, 9, 0, tzinfo=zone).utcoffset(), timedelta(hours=1))
+        self.assertEqual(datetime(2026, 2, 15, 9, 0, tzinfo=zone).utcoffset(), timedelta(0))
+        self.assertEqual(datetime(2026, 3, 21, 9, 0, tzinfo=zone).utcoffset(), timedelta(0))
+        self.assertEqual(datetime(2026, 3, 22, 9, 0, tzinfo=zone).utcoffset(), timedelta(hours=1))
+
     def test_interval_once_and_strict_after_anchor_without_duplicates(self):
         interval = self.base_call(schedule='30m', after='2026-01-01T09:00:00Z', occurrences=3)
         self.assertEqual(interval['schedule']['resolved']['kind'], 'interval')
@@ -427,6 +461,24 @@ class JobPreviewTests(unittest.TestCase):
         self.assertEqual(result['schedule']['occurrences'][0]['utc'], valid_one['utc'])
         self.assertEqual(result['schedule']['occurrences'][1]['utc'], valid_two['utc'])
 
+        # Boundary entries at/before the anchor or moving backwards are discarded defensively.
+        before_anchor = self.render_occurrence(
+            datetime(2025, 12, 31, 23, 0, tzinfo=timezone.utc), ZoneInfo('UTC'))
+        exact_anchor = self.render_occurrence(
+            datetime(2026, 1, 1, 0, 0, tzinfo=timezone.utc), ZoneInfo('UTC'))
+        backwards = self.render_occurrence(
+            datetime(2026, 1, 1, 12, 0, tzinfo=timezone.utc), ZoneInfo('UTC'))
+        payload = {
+            'ok': True,
+            'resolved': {'kind': 'cron'},
+            'occurrences': [before_anchor, exact_anchor, valid_one, backwards, valid_two],
+        }
+        with mock.patch.object(jp, '_run_schedules', return_value=[payload]):
+            strict = self.base_call(
+                schedule='0 9 * * *', after='2026-01-01T00:00:00Z', occurrences=2)
+        self.assertEqual([item['utc'] for item in strict['schedule']['occurrences']],
+                         [valid_one['utc'], valid_two['utc']])
+
     def test_schedule_validation_timezone_after_types_and_boundary_failures(self):
         for kwargs, pattern in [
             (dict(schedule=123), 'schedule must be a string'),
@@ -444,6 +496,7 @@ class JobPreviewTests(unittest.TestCase):
             (dict(after=123), 'after must be an ISO datetime string'),
             (dict(after='not-a-date'), 'after must be a valid ISO datetime'),
             (dict(after='2026-99-99T00:00:00Z'), 'after must be a valid ISO datetime'),
+            (dict(after='9999-12-31T23:59:59-23:59'), 'after must be a valid ISO datetime'),
         ]:
             with self.subTest(kwargs=kwargs):
                 with self.assertRaisesRegex(b.BridgeError, pattern):
@@ -608,6 +661,16 @@ class JobPreviewTests(unittest.TestCase):
         self.assertEqual(inherited['model']['verification'], 'configured')
         self.assertNotIn('model_pin_unverified', self.codes(inherited['unverified']))
 
+        self.write_config({})
+        unconfigured = self.base_call()
+        self.assertEqual(unconfigured['model']['effective'], {'provider': '', 'model': ''})
+        self.assertEqual(unconfigured['model']['verification'], 'unverified')
+        self.assertIn('model_route_unconfigured', self.codes(unconfigured['warnings']))
+        self.assertIn('model_route_unconfigured', self.codes(unconfigured['unverified']))
+        self.assertTrue(unconfigured['valid'])
+        self.assertEqual(unconfigured['status'], 'unverified')
+        self.write_config({'model': {'provider': 'old', 'default': 'm0'}})
+
         self.policy(allowed_models=['other/*'])
         inherited_denied = self.base_call()
         self.assertFalse(inherited_denied['model']['policy_allowed'])
@@ -749,6 +812,42 @@ class JobPreviewTests(unittest.TestCase):
         self.api_mock.assert_not_called()
         self.http_client.assert_not_called()
 
+    def test_reasoning_dict_custom_effort_and_valid_override_fallback(self):
+        # Hermes accepts dict-form efforts verbatim for provider-specific tiers.
+        self.write_config({
+            'model': {'provider': 'old', 'default': 'm0'},
+            'agent': {'reasoning_effort': {'enabled': True, 'effort': 'CustomTier'}},
+        })
+        profile_dict = self.base_call()
+        self.assertEqual(profile_dict['reasoning']['source'], 'profile_default')
+        self.assertEqual(profile_dict['reasoning']['effective'],
+                         {'enabled': True, 'effort': 'CustomTier'})
+        self.assertTrue(profile_dict['reasoning']['supported'])
+        self.assertNotIn('unsupported_reasoning_effort', self.codes(profile_dict['warnings']))
+
+        self.write_config({
+            'model': {'provider': 'old', 'default': 'm0'},
+            'agent': {'reasoning_overrides': {'m0': 'hig', 'old/m0': 'high'}},
+        })
+        fallback = self.base_call()
+        self.assertEqual(fallback['reasoning']['source'], 'model_override')
+        self.assertEqual(fallback['reasoning']['configured'], 'high')
+        self.assertEqual(fallback['reasoning']['effective'], {'enabled': True, 'effort': 'high'})
+        self.assertTrue(fallback['reasoning']['supported'])
+        self.assertNotIn('unsupported_reasoning_effort', self.codes(fallback['warnings']))
+        self.assertNotIn('unsupported_reasoning_effort', self.codes(fallback['unsupported']))
+
+        self.write_jobs(dict(
+            id='dict-reasoning', name='Dict reasoning', schedule='0 9 * * *', timezone='UTC',
+            reasoning_effort={'enabled': True, 'effort': 'fast'}, enabled=True,
+        ))
+        from_job = b.preview_bot_job_schedule(
+            'alpha', job_id='dict-reasoning', after='2026-01-01T00:00:00Z', occurrences=1)
+        self.assertEqual(from_job['reasoning']['source'], 'job_pin')
+        self.assertEqual(from_job['reasoning']['effective'], {'enabled': True, 'effort': 'fast'})
+        self.assertTrue(from_job['reasoning']['supported'])
+        self.assertNotIn('unsupported_reasoning_effort', self.codes(from_job['warnings']))
+
     # ------------------------------------------------------------------
     # 3. Destination permissions, prerequisites and dependency cycles
     # ------------------------------------------------------------------
@@ -881,6 +980,7 @@ class JobPreviewTests(unittest.TestCase):
         self.assertIn('prerequisite_unverified', unverified_codes)
         self.assertIn('prerequisite_missing', unverified_codes)
         self.assertIn('prerequisite_disabled', unverified_codes)
+        self.assertNotIn('context_from_truncated', self.codes(mixed['warnings']))
         self.assertFalse(mixed['valid'])
         self.assertEqual(mixed['status'], 'blocked')
         self.assertNotIn('planted-result-secret', json.dumps(verified_result))
@@ -1097,6 +1197,7 @@ class JobPreviewTests(unittest.TestCase):
         self.api_mock.assert_not_called()
         self.http_client.assert_not_called()
         self.assertTrue(all(code == jp.SCHEDULE_CODE for code in self.hermes_codes))
+        self.assertTrue(all(payload.get('home') == str(self.home) for payload in self.hermes_payloads))
 
         # A pre-existing audit receipt is neither appended nor changed.
         b.BASE.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -1138,6 +1239,8 @@ class JobPreviewTests(unittest.TestCase):
                 for secret in ('beta-planted-secret', 'beta-auth-secret', 'beta-prompt-secret',
                                'Beta secret name', 'beta-secret-job'):
                     self.assertNotIn(secret, message)
+        with self.assertRaisesRegex(b.BridgeError, 'Policy denies access to this bot'):
+            jp.preview_bot_job_schedule('beta', schedule='0 9 * * *', after='2026-01-01T00:00:00Z')
         self.assertEqual(self.hermes_codes, [])
         self.api_mock.assert_not_called()
         self.http_client.assert_not_called()
@@ -1312,6 +1415,7 @@ class JobPreviewTests(unittest.TestCase):
         serialized = json.dumps(degraded)
         self.assertNotIn('config-secret-value', serialized)
         self.assertIn('config_unavailable', self.codes(degraded['warnings']))
+        self.assertIn('model_route_unconfigured', self.codes(degraded['warnings']))
         self.assertEqual(degraded['model']['effective'], {'provider': '', 'model': ''})
         self.assertTrue(degraded['valid'])
         self.assertEqual(degraded['status'], 'unverified')
@@ -1402,11 +1506,30 @@ class JobPreviewTests(unittest.TestCase):
         self.assertEqual(dep['delivery_status'], 'unverified')
         self.assertTrue(dep['verified'])
 
-        # Oversized ledger results are capped and reported.
+        # Oversized ledger results are capped and reported; the caller requests a bounded query.
         warnings = []
         failed = [False]
-        with mock.patch.object(jp.w, 'ledger', return_value=[{'id': str(i)} for i in range(jp.MAX_LEDGER_ROWS + 5)]):
+        with mock.patch.object(jp.w, 'ledger', return_value=[{'id': str(i)} for i in range(jp.MAX_LEDGER_ROWS + 5)]) as ledger_mock:
             rows = jp._safe_ledger(self.home, 'executions.db', 'executions', warnings, failed)
+        self.assertEqual(len(rows), jp.MAX_LEDGER_ROWS)
+        self.assertIn('ledger_truncated', self.codes(warnings))
+        ledger_mock.assert_called_once_with(
+            self.home, 'executions.db', 'executions', max_rows=jp.MAX_LEDGER_ROWS + 1)
+
+        # Real ledgers honor the bounded query without changing the legacy full-read default.
+        self.write_db(
+            self.home / 'cron' / 'executions.db',
+            ['''CREATE TABLE executions (
+                id TEXT, job_id TEXT, status TEXT, claimed_at TEXT,
+                scheduled_instant TEXT, finished_at TEXT)'''],
+            [('INSERT INTO executions VALUES (?,?,?,?,?,?)',
+              (f'ex{i}', 'dep', 'completed', '2026-01-01T00:00:00Z', '', ''))
+             for i in range(jp.MAX_LEDGER_ROWS + 5)],
+        )
+        self.assertEqual(len(w.ledger(self.home, 'executions.db', 'executions')), jp.MAX_LEDGER_ROWS + 5)
+        warnings = []
+        failed = [False]
+        rows = jp._safe_ledger(self.home, 'executions.db', 'executions', warnings, failed)
         self.assertEqual(len(rows), jp.MAX_LEDGER_ROWS)
         self.assertIn('ledger_truncated', self.codes(warnings))
 

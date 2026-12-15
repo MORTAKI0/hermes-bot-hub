@@ -746,7 +746,9 @@ def get_bot_status(bot: str, stale_after_seconds: int = 120) -> dict:
                 note='Gateway status reflects liveness and Bot Hub API key only; check provider_authenticated and inference_ready (or test_bot_inference) for model readiness.')
 
 
-def ledger(home, filename, table):
+def ledger(home, filename, table, max_rows=None):
+    if max_rows is not None and (type(max_rows) is not int or max_rows < 1):
+        raise b.BridgeError('Invalid ledger row limit')
     path = cron_home(home) / filename
     if path.is_symlink():
         raise b.BridgeError(f'Refusing {filename}: untrusted file')
@@ -755,7 +757,12 @@ def ledger(home, filename, table):
     # Reuse the audited SQLite opener, including ownership, WAL sidecar and inode checks.
     with b._read_sqlite(path, allow_closed_wal=True) as db:
         try:
-            return [dict(row) for row in db.execute('SELECT * FROM ' + table)]
+            query = 'SELECT * FROM ' + table
+            params = ()
+            if max_rows is not None:
+                query += ' LIMIT ?'
+                params = (max_rows,)
+            return [dict(row) for row in db.execute(query, params)]
         except sqlite3.Error:
             return []
 

@@ -37,9 +37,16 @@ DISABLED_TOKENS = frozenset({'none', 'false', 'disabled'})
 
 
 SCHEDULE_CODE = r'''
+import os
 import sys
 sys.dont_write_bytecode = True
 import json
+
+payload = json.load(sys.stdin)
+home = payload.get('home')
+if isinstance(home, str) and home:
+    os.environ['HERMES_HOME'] = home
+
 from datetime import datetime, timezone
 from zoneinfo import ZoneInfo
 from cron.jobs import parse_schedule, compute_next_run
@@ -125,7 +132,6 @@ def _compute(req):
             'occurrences': [_render(dt, zone) for dt in occurrences[:count]]}
 
 
-payload = json.load(sys.stdin)
 results = []
 for request in payload.get('requests', []):
     try:
@@ -264,13 +270,12 @@ def _parse_effort(value):
     if isinstance(value, dict):
         if value.get('enabled', True) is False:
             return ('disabled', {'enabled': False, 'effort': None}, value)
-        level = value.get('effort')
-        if level is None or (isinstance(level, str) and not level.strip()):
+        # Hermes passes dict-form efforts through verbatim so custom provider tiers remain usable.
+        level = value.get('effort') or ''
+        text = str(level).strip()
+        if not text:
             return ('unset', None, None)
-        text = str(level).strip().lower()
-        if text in LEVELS:
-            return ('enabled', {'enabled': True, 'effort': text}, text)
-        return ('invalid', None, value)
+        return ('enabled', {'enabled': True, 'effort': text}, text)
     text = str(value).strip().lower() if not isinstance(value, str) else value.strip().lower()
     if text == '':
         return ('unset', None, None)
@@ -295,9 +300,16 @@ def _configured_value(value):
 
 def _model_variants(model):
     if not isinstance(model, str) or not model.strip():
-        return set()
-    base = model.strip().lower()
-    variants = set()
+        return []
+    model = model.strip().lower()
+    variants = []
+    seen = set()
+
+    def add(*values):
+        for value in values:
+            if value and value not in seen:
+                seen.add(value)
+                variants.append(value)
 
     def add_with_derivatives(text):
         if not text:
@@ -306,18 +318,25 @@ def _model_variants(model):
         dotted = text.replace('-', '.')
         dash_to_dot = re.sub(r'(\d)-(\d)', r'\1.\2', text)
         dot_to_dash = re.sub(r'(\d)\.(\d)', r'\1-\2', text)
-        for item in (text, dashed, dotted, dash_to_dot, dot_to_dash,
-                     re.sub(r'(\d)-(\d)', r'\1.\2', dashed),
-                     re.sub(r'(\d)\.(\d)', r'\1-\2', dotted)):
-            if item:
-                variants.add(item)
+        add(text, dashed, dotted, dash_to_dot, dot_to_dash,
+            re.sub(r'(\d)-(\d)', r'\1.\2', dashed),
+            re.sub(r'(\d)\.(\d)', r'\1-\2', dotted))
 
-    add_with_derivatives(base)
-    parts = base.split('/')
+    add_with_derivatives(model)
+    parts = model.split('/')
     if len(parts) >= 2:
         add_with_derivatives(parts[-1])
     if len(parts) >= 3:
         add_with_derivatives('/'.join(parts[1:]))
+    known_providers = (
+        'anthropic', 'openai', 'google', 'openrouter', 'groq', 'mistral',
+        'xai', 'cohere', 'perplexity', 'together', 'fireworks', 'deepseek',
+    )
+    for value in [item for item in variants if '/' not in item]:
+        add(*(f'{provider}/{value}' for provider in known_providers))
+    known_aggregators = ('openrouter', 'opencode', 'fireworks', 'groq', 'together')
+    for value in [item for item in variants if item.count('/') == 1]:
+        add(*(f'{aggregator}/{value}' for aggregator in known_aggregators))
     return variants
 
 
@@ -327,16 +346,48 @@ def _match_reasoning_override(model, overrides):
     target = _model_variants(model)
     if not target:
         return None, None
-    variant_matches = []
+    variant_set = set(target)
+    first_invalid = [None, None]
+
+    def consider(key, raw):
+        state, _, _ = _parse_effort(raw)
+        if state in ('enabled', 'disabled'):
+            return key, raw
+        if state == 'invalid' and first_invalid[0] is None:
+            first_invalid[0], first_invalid[1] = key, raw
+        return None
+
+    lower_keys = {}
     for key, raw in overrides.items():
-        if not isinstance(key, str):
+        if isinstance(key, str):
+            lower_keys.setdefault(key.strip().lower(), []).append((key, raw))
+    # Hermes checks canonical model spelling variants first (including numeric dot/dash forms).
+    for variant in target:
+        if variant in overrides:
+            matched = consider(variant, overrides[variant])
+            if matched:
+                return matched
+        for key, raw in lower_keys.get(variant, ()):
+            if key == variant:
+                continue
+            matched = consider(key, raw)
+            if matched:
+                return matched
+    # Reverse lookup for provider/aggregator-qualified override keys.
+    for key, raw in overrides.items():
+        if not isinstance(key, str) or '/' not in key:
             continue
-        key_variants = _model_variants(key)
-        if key.strip().lower() == model.strip().lower():
-            variant_matches.insert(0, (key, raw))
-        elif key_variants & target:
-            variant_matches.append((key, raw))
-    return (variant_matches[0] if variant_matches else (None, None))
+        parts = key.strip().lower().split('/')
+        if not parts[-1]:
+            continue
+        key_forms = _model_variants(parts[-1])
+        if len(parts) >= 3:
+            key_forms += _model_variants('/'.join(parts[1:]))
+        if any(form in variant_set for form in key_forms):
+            matched = consider(key, raw)
+            if matched:
+                return matched
+    return tuple(first_invalid)
 
 
 def _schedule_input_from_job(job):
@@ -396,11 +447,12 @@ def _normalize_context(value):
     for item in raw_items:
         if item in seen:
             continue
+        if len(result) >= MAX_CONTEXT_ITEMS:
+            truncated = True
+            break
         seen.add(item)
         result.append(item)
-        if len(result) >= MAX_CONTEXT_ITEMS:
-            break
-    return result, truncated or len(raw_items) > len(result)
+    return result, truncated
 
 
 def _safe_ledger(home, filename, table, warnings, ledger_failed):
@@ -412,7 +464,11 @@ def _safe_ledger(home, filename, table, warnings, ledger_failed):
                 'Execution or delivery ledger evidence is unavailable or untrusted'))
 
     try:
-        rows = w.ledger(home, filename, table)
+        try:
+            rows = w.ledger(home, filename, table, max_rows=MAX_LEDGER_ROWS + 1)
+        except TypeError:
+            # Backward compatibility for tests/callers patching the legacy three-argument helper.
+            rows = w.ledger(home, filename, table)
     except Exception:
         warn_unavailable()
         return []
@@ -534,11 +590,12 @@ def _find_cycle(start, graph, max_nodes=MAX_GRAPH_NODES, max_depth=MAX_DEPTH):
     return walk(start, 0)
 
 
-def _sanitize_occurrences(value, count):
+def _sanitize_occurrences(value, count, after_timestamp=None):
     if not isinstance(value, list):
         return []
     result = []
     seen = set()
+    last_timestamp = None
     for index, item in enumerate(value):
         if index >= MAX_OCCURRENCE_SCAN:
             break
@@ -562,20 +619,28 @@ def _sanitize_occurrences(value, count):
                 continue
         elif not math.isfinite(timestamp) or abs(timestamp) > MAX_TIMESTAMP:
             continue
+        if after_timestamp is not None and timestamp <= after_timestamp:
+            continue
+        if last_timestamp is not None and timestamp <= last_timestamp:
+            continue
         if timestamp in seen:
             continue
         seen.add(timestamp)
+        last_timestamp = timestamp
         result.append(dict(at=at, local=local, utc=utc, timestamp=timestamp))
         if len(result) >= count:
             break
     return result
 
 
-def _run_schedules(requests):
+def _run_schedules(requests, home=''):
     if not requests:
         return []
+    payload = {'requests': requests}
+    if home:
+        payload['home'] = str(home)
     try:
-        data = b._run_hermes(SCHEDULE_CODE, {'requests': requests})
+        data = b._run_hermes(SCHEDULE_CODE, payload)
     except Exception:
         return [{'ok': False, 'error': 'resolution_failed'} for _ in requests]
     if not isinstance(data, dict) or not isinstance(data.get('results'), list):
@@ -685,6 +750,9 @@ def preview_bot_job_schedule(bot: str, job_id: str = '', schedule: str = '', tim
     Read-only: no schedule is created, no gateway is restarted, no delivery or audit write occurs,
     and no network/API call is made. Existing job fields are overlaid by non-empty arguments.
     """
+    if not isinstance(bot, str):
+        raise b.BridgeError('Bot name must be a string')
+    w.authorize(bot.strip().lower(), 'read')
     name, home = b._profile_home(bot)
     job_id = _validate_job_id(job_id)
     if type(occurrences) is not int or not 1 <= occurrences <= 20:
@@ -789,12 +857,16 @@ def preview_bot_job_schedule(bot: str, job_id: str = '', schedule: str = '', tim
         _add(blockers, _entry('timezone_invalid', 'timezone', 'Invalid IANA timezone'))
     timezone_name = timezone_zone.key if timezone_valid else (_clean(timezone_raw, 100) or 'UTC')
 
-    if after_dt is None:
-        anchor_utc = datetime.now(utc_timezone.utc).replace(microsecond=0)
-    elif after_dt.tzinfo is None:
-        anchor_utc = after_dt.replace(tzinfo=timezone_zone or utc_timezone.utc).astimezone(utc_timezone.utc)
-    else:
-        anchor_utc = after_dt.astimezone(utc_timezone.utc)
+    try:
+        if after_dt is None:
+            anchor_utc = datetime.now(utc_timezone.utc).replace(microsecond=0)
+        elif after_dt.tzinfo is None:
+            anchor_utc = after_dt.replace(tzinfo=timezone_zone or utc_timezone.utc).astimezone(utc_timezone.utc)
+        else:
+            anchor_utc = after_dt.astimezone(utc_timezone.utc)
+    except (OverflowError, ValueError, OSError):
+        raise b.BridgeError('after must be a valid ISO datetime') from None
+    anchor_timestamp = anchor_utc.timestamp()
 
     # Model route resolution.
     config = {}
@@ -878,6 +950,21 @@ def preview_bot_job_schedule(bot: str, job_id: str = '', schedule: str = '', tim
                 _add(blockers, _entry(
                     'model_policy_denied', 'model',
                     'Policy denies the inherited provider/model'))
+            model_verification = 'configured'
+            model_reason = (
+                'Model route is inherited from the profile configuration; provider capability '
+                'and authentication are not exercised by this read-only preflight.')
+        else:
+            model_verification = 'unverified'
+            model_reason = (
+                'No model route is configured in the profile and no job/argument pin was '
+                'provided; the effective model is unresolved.')
+            _add(warnings, _entry(
+                'model_route_unconfigured', 'model',
+                'No effective model route is configured for this job'))
+            _add(unverified, _entry(
+                'model_route_unconfigured', 'model',
+                'No effective model route is configured for this job'))
         model_block = {
             'requested': {'provider': '', 'model': ''},
             'effective': effective_route,
@@ -885,10 +972,8 @@ def preview_bot_job_schedule(bot: str, job_id: str = '', schedule: str = '', tim
             'policy_allowed': policy_allowed,
             'pin_uncertain': False,
             'model_pin_uncertain': False,
-            'verification': 'configured',
-            'reason': (
-                'Model route is inherited from the profile configuration; provider capability '
-                'and authentication are not exercised by this read-only preflight.'),
+            'verification': model_verification,
+            'reason': model_reason,
         }
     try:
         auth = b.wave5.profile_provider_auth(home)
@@ -1223,7 +1308,7 @@ def preview_bot_job_schedule(bot: str, job_id: str = '', schedule: str = '', tim
             })
             other_entries.append((index, other_id, other_name, other_tz))
 
-    results = _run_schedules(requests)
+    results = _run_schedules(requests, home=home)
     schedule_occurrences = []
     resolved_schedule = None
     schedule_invalid = False
@@ -1237,7 +1322,8 @@ def preview_bot_job_schedule(bot: str, job_id: str = '', schedule: str = '', tim
             material_unverified[0] = True
         else:
             resolved_schedule = proposed_result.get('resolved')
-            schedule_occurrences = _sanitize_occurrences(proposed_result.get('occurrences'), occurrences)
+            schedule_occurrences = _sanitize_occurrences(
+                proposed_result.get('occurrences'), occurrences, anchor_timestamp)
             if not schedule_occurrences:
                 _add(warnings, _entry(
                     'schedule_no_upcoming_occurrences', 'schedule',
@@ -1256,7 +1342,8 @@ def preview_bot_job_schedule(bot: str, job_id: str = '', schedule: str = '', tim
             other_result = results[index]
             if not isinstance(other_result, dict) or not other_result.get('ok'):
                 continue
-            other_occurrences = _sanitize_occurrences(other_result.get('occurrences'), occurrences)
+            other_occurrences = _sanitize_occurrences(
+                other_result.get('occurrences'), occurrences, anchor_timestamp)
             for proposed_occ in schedule_occurrences:
                 p_ts = proposed_occ['timestamp']
                 for other_occ in other_occurrences:

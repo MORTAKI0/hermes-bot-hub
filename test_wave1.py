@@ -342,6 +342,67 @@ class Wave1Tests(unittest.TestCase):
         with self.assertRaises(b.BridgeError):
             b.list_bot_jobs('alpha')
 
+    def test_jobs_raw_compatibility_and_untrusted_forms(self):
+        path = self.home / 'cron' / 'jobs.json'
+        self.assertEqual(w.jobs_raw(self.home), [])
+        path.write_text('')
+        self.assertEqual(w.jobs_raw(self.home), [])
+        path.write_text(json.dumps({'jobs': [{'id': 'one'}]}))
+        self.assertEqual(w.jobs_raw(self.home), [{'id': 'one'}])
+        path.write_text(json.dumps([{'id': 'list'}]))
+        self.assertEqual(w.jobs_raw(self.home), [{'id': 'list'}])
+        for raw in ('{"jobs": [ broken token=jobs-secret', json.dumps({'jobs': 'bad'}),
+                    json.dumps({'jobs': [123]}), 'null'):
+            with self.subTest(raw=raw[:30]):
+                path.write_text(raw)
+                with self.assertRaises(b.BridgeError) as caught:
+                    w.jobs_raw(self.home)
+                self.assertNotIn('jobs-secret', str(caught.exception))
+                self.assertIn('jobs', str(caught.exception).lower())
+                with self.assertRaises(b.BridgeError):
+                    b.list_bot_jobs('alpha')
+        path.write_text(json.dumps({'jobs': [{'id': 'ok'}]}))
+        external = self.root / 'external-jobs.json'
+        external.write_text(json.dumps({'jobs': [{'id': 'external'}]}))
+        path.unlink()
+        path.symlink_to(external)
+        with self.assertRaisesRegex(b.BridgeError, 'untrusted file'):
+            w.jobs_raw(self.home)
+        path.unlink()
+        path.symlink_to(self.root / 'dangling-jobs.json')
+        with self.assertRaisesRegex(b.BridgeError, 'untrusted file'):
+            w.jobs_raw(self.home)
+        path.unlink()
+        os.link(external, path)
+        with self.assertRaisesRegex(b.BridgeError, 'untrusted file'):
+            w.jobs_raw(self.home)
+        path.unlink()
+        path.write_text(json.dumps({'jobs': [{'id': 'x' * 200}]}))
+        with mock.patch.object(w, 'MAX_JOBS_FILE_BYTES', 32):
+            with self.assertRaisesRegex(b.BridgeError, 'too large'):
+                w.jobs_raw(self.home)
+
+    def test_ledger_bounded_limit_preserves_default_and_symlink_refusal(self):
+        self.assertEqual(w.ledger(self.home, 'executions.db', 'executions'), [])
+        path = self.home / 'cron' / 'executions.db'
+        db = sqlite3.connect(path)
+        try:
+            db.execute('CREATE TABLE executions (id TEXT)')
+            db.executemany('INSERT INTO executions VALUES (?)', [(str(i),) for i in range(5)])
+            db.commit()
+        finally:
+            db.close()
+        self.assertEqual(len(w.ledger(self.home, 'executions.db', 'executions')), 5)
+        self.assertEqual(w.ledger(self.home, 'executions.db', 'executions', max_rows=2),
+                         [{'id': '0'}, {'id': '1'}])
+        for bad in (0, -1, True, '1', 1.5):
+            with self.subTest(max_rows=bad), self.assertRaisesRegex(b.BridgeError, 'row limit'):
+                w.ledger(self.home, 'executions.db', 'executions', max_rows=bad)
+        path.unlink()
+        path.symlink_to(self.root / 'dangling-ledger.db')
+        with self.assertRaisesRegex(b.BridgeError, 'untrusted file'):
+            w.ledger(self.home, 'executions.db', 'executions')
+
     def test_rollback_respects_current_model_policy(self):
         b.set_bot_model('alpha', 'new', 'm1', dry_run=False)
         self.policy(allowed_models=['new/*'])
