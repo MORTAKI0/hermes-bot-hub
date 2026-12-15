@@ -1224,6 +1224,24 @@ def _native_remove_job(home, job_id):
     return bool(isinstance(result, dict) and result.get('removed'))
 
 
+def _schedule_matches(actual, expected):
+    if not isinstance(actual, dict) or not isinstance(expected, dict):
+        return False
+    if 'kind' in expected and actual.get('kind') != expected.get('kind'):
+        return False
+    if 'expr' in expected and actual.get('expr') != expected.get('expr'):
+        return False
+    if 'minutes' in expected and actual.get('minutes') != expected.get('minutes'):
+        return False
+    if 'run_at' in expected:
+        run_at = actual.get('run_at')
+        if not isinstance(run_at, str) or not run_at.strip():
+            return False
+    if 'display' in expected and actual.get('display') != expected.get('display'):
+        return False
+    return bool(actual)
+
+
 def _validate_native_job(job, expected):
     if not isinstance(job, dict):
         raise b.BridgeError('Native job creation returned an invalid job')
@@ -1249,6 +1267,10 @@ def _validate_native_job(job, expected):
         raise b.BridgeError('Native job did not preserve the destination')
     if job.get('enabled') is not expected.get('enabled'):
         raise b.BridgeError('Native job did not preserve the paused state')
+    if not _schedule_matches(job.get('schedule'), expected.get('resolved_schedule')):
+        raise b.BridgeError('Native job did not preserve the schedule')
+    if job.get('timezone') != expected.get('timezone'):
+        raise b.BridgeError('Native job did not preserve the timezone')
     for field in ('monitor_script', 'monitor_url', 'context_from', 'skills', 'skill',
                   'interpreter', 'base_url', 'workdir'):
         if job.get(field) not in (None, '', [], {}):
@@ -1330,8 +1352,13 @@ def _safe_public_value(value, limit=1000, depth=0):
         return '[TRUNCATED]'
     if isinstance(value, dict):
         items = list(value.items())[:500]
-        result = {_clean_safe(key, 100): _safe_public_value(val, limit, depth + 1)
-                  for key, val in items}
+        result = {}
+        for key, val in items:
+            clean_key = _clean_safe(key, 100)
+            if w._redact_mapping_key(key) or w._redact_mapping_key(clean_key):
+                result[clean_key] = '[REDACTED]'
+            else:
+                result[clean_key] = _safe_public_value(val, limit, depth + 1)
         if len(value) > 500:
             result['...'] = '[TRUNCATED]'
         return result
@@ -1518,6 +1545,8 @@ def create_collector_job(bot: str, name: str, schedule: str, collector: str, col
                 'name': name,
                 'deliver': deliver,
                 'enabled': not paused,
+                'timezone': ZoneInfo(timezone).key,
+                'resolved_schedule': resolved,
                 'provider': provider if (provider or model) else '',
                 'model': model if (provider or model) else '',
                 'existing_ids': existing_ids,

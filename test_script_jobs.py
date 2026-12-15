@@ -167,7 +167,8 @@ class ScriptJobsTests(unittest.TestCase):
             'id': 'job%04d' % (len(jobs) + 1),
             'name': kwargs.get('name'),
             'prompt': kwargs.get('prompt') or '',
-            'schedule': {'kind': 'cron', 'expr': kwargs.get('schedule')},
+            'schedule': {'kind': 'cron', 'expr': kwargs.get('schedule'),
+                         'display': kwargs.get('schedule')},
             'schedule_display': kwargs.get('schedule'),
             'timezone': kwargs.get('timezone'),
             'deliver': kwargs.get('deliver'),
@@ -1441,6 +1442,26 @@ class ScriptJobsTests(unittest.TestCase):
         self.assert_no_side_effects()
         self.assertEqual(self.snapshot(), before)
 
+    def test_get_collector_job_redacts_sensitive_schedule_mapping_keys(self):
+        self.policy(allowed_bots=['alpha'], allowed_tiers=['read'])
+        self.seed_jobs(dict(
+            id='job-schedule-secret', name='Schedule secret',
+            prompt='', schedule={
+                'kind': 'cron', 'expr': '0 9 * * *', 'display': '0 9 * * *',
+                'api_key': 'schedulekeysecret999',
+                'nested': {'password': 'nestedsecret999', 'safe': 'visible'},
+            },
+            timezone='UTC', deliver='local', script='', no_agent=True, enabled=True,
+        ))
+        summary = sj.get_collector_job('alpha', 'job-schedule-secret')
+        serialized = json.dumps(summary, ensure_ascii=True)
+        for secret in ('schedulekeysecret999', 'nestedsecret999'):
+            self.assertNotIn(secret, serialized)
+        self.assertEqual(summary['schedule']['api_key'], '[REDACTED]')
+        self.assertEqual(summary['schedule']['nested']['password'], '[REDACTED]')
+        self.assertEqual(summary['schedule']['nested']['safe'], 'visible')
+        self.assert_no_side_effects()
+
     def test_get_collector_job_trust_policy_denied_and_invalid_policy(self):
         # Symlinked or hardlinked scripts are not trusted as installed.
         self.policy(allowed_bots=['alpha', 'beta'], allowed_tiers=['read'])
@@ -1912,6 +1933,21 @@ class ScriptJobsTests(unittest.TestCase):
         failed = sj.create_collector_job(**base)
         self.assertFalse(failed['applied'])
         self.assertIn('unsupported execution fields', failed['error'])
+        self.assertEqual([row['id'] for row in self.read_jobs(self.home)], ['existing01'])
+        self.assertFalse((self.home / 'scripts').exists())
+
+        self.create_job_transform = lambda job, kwargs: job.update(
+            schedule={'kind': 'cron', 'expr': '0 6 * * *', 'display': '0 6 * * *'})
+        failed = sj.create_collector_job(**base)
+        self.assertFalse(failed['applied'])
+        self.assertIn('schedule', failed['error'])
+        self.assertEqual([row['id'] for row in self.read_jobs(self.home)], ['existing01'])
+        self.assertFalse((self.home / 'scripts').exists())
+
+        self.create_job_transform = lambda job, kwargs: job.update(timezone='America/New_York')
+        failed = sj.create_collector_job(**base)
+        self.assertFalse(failed['applied'])
+        self.assertIn('timezone', failed['error'])
         self.assertEqual([row['id'] for row in self.read_jobs(self.home)], ['existing01'])
         self.assertFalse((self.home / 'scripts').exists())
 
