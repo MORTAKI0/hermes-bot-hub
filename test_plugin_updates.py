@@ -1976,6 +1976,265 @@ class PluginUpdateTests(unittest.TestCase):
         self.assertEqual(on_disk['alpha-plugin']['source'], source_secret)
         self.assertIs(on_disk['alpha-plugin']['pinned'], True)
 
+    def test_redaction_covers_jwt_aws_private_keys_in_manifest_catalog_pin(self):
+        jwt = ('eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJqd3Qtc2VjcmV0LTMzMyJ9'
+               '.c2lnbmF0dXJlLXNlY3JldC00NDQ')
+        aws = 'AKIAIOSFODNN7EXAMPLE'
+        private = ('-----BEGIN PRIVATE KEY-----\n'
+                   'MIIEvQIBADANBgkqhkiG9w0BAQEFAASC-privkey-secret-555\n'
+                   '-----END PRIVATE KEY-----')
+        secrets = (jwt, aws, 'privkey-secret-555', 'source-query-secret',
+                   'manifest-query-secret', 'reason-private-secret')
+        self.seed_plugin('alpha-plugin', self.manifest(
+            description='Useful plugin ' + jwt + ' ' + aws + ' ' + private,
+            requires_hermes='>=1.0 ' + jwt,
+            update_url='https://example.test/' + jwt + '?token=manifest-query-secret',
+            config_schema={'api.key': {'type': 'string'}, jwt: {'type': 'string'}},
+            config_keys=['api.key'],
+        ))
+        self.write_sidecar({'alpha-plugin': self.row(
+            'alpha-plugin', pinned=True, revision=jwt,
+            source='https://example.test/' + aws + '?token=source-query-secret')})
+        self.write_catalog({'entries': [{
+            'name': 'alpha-plugin', 'version': '2.0.0', 'sha': 'a' * 40,
+            'requires_hermes': aws,
+        }]})
+        before = snapshot_tree(self.root)
+        listed = b.list_bot_plugins('alpha')
+        preview = b.preview_plugin_update('alpha', 'alpha-plugin')
+        dry = pu.set_plugin_update_pin(
+            'alpha', 'alpha-plugin', pinned=False, reason=private, dry_run=True)
+        applied = b.set_plugin_update_pin(
+            'alpha', 'alpha-plugin', pinned=False,
+            reason='reason ' + jwt + ' ' + aws + ' token=reason-private-secret',
+            dry_run=False)
+        for label, value in (('list', listed), ('preview', preview),
+                             ('dry', dry), ('apply', applied)):
+            with self.subTest(label=label):
+                text = json.dumps(value, ensure_ascii=False)
+                for secret in secrets:
+                    self.assertNotIn(secret, text)
+        self.assertEqual(listed['plugins'][0]['pin']['revision'], '[REDACTED]')
+        self.assertNotIn(jwt, json.dumps(listed['plugins'][0]['config_schema_types']))
+        self.assertEqual(preview['pin']['revision'], '[REDACTED]')
+        self.assertEqual(preview['pending_grants'], [])
+        self.assertEqual(dry['current_revision'], '[REDACTED]')
+        self.assertEqual(dry['pin_revision'], '[REDACTED]')
+        self.assertEqual(applied['current_revision'], '[REDACTED]')
+        self.assertIsNone(applied['pin_revision'])
+        audit_text = (b.BASE / 'audit.jsonl').read_text()
+        for secret in secrets:
+            self.assertNotIn(secret, audit_text)
+        # Pin writes preserve raw tracked fields on disk; only the flag changes.
+        on_disk = json.loads(
+            (self.home / 'plugins' / '.install-metadata.json').read_text())
+        self.assertEqual(on_disk['alpha-plugin']['revision'], jwt)
+        self.assertEqual(on_disk['alpha-plugin']['source'],
+                         'https://example.test/' + aws + '?token=source-query-secret')
+        self.assertIs(on_disk['alpha-plugin']['pinned'], False)
+        self.assertEqual(
+            (self.home / 'plugins' / 'alpha-plugin' / 'plugin.json').read_bytes(),
+            before[next(k for k in before if k.endswith('plugin.json'))][2])
+        self.assertFalse((self.home / '.bridge.lock').is_symlink())
+
+    def test_candidate_redaction_covers_secret_markers_and_valid_unicode(self):
+        self.seed_plugin('alpha-plugin', {'requires_hermes': ''})
+        self.write_sidecar({'alpha-plugin': self.row('alpha-plugin')})
+        jwt = ('eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJjYW5kaWRhdGUtc2VjcmV0LTMzMyJ9'
+               '.c2lnbmF0dXJlLXNlY3JldC00NDQ')
+        aws = 'AKIAIOSFODNN7EXAMPLE'
+        private = ('-----BEGIN OPENSSH PRIVATE KEY----- '
+                   'b3BlbnNzaC1rZXktc2VjcmV0-666 '
+                   '-----END OPENSSH PRIVATE KEY-----')
+        candidate = {
+            'version': '2.0.0',
+            'capabilities': ['llm.session_fork'],
+            'requires_hermes': aws,
+            'description': 'Supported Café 插件 ' + jwt + ' ' + aws + ' ' + private,
+            'update_url': 'https://example.test/' + jwt + '?token=candidate-query-777',
+            'config_schema_keys': ['new.key', jwt],
+            'config_keys': ['new.plain', 'api.key'],
+            'requires_env': ['API_KEY', aws],
+            'provides_tools': ['plain_tool', jwt],
+        }
+        before = snapshot_tree(self.root)
+        result = b.preview_plugin_update('alpha', 'alpha-plugin', candidate)
+        self.assertEqual(snapshot_tree(self.root), before)
+        self.assertFalse((b.BASE / 'audit.jsonl').exists())
+        text = json.dumps(result, ensure_ascii=False)
+        for secret in (jwt, aws, 'openssh-private-secret', 'openssh-key-secret-666',
+                       'candidate-query-777'):
+            self.assertNotIn(secret, text)
+        self.assertEqual(result['requires_hermes'], '[REDACTED]')
+        self.assertEqual(result['available']['requires_hermes'], '[REDACTED]')
+        self.assertIn('new.key', result['config_impact']['config_schema_keys_added'])
+        self.assertIn('[REDACTED]', result['config_impact']['config_schema_keys_added'])
+        self.assertIs(result['permission_expansion'], True)
+        self.assertIs(result['applied'], False)
+
+        valid = b.preview_plugin_update('alpha', 'alpha-plugin', {
+            'version': '2.0.0', 'description': 'Café 插件 说明',
+            'requires_hermes': '>=1.0.0,<2.0.0'})
+        self.assertEqual(valid['available_version'], '2.0.0')
+        self.assertEqual(valid['requires_hermes'], '>=1.0.0,<2.0.0')
+        self.assertEqual(snapshot_tree(self.root), before)
+        self.assertFalse((b.BASE / 'audit.jsonl').exists())
+
+    def test_untrusted_world_writable_modes_fail_closed(self):
+        child = self.seed_plugin('alpha-plugin', {'requires_hermes': ''},
+                                 mcp_servers={'srv': {'command': 'x'}})
+        sidecar_path = self.plugins_dir() / '.install-metadata.json'
+        sidecar = self.write_sidecar({'alpha-plugin': self.row('alpha-plugin')})
+        cache = self.write_catalog({'entries': []})
+        cache_dir = cache.parent
+        plugins_dir = self.plugins_dir()
+        original_modes = {path: stat.S_IMODE(path.stat().st_mode)
+                          for path in (sidecar_path, child / 'plugin.json',
+                                       child / 'mcp.json', cache, cache_dir,
+                                       child, plugins_dir)}
+        before_files = snapshot_tree(self.root)
+        self.assertFalse((b.BASE / 'audit.jsonl').exists())
+
+        def expect_refused(paths, mode, message, operations):
+            for path in paths:
+                os.chmod(path, mode)
+            try:
+                for operation in operations:
+                    with self.subTest(paths=[str(p) for p in paths],
+                                      mode=oct(mode), operation=operation):
+                        with self.assertRaisesRegex(b.BridgeError, message):
+                            operation()
+            finally:
+                for path in paths:
+                    os.chmod(path, original_modes[path])
+
+        expect_refused(
+            [sidecar_path], 0o666, 'Refusing untrusted plugin install metadata',
+            (lambda: pu.list_bot_plugins('alpha'),
+             lambda: pu.preview_plugin_update('alpha', 'alpha-plugin'),
+             lambda: pu.set_plugin_update_pin('alpha', 'alpha-plugin', pinned=True, dry_run=True),
+             lambda: pu.set_plugin_update_pin('alpha', 'alpha-plugin', pinned=True, dry_run=False)))
+        expect_refused(
+            [child / 'plugin.json'], 0o666, 'Refusing untrusted plugin manifest',
+            (lambda: pu.list_bot_plugins('alpha'),
+             lambda: pu.preview_plugin_update('alpha', 'alpha-plugin'),
+             lambda: pu.set_plugin_update_pin('alpha', 'alpha-plugin', pinned=True, dry_run=False)))
+        expect_refused(
+            [child / 'mcp.json'], 0o666, 'Refusing untrusted plugin MCP manifest',
+            (lambda: pu.list_bot_plugins('alpha'),
+             lambda: pu.preview_plugin_update('alpha', 'alpha-plugin')))
+        expect_refused(
+            [cache], 0o666, 'Refusing untrusted plugin catalog cache',
+            (lambda: pu.list_bot_plugins('alpha'),
+             lambda: pu.preview_plugin_update('alpha', 'alpha-plugin')))
+        expect_refused(
+            [cache_dir], 0o777, 'Refusing untrusted plugin catalog cache',
+            (lambda: pu.list_bot_plugins('alpha'),
+             lambda: pu.preview_plugin_update('alpha', 'alpha-plugin')))
+        expect_refused(
+            [plugins_dir], 0o777, 'Refusing untrusted plugin directory',
+            (lambda: pu.list_bot_plugins('alpha'),
+             lambda: pu.preview_plugin_update('alpha', 'alpha-plugin'),
+             lambda: pu.set_plugin_update_pin('alpha', 'alpha-plugin', pinned=True, dry_run=False)))
+
+        os.chmod(child, 0o777)
+        try:
+            listed = pu.list_bot_plugins('alpha')
+            self.assertEqual(listed['plugins'], [])
+            self.assertIn('skipped_untrusted_plugin_dir', listed['warnings'])
+            with self.assertRaisesRegex(
+                    b.BridgeError, 'Refusing untrusted plugin directory'):
+                pu.preview_plugin_update('alpha', 'alpha-plugin')
+            with self.assertRaisesRegex(
+                    b.BridgeError, 'Refusing untrusted plugin directory'):
+                pu.set_plugin_update_pin('alpha', 'alpha-plugin', pinned=True, dry_run=False)
+        finally:
+            os.chmod(child, original_modes[child])
+        home_mode = stat.S_IMODE(self.home.stat().st_mode)
+        os.chmod(self.home, 0o777)
+        try:
+            for operation in (
+                    lambda: pu.list_bot_plugins('alpha'),
+                    lambda: pu.preview_plugin_update('alpha', 'alpha-plugin'),
+                    lambda: pu.set_plugin_update_pin(
+                        'alpha', 'alpha-plugin', pinned=True, dry_run=False)):
+                with self.assertRaisesRegex(
+                        b.BridgeError, 'Refusing untrusted profile directory'):
+                    operation()
+        finally:
+            os.chmod(self.home, home_mode)
+        self.assertEqual(sidecar_path.read_bytes(), sidecar)
+        self.assertEqual(snapshot_tree(self.root), before_files)
+        self.assertFalse((b.BASE / 'audit.jsonl').exists())
+        self.assertFalse((self.home / '.bridge.lock').exists())
+
+    def test_control_unicode_and_deep_json_fail_closed_or_sanitize(self):
+        child = self.seed_plugin('alpha-plugin', self.manifest(
+            name='alpha-plugin', description='Café 插件',
+            requires_hermes='>=1.0 \u202e', update_url='https://example.test/a\u0085'))
+        self.write_sidecar({'alpha-plugin': self.row('alpha-plugin', revision='rev\u202e1')})
+        listed = b.list_bot_plugins('alpha')
+        plugin = listed['plugins'][0]
+        self.assertEqual(plugin['description'], 'Café 插件')
+        self.assertEqual(plugin['requires_hermes'], '')
+        self.assertEqual(plugin['update_url'], '[REDACTED]')
+        self.assertEqual(plugin['name'], 'alpha-plugin')
+        control = 'ok\x00bad\u202e'
+        self.seed_plugin('control-plugin', {'name': 'control-plugin',
+                                           'description': control})
+        rows = {row['key']: row for row in b.list_bot_plugins('alpha')['plugins']}
+        self.assertEqual(rows['control-plugin']['description'], '')
+        self.assertNotIn('\x00', json.dumps(rows, ensure_ascii=False))
+
+        before = snapshot_tree(self.root)
+        for field, value, message in (
+                ('description', 'ok\u202e', 'Invalid candidate description'),
+                ('description', 'ok\u0085', 'Invalid candidate description'),
+                ('requires_hermes', 'ok\x85', 'Invalid candidate requires_hermes'),
+                ('version', '1.0\u202e', 'Invalid candidate version')):
+            with self.subTest(field=field):
+                with self.assertRaisesRegex(b.BridgeError, message):
+                    pu.preview_plugin_update(
+                        'alpha', 'alpha-plugin', {field: value})
+        for overrides in ({'reason': 'pin\u202e'},
+                          {'expected_revision': 'rev\u0085'}):
+            with self.subTest(overrides=overrides):
+                with self.assertRaises(b.BridgeError):
+                    pu.set_plugin_update_pin(
+                        'alpha', 'alpha-plugin', pinned=True, dry_run=True, **overrides)
+        self.assertEqual(snapshot_tree(self.root), before)
+        self.assertFalse((b.BASE / 'audit.jsonl').exists())
+
+        deep = '[' * 1500 + ']' * 1500
+        sidecar_path = self.plugins_dir() / '.install-metadata.json'
+        original = sidecar_path.read_text()
+        sidecar_path.write_text('{"alpha-plugin": {"nested": ' + deep + '}}')
+        with self.assertRaisesRegex(b.BridgeError, 'Invalid plugin install metadata'):
+            pu.list_bot_plugins('alpha')
+        sidecar_path.write_text(original)
+
+        manifest_path = child / 'plugin.json'
+        original_manifest = manifest_path.read_text()
+        manifest_path.write_text('{"name": "alpha-plugin", "nested": ' + deep + '}')
+        with self.assertRaisesRegex(b.BridgeError, 'Invalid plugin manifest'):
+            pu.list_bot_plugins('alpha')
+        manifest_path.write_text(original_manifest)
+
+        cache = self.write_catalog(None, raw='{' + '"entries": ' + deep + '}')
+        with self.assertRaisesRegex(b.BridgeError, 'Invalid plugin catalog cache'):
+            pu.preview_plugin_update('alpha', 'alpha-plugin')
+        cache.unlink()
+        # Deep nested candidate values are rejected by the size/recursion guard.
+        nested = []
+        current = nested
+        for _ in range(1500):
+            nxt = []
+            current.append(nxt)
+            current = nxt
+        with self.assertRaisesRegex(b.BridgeError, 'Invalid candidate metadata'):
+            pu.preview_plugin_update(
+                'alpha', 'alpha-plugin', {'mcp_servers': {'srv': nested}})
+
     # ------------------------------------------------------------------ MCP catalog
     def test_mcp_catalog_plugin_tools_schemas_and_tiers(self):
         tools = {tool.name: tool for tool in self.call(b.mcp.list_tools())}

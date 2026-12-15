@@ -11,6 +11,7 @@ import json
 import os
 import re
 import stat
+import unicodedata
 from urllib.parse import urlsplit
 
 import wave1 as w
@@ -81,6 +82,19 @@ CANDIDATE_KEYS = frozenset({
 TRACKED_ROW_KEYS = ('revision', 'source')
 
 
+_FORBIDDEN_CATEGORIES = frozenset({'Cc', 'Cf', 'Cs', 'Zl', 'Zp'})
+
+_PRIVATE_KEY_RE = re.compile(
+    r'-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|\Z)',
+    re.S | re.I)
+_JWT_RE = re.compile(
+    r'eyJ[A-Za-z0-9_-]{2,}\.[A-Za-z0-9_-]{2,}\.[A-Za-z0-9_-]*')
+_AWS_ACCESS_KEY_RE = re.compile(
+    r'(?<![A-Za-z0-9])(?:AKIA|ASIA|AGPA|AIDA|AROA|AIPA|ANPA|ANVA|ASCA)[A-Z0-9]{16}(?![A-Za-z0-9])')
+_GITHUB_TOKEN_RE = re.compile(r'\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{16,}\b')
+_SLACK_TOKEN_RE = re.compile(r'\b(?:xox[baprs]|xapp)-[A-Za-z0-9-]+\b')
+
+
 def _has_bad_chars(value, *, allow_whitespace=False):
     for ch in value:
         code = ord(ch)
@@ -89,12 +103,26 @@ def _has_bad_chars(value, *, allow_whitespace=False):
         if code < 32:
             if not allow_whitespace or ch not in '\t\n\r':
                 return True
+            continue
+        if unicodedata.category(ch) in _FORBIDDEN_CATEGORIES:
+            return True
     return False
 
 
 def _valid_text(value, max_len):
     return (isinstance(value, str) and 0 < len(value) <= max_len
             and not _has_bad_chars(value, allow_whitespace=True))
+
+
+def _redact_text(value):
+    if not isinstance(value, str):
+        return ''
+    value = _PRIVATE_KEY_RE.sub('[REDACTED]', value)
+    value = _JWT_RE.sub('[REDACTED]', value)
+    value = _AWS_ACCESS_KEY_RE.sub('[REDACTED]', value)
+    value = _GITHUB_TOKEN_RE.sub('[REDACTED]', value)
+    value = _SLACK_TOKEN_RE.sub('[REDACTED]', value)
+    return w.redact(value)
 
 
 def _redacted_text(value, max_len=MAX_TEXT):
@@ -104,9 +132,45 @@ def _redacted_text(value, max_len=MAX_TEXT):
         value.encode('utf-8')
     except UnicodeEncodeError:
         return ''
+    if _has_bad_chars(value, allow_whitespace=True):
+        return ''
     value = ' '.join(value.split())
-    value = w.redact(value)
+    value = _redact_text(value)
     return value[:max_len]
+
+
+def _safe_result(value):
+    if isinstance(value, str):
+        return _redact_text(value)
+    if isinstance(value, list):
+        return [_safe_result(item) for item in value]
+    if isinstance(value, dict):
+        return {(_redact_text(key) if isinstance(key, str) else key): _safe_result(item)
+                for key, item in value.items()}
+    return value
+
+
+def _require_profile_dir(home):
+    try:
+        info = os.lstat(home)
+    except OSError:
+        raise b.BridgeError('Refusing untrusted profile directory') from None
+    if (not stat.S_ISDIR(info.st_mode) or stat.S_ISLNK(info.st_mode)
+            or info.st_uid != os.getuid()
+            or stat.S_IMODE(info.st_mode) & 0o002):
+        raise b.BridgeError('Refusing untrusted profile directory')
+
+
+def _require_pinned_dir(handle, label):
+    if handle is None:
+        return
+    try:
+        info = os.fstat(int(handle.name))
+    except (OSError, ValueError, TypeError):
+        raise b.BridgeError(f'Refusing untrusted {label}') from None
+    if (not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid()
+            or stat.S_IMODE(info.st_mode) & 0o002):
+        raise b.BridgeError(f'Refusing untrusted {label}')
 
 
 def _authorize_bot(bot, tier):
@@ -138,6 +202,8 @@ def _version_safe(value):
     if isinstance(value, (int, float)):
         value = str(value)
     if not isinstance(value, str):
+        return ''
+    if _has_bad_chars(value):
         return ''
     value = value.strip()
     return value if VERSION_RE.fullmatch(value) else ''
@@ -209,8 +275,9 @@ def _update_available(current_version, current_revision, available_version, avai
 def _scrub_url(value, max_len=512):
     if not isinstance(value, str) or not value:
         return ''
+    raw_value = value
     value = value.strip()
-    if len(value) > 2048 or _has_bad_chars(value):
+    if len(raw_value) > 2048 or _has_bad_chars(raw_value):
         return '[REDACTED]'
     subdir = ''
     base = value
@@ -244,9 +311,9 @@ def _scrub_url(value, max_len=512):
                 return '[REDACTED]'
     except (ValueError, TypeError):
         return '[REDACTED]'
-    scrubbed = w.redact(scrubbed)
+    scrubbed = _redact_text(scrubbed)
     if subdir:
-        scrubbed += '#' + w.redact(subdir)
+        scrubbed += '#' + _redact_text(subdir)
     return scrubbed[:max_len]
 
 
@@ -264,9 +331,9 @@ def _repo_key(value):
     else:
         try:
             parts = urlsplit(text) if '://' in text else None
-        except ValueError:
-            parts = None
-        host, path = ((parts.hostname or ''), parts.path) if parts else ('', text)
+            host, path = ((parts.hostname or ''), parts.path) if parts else ('', text)
+        except (ValueError, TypeError):
+            host, path = '', text
     host = host.lower().removeprefix('www.')
     path = path.strip('/').removesuffix('.git').rstrip('/').lower()
     return f'{host}/{path}' if host else path
@@ -286,7 +353,7 @@ def _strict_json(text, label):
 
     try:
         return json.loads(text, object_pairs_hook=pairs, parse_constant=reject_constant)
-    except (ValueError, TypeError):
+    except (ValueError, TypeError, RecursionError, OverflowError):
         raise b.BridgeError(f'Invalid {label}') from None
 
 
@@ -303,7 +370,7 @@ def _read_trusted_bytes(parent, filename, max_bytes, label):
     try:
         info = os.fstat(fd)
         if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
-                or info.st_nlink != 1):
+                or info.st_nlink != 1 or stat.S_IMODE(info.st_mode) & 0o002):
             raise b.BridgeError(f'Refusing untrusted {label}')
         if info.st_size > max_bytes:
             raise b.BridgeError(f'{label} is too large')
@@ -340,14 +407,16 @@ def _list_from_names(value):
     for item in value[:MAX_LIST_ITEMS]:
         if isinstance(item, str):
             stripped = item.strip()
-            if stripped and NAME_RE.fullmatch(stripped) and stripped not in out:
-                out.append(w.redact(stripped)[:128])
+            if (stripped and not _has_bad_chars(item)
+                    and NAME_RE.fullmatch(stripped) and stripped not in out):
+                out.append(_redact_text(stripped)[:128])
         elif isinstance(item, dict):
             name = item.get('name')
             if isinstance(name, str):
                 stripped = name.strip()
-                if stripped and NAME_RE.fullmatch(stripped) and stripped not in out:
-                    out.append(w.redact(stripped)[:128])
+                if (stripped and not _has_bad_chars(name)
+                        and NAME_RE.fullmatch(stripped) and stripped not in out):
+                    out.append(_redact_text(stripped)[:128])
     return out[:MAX_LIST_ITEMS]
 
 
@@ -359,11 +428,11 @@ def _parse_env_names(value):
         name = item
         if isinstance(item, dict):
             name = item.get('name')
-        if not isinstance(name, str):
+        if not isinstance(name, str) or _has_bad_chars(name):
             continue
         name = name.strip()
         if ENV_NAME_RE.fullmatch(name) and name not in out:
-            out.append(name)
+            out.append(_redact_text(name))
     return out[:MAX_LIST_ITEMS]
 
 
@@ -372,12 +441,12 @@ def _parse_config_keys(value):
         return []
     out = []
     for item in value[:MAX_LIST_ITEMS]:
-        if not isinstance(item, str):
+        if not isinstance(item, str) or _has_bad_chars(item):
             continue
         item = item.strip()
         if (CONFIG_KEY_RE.fullmatch(item) and '..' not in item
                 and '.' in item and item not in out):
-            out.append(item[:128])
+            out.append(_redact_text(item)[:128])
     return out[:MAX_LIST_ITEMS]
 
 
@@ -392,7 +461,8 @@ def _parse_config_schema(value):
         if not isinstance(spec, dict):
             continue
         raw_type = spec.get('type')
-        if isinstance(raw_type, str) and re.fullmatch(r'[A-Za-z0-9_]{1,32}', raw_type.strip()):
+        if (isinstance(raw_type, str) and not _has_bad_chars(raw_type)
+                and re.fullmatch(r'[A-Za-z0-9_]{1,32}', raw_type.strip())):
             schema_type = raw_type.strip().lower()
         else:
             schema_type = 'unknown'
@@ -403,21 +473,24 @@ def _parse_config_schema(value):
 
 def _parse_manifest(data, fallback_name):
     raw_name = data.get('name')
-    if isinstance(raw_name, str) and PLUGIN_NAME_RE.fullmatch(raw_name.strip()):
-        name = w.redact(raw_name.strip())[:128]
+    if (isinstance(raw_name, str) and not _has_bad_chars(raw_name)
+            and PLUGIN_NAME_RE.fullmatch(raw_name.strip())):
+        name = _redact_text(raw_name.strip())[:128]
     else:
         name = fallback_name if PLUGIN_NAME_RE.fullmatch(fallback_name) else 'plugin'
     version = _version_safe(data.get('version'))
     description = _redacted_text(data.get('description'), MAX_TEXT)
     raw_kind = data.get('kind', 'standalone')
-    kind = raw_kind.strip().lower() if isinstance(raw_kind, str) else 'standalone'
+    kind = (raw_kind.strip().lower()
+            if isinstance(raw_kind, str) and not _has_bad_chars(raw_kind)
+            else 'standalone')
     if kind not in VALID_KINDS:
         kind = 'standalone'
     declared = []
     raw_caps = data.get('capabilities')
     if isinstance(raw_caps, list):
         for item in raw_caps[:MAX_LIST_ITEMS]:
-            if not isinstance(item, str):
+            if not isinstance(item, str) or _has_bad_chars(item):
                 continue
             cap = item.strip()
             if cap in CAPABILITY_REGISTRY and cap not in declared:
@@ -430,13 +503,15 @@ def _parse_manifest(data, fallback_name):
     raw_requires_hermes = data.get('requires_hermes')
     if isinstance(raw_requires_hermes, str):
         spec = raw_requires_hermes.strip()
-        requires_hermes = (w.redact(spec)[:128] if spec and not _has_bad_chars(spec) and len(spec) <= 128 else '')
+        requires_hermes = (_redact_text(spec)[:128]
+                           if spec and len(raw_requires_hermes) <= 128
+                           and not _has_bad_chars(raw_requires_hermes) else '')
     else:
         requires_hermes = ''
     raw_update_url = data.get('update_url')
     if isinstance(raw_update_url, str) and raw_update_url.strip():
         claimed_update_url_raw = raw_update_url.strip()
-        if len(claimed_update_url_raw) <= 2048 and not _has_bad_chars(claimed_update_url_raw):
+        if len(raw_update_url) <= 2048 and not _has_bad_chars(raw_update_url):
             update_url = _scrub_url(claimed_update_url_raw)
         else:
             update_url = '[REDACTED]'
@@ -479,7 +554,7 @@ def _read_manifest(parent, fallback_name):
     else:
         try:
             data = w.parse_config(text)
-        except (b.BridgeError, ValueError, OSError, TypeError):
+        except (b.BridgeError, ValueError, OSError, TypeError, RecursionError):
             raise b.BridgeError('Invalid plugin manifest') from None
     if not isinstance(data, dict):
         raise b.BridgeError('Invalid plugin manifest')
@@ -500,7 +575,7 @@ def _read_mcp_servers(parent):
     for key in servers:
         if (isinstance(key, str) and 0 < len(key) <= 128 and NAME_RE.fullmatch(key)
                 and key not in out):
-            out.append(w.redact(key)[:128])
+            out.append(_redact_text(key)[:128])
             if len(out) >= MAX_LIST_ITEMS:
                 break
     return out
@@ -539,6 +614,7 @@ def _read_catalog_cache(home, warnings):
     with wave6.directory(home, 'cache') as cache_dir:
         if cache_dir is None:
             return False, [], []
+        _require_pinned_dir(cache_dir, 'plugin catalog cache')
         raw = _read_trusted_bytes(cache_dir, 'plugin-catalog.json', MAX_CATALOG_BYTES, 'plugin catalog cache')
         if raw is None:
             return False, [], []
@@ -560,6 +636,8 @@ def _read_catalog_cache(home, warnings):
         name = raw_entry.get('name')
         if not isinstance(name, str):
             continue
+        if _has_bad_chars(name):
+            continue
         name = name.strip()
         if not PLUGIN_NAME_RE.fullmatch(name):
             continue
@@ -571,12 +649,13 @@ def _read_catalog_cache(home, warnings):
         raw_req = raw_entry.get('requires_hermes')
         if isinstance(raw_req, str):
             spec = raw_req.strip()
-            requires_hermes = (w.redact(spec)[:128]
-                               if spec and len(spec) <= 128 and not _has_bad_chars(spec) else '')
+            requires_hermes = (_redact_text(spec)[:128]
+                               if spec and len(raw_req) <= 128
+                               and not _has_bad_chars(raw_req) else '')
         else:
             requires_hermes = ''
         entries.append({
-            'name': w.redact(name)[:128],
+            'name': _redact_text(name)[:128],
             'repo': repo,
             'sha': sha,
             'version': version,
@@ -706,7 +785,7 @@ def _pin_summary(row, dirname):
     pinned = row.get('pinned') is True
     raw_revision = row.get('revision')
     if isinstance(raw_revision, str) and len(raw_revision) <= 256 and not _has_bad_chars(raw_revision):
-        revision = w.redact(raw_revision.strip())[:256]
+        revision = _redact_text(raw_revision.strip())[:256]
     else:
         revision = ''
     raw_source = row.get('source')
@@ -780,6 +859,9 @@ def _scan_plugin_dirs(plugins_dir, warnings):
         if info.st_uid != os.getuid():
             warnings.append('skipped_foreign_plugin_dir')
             continue
+        if stat.S_IMODE(info.st_mode) & 0o002:
+            warnings.append('skipped_untrusted_plugin_dir')
+            continue
         found.append(entry_name)
     return found
 
@@ -798,11 +880,13 @@ def _locate_plugin(plugins_dir, plugin):
             if stat.S_ISLNK(info.st_mode):
                 raise b.BridgeError('Refusing untrusted plugin directory')
             if stat.S_ISDIR(info.st_mode):
-                if info.st_uid != os.getuid():
+                if (info.st_uid != os.getuid()
+                        or stat.S_IMODE(info.st_mode) & 0o002):
                     raise b.BridgeError('Refusing untrusted plugin directory')
                 direct = plugin
     if direct is not None:
         with wave6.directory(int(plugins_dir.name), direct) as child:
+            _require_pinned_dir(child, 'plugin directory')
             plugin_info = _read_plugin_info(child, direct)
         if plugin_info is not None:
             return direct, plugin_info
@@ -830,12 +914,14 @@ def _locate_plugin(plugins_dir, plugin):
             continue
         if not stat.S_ISDIR(info.st_mode):
             continue
-        if info.st_uid != os.getuid():
+        if (info.st_uid != os.getuid()
+                or stat.S_IMODE(info.st_mode) & 0o002):
             if entry_name == plugin:
                 raise b.BridgeError('Refusing untrusted plugin directory')
             continue
         checked += 1
         with wave6.directory(int(plugins_dir.name), entry_name) as child:
+            _require_pinned_dir(child, 'plugin directory')
             plugin_info = _read_plugin_info(child, entry_name)
         if plugin_info is None:
             continue
@@ -901,10 +987,11 @@ def _capability_descriptions(caps):
             for cap in CAPABILITY_ORDER if cap in caps}
 
 
-def list_bot_plugins(bot: str) -> dict:
+def _list_bot_plugins_impl(bot: str) -> dict:
     """List installed profile plugins, pins, permissions, and local cached availability."""
     name = _authorize_bot(bot, 'read')
     profile_name, home = b._profile_home(name)
+    _require_profile_dir(home)
     observed_at = w.now()
     warnings = []
     with wave6.directory(home, 'plugins') as plugins_dir:
@@ -919,6 +1006,7 @@ def list_bot_plugins(bot: str) -> dict:
                 'warnings': warnings,
                 'observed_at': observed_at,
             }
+        _require_pinned_dir(plugins_dir, 'plugin directory')
         config = wave6.load_config(home)
         rows, _sidecar_raw = _read_sidecar(plugins_dir)
         catalog_present, catalog_entries, catalog_warnings = _read_catalog_cache(home, warnings)
@@ -927,6 +1015,7 @@ def list_bot_plugins(bot: str) -> dict:
         plugins = []
         for dirname in dirnames:
             with wave6.directory(int(plugins_dir.name), dirname) as child:
+                _require_pinned_dir(child, 'plugin directory')
                 info = _read_plugin_info(child, dirname)
             if info is None:
                 warnings.append('skipped_dir_without_manifest')
@@ -1026,7 +1115,7 @@ def _validate_candidate(candidate):
             raise b.BridgeError('candidate contains an unsupported field')
     try:
         serialized = json.dumps(candidate, ensure_ascii=False)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, RecursionError, OverflowError):
         raise b.BridgeError('Invalid candidate metadata') from None
     if len(serialized) > 65536:
         raise b.BridgeError('Candidate metadata is too large')
@@ -1207,12 +1296,13 @@ def _candidate_effective(cand, installed, available):
     }
 
 
-def preview_plugin_update(bot: str, plugin: str, candidate: dict | None = None) -> dict:
+def _preview_plugin_update_impl(bot: str, plugin: str, candidate: dict | None = None) -> dict:
     """Preview plugin update impact read-only; never applies, downloads, reloads, or writes."""
     name = _authorize_bot(bot, 'read')
     plugin = _validate_plugin_id(plugin)
     cand = _validate_candidate(candidate)
     profile_name, home = b._profile_home(name)
+    _require_profile_dir(home)
     observed_at = w.now()
     warnings = []
     with wave6.directory(home, 'plugins') as plugins_dir:
@@ -1232,6 +1322,7 @@ def preview_plugin_update(bot: str, plugin: str, candidate: dict | None = None) 
                 'warnings': warnings,
                 'observed_at': observed_at,
             }
+        _require_pinned_dir(plugins_dir, 'plugin directory')
         located = _locate_plugin(plugins_dir, plugin)
         if located is None:
             return {
@@ -1459,12 +1550,13 @@ def _planned_sidecar(rows, key, pinned):
     return new_rows, text, hashlib.sha256(text.encode('utf-8')).hexdigest()
 
 
-def set_plugin_update_pin(bot: str, plugin: str, pinned: bool = True, reason: str = '',
-                         expected_revision: str = '', dry_run: bool = True) -> dict:
+def _set_plugin_update_pin_impl(bot: str, plugin: str, pinned: bool = True, reason: str = '',
+                               expected_revision: str = '', dry_run: bool = True) -> dict:
     """Preview or explicitly apply a pin toggle for an existing tracked plugin record."""
     name = _authorize_bot(bot, 'operate')
     plugin = _validate_pin_inputs(plugin, pinned, reason, expected_revision, dry_run)
     profile_name, home = b._profile_home(name)
+    _require_profile_dir(home)
     observed_at = w.now()
 
     def not_found():
@@ -1602,6 +1694,7 @@ def set_plugin_update_pin(bot: str, plugin: str, pinned: bool = True, reason: st
         with wave6.directory(home, 'plugins') as plugins_dir:
             if plugins_dir is None:
                 return not_found()
+            _require_pinned_dir(plugins_dir, 'plugin directory')
             located = _locate_plugin(plugins_dir, plugin)
             if located is None:
                 return not_found()
@@ -1675,6 +1768,7 @@ def set_plugin_update_pin(bot: str, plugin: str, pinned: bool = True, reason: st
     with wave6.directory(home, 'plugins') as plugins_dir:
         if plugins_dir is None:
             return not_found()
+        _require_pinned_dir(plugins_dir, 'plugin directory')
         located = _locate_plugin(plugins_dir, plugin)
         if located is None:
             return not_found()
@@ -1697,6 +1791,7 @@ def set_plugin_update_pin(bot: str, plugin: str, pinned: bool = True, reason: st
         with wave6.directory(home, 'plugins') as plugins_dir:
             if plugins_dir is None:
                 return not_found()
+            _require_pinned_dir(plugins_dir, 'plugin directory')
             located = _locate_plugin(plugins_dir, plugin)
             if located is None:
                 return not_found()
@@ -1783,3 +1878,20 @@ def set_plugin_update_pin(bot: str, plugin: str, pinned: bool = True, reason: st
         'warnings': [],
         'observed_at': observed_at,
     }
+
+
+def list_bot_plugins(bot: str) -> dict:
+    """List installed profile plugins with redacted metadata and pin state."""
+    return _safe_result(_list_bot_plugins_impl(bot))
+
+
+def preview_plugin_update(bot: str, plugin: str, candidate: dict | None = None) -> dict:
+    """Preview plugin update impact without writing, downloading, or reloading."""
+    return _safe_result(_preview_plugin_update_impl(bot, plugin, candidate))
+
+
+def set_plugin_update_pin(bot: str, plugin: str, pinned: bool = True, reason: str = '',
+                          expected_revision: str = '', dry_run: bool = True) -> dict:
+    """Preview or explicitly apply a pin toggle for an existing tracked plugin row."""
+    return _safe_result(_set_plugin_update_pin_impl(
+        bot, plugin, pinned, reason, expected_revision, dry_run))
