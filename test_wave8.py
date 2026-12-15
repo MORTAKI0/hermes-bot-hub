@@ -278,7 +278,7 @@ class Wave8Tests(unittest.TestCase):
 
     def test_mcp_catalog_lists_all_wave8_tools(self):
         tools = {tool.name: tool for tool in asyncio.run(b.mcp.list_tools())}
-        self.assertEqual(len(tools), 94)
+        self.assertEqual(len(tools), 95)
         self.assertIn('run_replay_experiment', tools)
         for _bundle_tool in ('apply_bot_config_bundle', 'get_bot_config_bundle_state'):
             self.assertIn(_bundle_tool, tools)
