@@ -84,6 +84,8 @@ import goal_blockers
 goal_blockers.b = sys.modules[__name__]
 import clone_canary
 clone_canary.b = sys.modules[__name__]
+import canary_upgrades
+canary_upgrades.b = sys.modules[__name__]
 import plugin_updates
 plugin_updates.b = sys.modules[__name__]
 import fleet_audit
@@ -1905,6 +1907,14 @@ for _tool_name, _tier in (
     ('get_bot_canary_clone', 'read'),
 ):
     globals()[_tool_name] = mcp.tool()(_govern(_tier)(getattr(clone_canary, _tool_name)))
+
+for _tool_name, _tier in (
+    ('stage_canary_upgrade', 'admin'),
+    ('verify_canary_upgrade', 'operate'),
+    ('rollback_canary_upgrade', 'operate'),
+    ('get_canary_upgrade_status', 'read'),
+):
+    globals()[_tool_name] = mcp.tool()(_govern(_tier)(getattr(canary_upgrades, _tool_name)))
 
 for _tool_name, _tier in (
     ('list_bot_plugins', 'read'),
