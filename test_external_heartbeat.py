@@ -1524,7 +1524,7 @@ class ExternalHeartbeatTests(Wave1Tests):
     # ------------------------------------------------------------------
     def test_mcp_catalog_and_heartbeat_schemas(self):
         tools = {tool.name: tool for tool in asyncio.run(b.mcp.list_tools())}
-        self.assertEqual(len(tools), 91)
+        self.assertEqual(len(tools), 93)
         for _bundle_tool in ('apply_bot_config_bundle', 'get_bot_config_bundle_state'):
             self.assertIn(_bundle_tool, tools)
             self.assertTrue(callable(getattr(b, _bundle_tool)))

@@ -68,6 +68,8 @@ import mcp_connectors
 mcp_connectors.b = sys.modules[__name__]
 import config_bundles
 config_bundles.b = sys.modules[__name__]
+import workflow_recipes
+workflow_recipes.b = sys.modules[__name__]
 wave4.b = sys.modules[__name__]
 wave3.b = sys.modules[__name__]
 wave2.b = sys.modules[__name__]
@@ -1844,6 +1846,10 @@ for _tool_name, _tier in (
     ('get_bot_config_bundle_state', 'read'),
 ):
     globals()[_tool_name] = mcp.tool()(_govern(_tier)(getattr(config_bundles, _tool_name)))
+globals()['export_workflow_recipe'] = mcp.tool()(
+    _govern('read')(getattr(workflow_recipes, 'export_workflow_recipe')))
+globals()['import_workflow_recipe'] = mcp.tool()(
+    _govern('admin', scoped=True)(getattr(workflow_recipes, 'import_workflow_recipe')))
 
 if __name__ == "__main__":
     if len(sys.argv) == 2 and sys.argv[1] == "--check":
