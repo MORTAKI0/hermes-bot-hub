@@ -78,6 +78,8 @@ import script_jobs
 script_jobs.b = sys.modules[__name__]
 import event_triggers
 event_triggers.b = sys.modules[__name__]
+import goals
+goals.b = sys.modules[__name__]
 wave4.b = sys.modules[__name__]
 wave3.b = sys.modules[__name__]
 wave2.b = sys.modules[__name__]
@@ -1876,6 +1878,12 @@ for _tool_name, _tier in (
     ('get_event_trigger', 'read'),
 ):
     globals()[_tool_name] = mcp.tool()(_govern(_tier)(getattr(event_triggers, _tool_name)))
+for _tool_name, _tier in (
+    ('create_bot_goal', 'operate'),
+    ('get_bot_goal', 'read'),
+    ('list_bot_goals', 'read'),
+):
+    globals()[_tool_name] = mcp.tool()(_govern(_tier)(getattr(goals, _tool_name)))
 
 if __name__ == "__main__":
     if len(sys.argv) == 2 and sys.argv[1] == "--check":

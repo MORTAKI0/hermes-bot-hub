@@ -105,19 +105,49 @@ def _safe_summary(server):
     }
 
 
+def _summary_toolsets(value):
+    """Redacted names preserving explicit wildcards and scalar config entries."""
+    if isinstance(value, str):
+        value = [value]
+    if not isinstance(value, list):
+        return []
+    names = []
+    for item in value:
+        if not isinstance(item, str):
+            continue
+        stripped = item.strip()
+        if stripped in ('all', '*'):
+            if stripped not in names:
+                names.append(stripped)
+        elif wave6.identifier(stripped):
+            names.append(w.redact(stripped))
+    return names
+
+
+def _summary_disabled_toolsets(config):
+    agent_cfg = wave6.mapping(config.get('agent'))
+    merged = _summary_toolsets(agent_cfg.get('disabled_toolsets'))
+    for item in _summary_toolsets(config.get('disabled_toolsets')):
+        if item not in merged:
+            merged.append(item)
+    return merged
+
+
 def _profile_summary(home):
     config = wave6.load_config(home)
+    raw_platforms = wave6.mapping(config.get('platform_toolsets'))
     platforms = {
-        w.redact(platform): [w.redact(item) for item in items]
-        for platform, items in wave6.platform_toolsets_summary(config).items()
+        w.redact(platform): _summary_toolsets(items)
+        for platform, items in raw_platforms.items()
+        if isinstance(platform, str)
     }
     servers = {}
     for key, server in wave6.mapping(config.get('mcp_servers')).items():
         if isinstance(key, str) and isinstance(server, dict):
             servers[w.redact(key)] = _safe_summary(server)
     return dict(
-        enabled_toolsets=wave6.toolset_names(config.get('enabled_toolsets')),
-        disabled_toolsets=wave6.disabled_toolsets_summary(config),
+        enabled_toolsets=_summary_toolsets(config.get('enabled_toolsets')),
+        disabled_toolsets=_summary_disabled_toolsets(config),
         platform_toolsets=platforms,
         mcp_servers=servers,
     )
@@ -133,9 +163,14 @@ def _allowed_tiers(policy, bot):
 
 
 def _toolset_aliases(toolset):
-    if toolset == 'cronjob':
+    if toolset in ('cronjob', 'cron'):
         return ('cronjob', 'cron')
     return (toolset,)
+
+
+def _has_toolset(granted, aliases):
+    return ('all' in granted or '*' in granted
+            or any(alias in granted for alias in aliases))
 
 
 def _toolset_gate(profile, toolset):
@@ -144,14 +179,16 @@ def _toolset_gate(profile, toolset):
     aliases = _toolset_aliases(toolset)
     safe_toolset = w.redact(toolset)
     reasons = []
-    if any(alias in profile['disabled_toolsets'] for alias in aliases):
+    disabled = profile['disabled_toolsets']
+    if (any(alias in disabled for alias in aliases)
+            or 'all' in disabled or '*' in disabled):
         reasons.append(f'Toolset disabled by profile: {safe_toolset}')
     enabled = profile['enabled_toolsets']
-    if enabled and not any(alias in enabled for alias in aliases):
+    if enabled and not _has_toolset(enabled, aliases):
         reasons.append(f'Toolset not enabled by profile: {safe_toolset}')
     platforms = profile['platform_toolsets']
     api_toolsets = platforms.get('api_server')
-    if isinstance(api_toolsets, list) and not any(alias in api_toolsets for alias in aliases):
+    if isinstance(api_toolsets, list) and not _has_toolset(api_toolsets, aliases):
         reasons.append(f'Toolset not enabled for api_server: {safe_toolset}')
     return not reasons, reasons
 

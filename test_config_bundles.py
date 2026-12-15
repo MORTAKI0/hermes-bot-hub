@@ -1494,7 +1494,9 @@ class ConfigBundleTests(unittest.TestCase):
 
     def test_mcp_catalog_includes_bundle_tools_and_dry_run_default(self):
         tools = {tool.name: tool for tool in asyncio.run(b.mcp.list_tools())}
-        self.assertEqual(len(tools), 103)
+        self.assertEqual(len(tools), 106)
+        for _goal_tool in ('create_bot_goal', 'get_bot_goal', 'list_bot_goals'):
+            self.assertIn(_goal_tool, tools)
         for _event_tool in ('configure_event_trigger', 'simulate_event_trigger',
                             'ingest_event_trigger', 'get_event_trigger'):
             self.assertIn(_event_tool, tools)
