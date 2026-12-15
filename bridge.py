@@ -80,6 +80,8 @@ import event_triggers
 event_triggers.b = sys.modules[__name__]
 import goals
 goals.b = sys.modules[__name__]
+import clone_canary
+clone_canary.b = sys.modules[__name__]
 wave4.b = sys.modules[__name__]
 wave3.b = sys.modules[__name__]
 wave2.b = sys.modules[__name__]
@@ -1884,6 +1886,12 @@ for _tool_name, _tier in (
     ('list_bot_goals', 'read'),
 ):
     globals()[_tool_name] = mcp.tool()(_govern(_tier)(getattr(goals, _tool_name)))
+
+for _tool_name, _tier in (
+    ('clone_bot_to_canary', 'admin'),
+    ('get_bot_canary_clone', 'read'),
+):
+    globals()[_tool_name] = mcp.tool()(_govern(_tier)(getattr(clone_canary, _tool_name)))
 
 if __name__ == "__main__":
     if len(sys.argv) == 2 and sys.argv[1] == "--check":
