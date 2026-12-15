@@ -1099,7 +1099,11 @@ class WorkflowRecipesTests(unittest.TestCase):
 
     def test_mcp_catalog_registers_recipe_tools_and_schema(self):
         tools = {tool.name: tool for tool in self.call(b.mcp.list_tools())}
-        self.assertEqual(len(tools), 99)
+        self.assertEqual(len(tools), 103)
+        for _event_tool in ('configure_event_trigger', 'simulate_event_trigger',
+                            'ingest_event_trigger', 'get_event_trigger'):
+            self.assertIn(_event_tool, tools)
+            self.assertTrue(callable(getattr(b, _event_tool)))
         for _collector_tool in ('list_job_collectors', 'run_approved_collector',
                                 'create_collector_job', 'get_collector_job'):
             self.assertIn(_collector_tool, tools)
