@@ -250,6 +250,14 @@ class DeliveryCanaryTests(Wave1Tests):
             self.assertEqual(first_view['receipts'][0]['status'], 'failed')
             self.assertFalse(first_view['receipts'][0]['reconciled'])
             store = b.BASE / dc.STORE_NAME
+            with sqlite3.connect(store) as db:
+                db.row_factory = sqlite3.Row
+                execution_row_before = dict(db.execute(
+                    'SELECT * FROM canary_executions WHERE canary_id=?',
+                    (canary_id,)).fetchone())
+            # The execution row records the canary message, not delivery state.
+            self.assertEqual(
+                execution_row_before['updated_at'], initial_execution['created_at'])
             store_before_preview = store.read_bytes()
             audit_before_preview = (b.BASE / 'audit.jsonl').read_bytes()
 
@@ -308,7 +316,7 @@ class DeliveryCanaryTests(Wave1Tests):
                 receipt_count=2, reconciled_receipt_count=1, reconciled=True, error=''))
             self.assertEqual(retried['execution']['execution_id'], canary_id)
             self.assertEqual(retried['execution']['execution_status'], 'completed')
-            self.assertEqual(retried['execution']['created_at'], initial_execution['created_at'])
+            self.assertEqual(retried['execution'], initial_execution)
 
             after_view = b.get_delivery_canary('alpha', canary_id)
             self.assertTrue(after_view['execution_success'])
@@ -331,9 +339,14 @@ class DeliveryCanaryTests(Wave1Tests):
                     if r['status'] == 'delivered' and r['reconciled']), 1)
 
             with sqlite3.connect(store) as db:
+                db.row_factory = sqlite3.Row
                 self.assertEqual(db.execute(
                     'SELECT COUNT(*) FROM canary_executions WHERE canary_id=?',
                     (canary_id,)).fetchone()[0], 1)
+                execution_row_after = dict(db.execute(
+                    'SELECT * FROM canary_executions WHERE canary_id=?',
+                    (canary_id,)).fetchone())
+                self.assertEqual(execution_row_after, execution_row_before)
                 self.assertEqual(db.execute(
                     'SELECT COUNT(*) FROM canary_delivery_attempts WHERE canary_id=?',
                     (canary_id,)).fetchone()[0], 2)

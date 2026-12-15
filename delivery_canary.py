@@ -806,10 +806,6 @@ async def send_delivery_canary(bot: str, destination: str, message: str = '', re
             'WHERE receipt_id=? AND bot=?',
             (delivery_status, error, reconciled, finished, receipt_id, name),
         )
-        db.execute(
-            'UPDATE canary_executions SET updated_at=? WHERE canary_id=? AND bot=?',
-            (finished, canary_id, name),
-        )
     w.record_audit(name, 'send_delivery_canary', 'operate', outcome=delivery_status, error=error)
     rows = _read_canaries_raw(name, canary_id=canary_id)
     if rows:
@@ -817,7 +813,7 @@ async def send_delivery_canary(bot: str, destination: str, message: str = '', re
     else:
         execution = dict(
             canary_id=canary_id, bot=name, request_id=request_id,
-            execution_status='completed', created_at=stamp, updated_at=finished,
+            execution_status='completed', created_at=stamp, updated_at=stamp,
         )
         attempts = [dict(
             attempt_id=attempt_id, canary_id=canary_id, bot=name, kind='initial',
@@ -970,10 +966,6 @@ async def retry_delivery_canary(bot: str, canary_id: str, dry_run: bool = True) 
                     (receipt_id, canary_id, attempt_id, name, locked_destination, 'pending',
                      '', 0, stamp, ''),
                 )
-                db.execute(
-                    'UPDATE canary_executions SET updated_at=? WHERE canary_id=? AND bot=?',
-                    (stamp, canary_id, name),
-                )
     if refusal is not None:
         latest_rows = _read_canaries_raw(name, canary_id=canary_id)
         if refusal == 'canary_not_found':
@@ -1021,10 +1013,6 @@ async def retry_delivery_canary(bot: str, canary_id: str, dry_run: bool = True) 
             'UPDATE canary_delivery_receipts SET status=?, error=?, reconciled=?, finished_at=? '
             'WHERE receipt_id=? AND bot=?',
             (delivery_status, error, reconciled, finished, receipt_id, name),
-        )
-        db.execute(
-            'UPDATE canary_executions SET updated_at=? WHERE canary_id=? AND bot=?',
-            (finished, canary_id, name),
         )
     w.record_audit(name, 'retry_delivery_canary', 'operate', outcome=delivery_status, error=error)
     latest_rows = _read_canaries_raw(name, canary_id=canary_id)
