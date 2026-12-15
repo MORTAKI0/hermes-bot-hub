@@ -1693,11 +1693,15 @@ class UsageAttributionTests(unittest.TestCase):
         self.assertFalse((b.BASE / 'audit.jsonl').exists())
 
         tools = {tool.name: tool for tool in asyncio.run(b.mcp.list_tools())}
-        self.assertEqual(len(tools), 80)
+        self.assertEqual(len(tools), 86)
         self.assertIn('get_bot_usage', tools)
         self.assertIn('preview_bot_job_schedule', tools)
         self.assertIn('ingest_gateway_heartbeat_observation', tools)
         self.assertIn('get_external_heartbeat_status', tools)
+        for name in ('add_kanban_dependency', 'remove_kanban_dependency', 'request_kanban_review',
+                     'record_kanban_review_receipt', 'complete_kanban_card',
+                     'get_kanban_card_review'):
+            self.assertIn(name, tools)
         schema = tools['get_bot_usage'].inputSchema
         self.assertIn('bot', schema['properties'])
         self.assertIn('days', schema['properties'])

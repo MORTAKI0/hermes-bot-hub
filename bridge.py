@@ -50,6 +50,8 @@ import wave6
 wave6.b = sys.modules[__name__]
 import wave7
 wave7.b = sys.modules[__name__]
+import kanban_governance
+kanban_governance.b = sys.modules[__name__]
 import capabilities
 capabilities.b = sys.modules[__name__]
 import run_timeline
@@ -1803,6 +1805,15 @@ for _tool_name, _tier in (
 ):
     globals()[_tool_name] = mcp.tool()(
         _govern(_tier, scoped=_tool_name.endswith(('_card', '_cards')))(getattr(wave7, _tool_name))
+    )
+
+for _tool_name, _tier in (
+    ('add_kanban_dependency', 'operate'), ('remove_kanban_dependency', 'operate'),
+    ('request_kanban_review', 'operate'), ('record_kanban_review_receipt', 'operate'),
+    ('complete_kanban_card', 'operate'), ('get_kanban_card_review', 'read'),
+):
+    globals()[_tool_name] = mcp.tool()(
+        _govern(_tier, scoped=True)(getattr(kanban_governance, _tool_name))
     )
 
 globals()['get_bot_capabilities'] = mcp.tool()(_govern('read')(getattr(capabilities, 'get_bot_capabilities')))

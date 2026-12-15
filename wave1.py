@@ -211,8 +211,17 @@ def redact(value):
         return [redact(v) for v in value]
     if isinstance(value, str):
         value = re.sub(r'(?i)Bearer\s+[^\s,;"\']+', 'Bearer [REDACTED]', value)
+        value = re.sub(
+            r'(?i)(authorization\s*[:=]\s*)(?:(?:basic|bearer|token)\s+)?[^\s,;"\']+',
+            r'\1[REDACTED]', value)
         value = re.sub(r'sk-[A-Za-z0-9_-]+', '[REDACTED]', value)
-        value = re.sub(r'''(?i)((?:[a-z_]*key|[a-z_]*token|secret|password)[\"']?\s*[=:]\s*[\"']?)[^\s,;\"']+''', r'\1[REDACTED]', value)
+        value = re.sub(r'(?i)([a-z][a-z0-9+.-]*://)[^/@\s]+@', r'\1[REDACTED]@', value)
+        value = re.sub(
+            r'(?i)([?&#][^=&#\s]*(?:key|token|secret|password|passwd|sig|signature|auth)[^=&#\s]*=)'
+            r'[^&#\s]+', r'\1[REDACTED]', value)
+        value = re.sub(
+            r'''(?i)((?:[a-z0-9_-]*(?:key|token|secret|password|passwd|sig|signature|authorization))[\"']?\s*[=:]\s*[\"']?)[^\s,;\"']+''',
+            r'\1[REDACTED]', value)
     return value
 
 
