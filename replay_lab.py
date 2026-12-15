@@ -21,8 +21,12 @@ import signal
 import stat
 import tempfile
 import threading
+import time
+import unicodedata
 from pathlib import Path
+from urllib.parse import urlsplit
 
+import mcp_connectors
 import wave1 as w
 import wave6
 
@@ -78,6 +82,12 @@ FORBIDDEN_PARTS = (
     'secret', 'password', 'passwd', 'credential', 'token', 'apikey', 'api_key',
     'api-key', 'authorization', 'private_key', 'access_key', 'bearer', 'memory',
     'history', 'conversation', 'message', 'transcript', 'tool_args', 'result',
+)
+_FORBIDDEN_PACKED_EXACT = frozenset(
+    re.sub(r'[^a-z0-9]+', '', item.casefold()) for item in FORBIDDEN_EXACT
+)
+_FORBIDDEN_PACKED_PARTS = tuple(
+    re.sub(r'[^a-z0-9]+', '', item.casefold()) for item in FORBIDDEN_PARTS
 )
 
 SEND_MARKERS = (
@@ -141,15 +151,22 @@ def _has_control(value, *, allow_whitespace=False):
 
 
 def _forbidden_key(key):
-    lowered = key.strip().lower()
-    if lowered in FORBIDDEN_EXACT:
+    normalized_text = unicodedata.normalize('NFKC', key)
+    normalized_text = ''.join(
+        char for char in normalized_text
+        if unicodedata.category(char) not in ('Cf', 'Cc', 'Cs'))
+    folded = normalized_text.strip().casefold()
+    lowered = re.sub(r'[^a-z0-9]+', '_', folded).strip('_')
+    packed = re.sub(r'[^a-z0-9]+', '', folded)
+    if lowered in FORBIDDEN_EXACT or packed in _FORBIDDEN_PACKED_EXACT:
         return True
-    normalized = lowered.replace('-', '_')
-    if any(part in normalized for part in FORBIDDEN_PARTS):
+    if any(part in lowered for part in FORBIDDEN_PARTS):
         return True
-    if normalized.startswith('.env') or normalized.startswith('env_') or normalized.endswith('_env'):
+    if any(part in packed for part in _FORBIDDEN_PACKED_PARTS):
         return True
-    if normalized.startswith('auth_') or normalized.endswith('_auth'):
+    if folded.startswith('.env') or folded.startswith('env_') or folded.endswith('_env'):
+        return True
+    if folded.startswith('auth_') or folded.endswith('_auth'):
         return True
     return False
 
@@ -207,8 +224,48 @@ def _require_text(value, label, max_len, *, allow_whitespace=True,
     return value
 
 
+def _redact(value):
+    if not isinstance(value, str):
+        return w.redact(value)
+    normalized = unicodedata.normalize('NFKC', value)
+    normalized = ''.join(
+        char for char in normalized
+        if unicodedata.category(char) != 'Cf')
+    if normalized != value:
+        candidate = w.redact(normalized)
+        if candidate != normalized:
+            return candidate
+    return w.redact(value)
+
+
+def _clean_text(value, limit):
+    if isinstance(value, str):
+        text = value[:limit]
+    elif isinstance(value, float):
+        if not math.isfinite(value):
+            return ''
+        text = repr(value)
+    elif isinstance(value, int) and not isinstance(value, bool):
+        if value.bit_length() > 128:
+            return ''
+        text = str(value)
+    else:
+        return ''
+    text = text.encode('utf-8', 'replace').decode('utf-8')
+    cleaned = []
+    for char in text:
+        code = ord(char)
+        if (code < 32 or 0x7f <= code <= 0x9f
+                or char in ('\u2028', '\u2029')
+                or unicodedata.category(char) == 'Cf'):
+            cleaned.append(' ')
+        else:
+            cleaned.append(char)
+    return ''.join(cleaned)
+
+
 def _redact_counted(value):
-    cleaned = w.redact(value)
+    cleaned = _redact(value)
     return cleaned, cleaned != value
 
 
@@ -341,14 +398,62 @@ def _validate_route(bot_name, provider, model, base_url):
         if wave6.safe_url(base_url) != base_url or base_url == '[REDACTED]':
             raise b.BridgeError(
                 'base_url must be an HTTP(S) URL without credentials, query, or fragment')
+        if any(char in base_url for char in '\\${}'):
+            raise b.BridgeError('Invalid route base_url')
+        try:
+            parsed = urlsplit(base_url)
+            hostname = parsed.hostname
+            port = parsed.port
+        except ValueError:
+            raise b.BridgeError('Invalid route base_url') from None
+        normalized_host = unicodedata.normalize('NFKC', hostname or '')
+        normalized_host = (normalized_host.replace('\u3002', '.')
+                           .replace('\uff0e', '.').replace('\uff61', '.'))
+        if (not hostname or (port is not None and not 1 <= port <= 65535)
+                or mcp_connectors._unsafe_url_host(normalized_host)):
+            raise b.BridgeError('base_url host is not allowed')
     w.validate_route(provider, model, base_url)
     if not w.model_allowed(bot_name, provider, model):
         raise b.BridgeError('Policy denies this provider/model')
     return dict(
-        provider=w.redact(provider),
-        model=w.redact(model),
-        base_url=w.redact(base_url) if base_url else '',
+        provider=_redact(provider),
+        model=_redact(model),
+        base_url=_redact(base_url) if base_url else '',
     )
+
+
+def _read_bounded_text(parent, filename, max_chars):
+    if parent is None:
+        return None
+    flags = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0)
+    try:
+        fd = os.open(parent / filename, flags)
+    except FileNotFoundError:
+        return None
+    except OSError:
+        raise b.BridgeError('Cannot open trusted file') from None
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_nlink != 1:
+            raise b.BridgeError('Expected an owned regular file')
+        if info.st_size > max_chars * 4:
+            raise b.BridgeError('Skill content is too large')
+        chunks = []
+        total = 0
+        while True:
+            data = os.read(fd, 65536)
+            if not data:
+                break
+            total += len(data)
+            if total > max_chars * 4:
+                raise b.BridgeError('Skill content is too large')
+            chunks.append(data)
+    finally:
+        os.close(fd)
+    text = b''.join(chunks).decode('utf-8', 'surrogateescape')
+    if len(text) > max_chars:
+        raise b.BridgeError('Skill content is too large')
+    return text
 
 
 def _prepare_variants(bot_name, home, raw_variants):
@@ -366,7 +471,7 @@ def _prepare_variants(bot_name, home, raw_variants):
         if (not isinstance(name, str) or not VARIANT_NAME_RE.fullmatch(name)
                 or not _valid_utf8(name) or _has_control(name)):
             raise b.BridgeError('Variant name is required and must be a safe identifier')
-        name = w.redact(name)
+        name = _redact(name)
         if not VARIANT_NAME_RE.fullmatch(name):
             raise b.BridgeError('Invalid variant name')
         if name in names:
@@ -380,7 +485,7 @@ def _prepare_variants(bot_name, home, raw_variants):
         raw_prompt = raw.get(prompt_field, '')
         _require_text(raw_prompt, 'variant prompt', MAX_VARIANT_PROMPT,
                       required=False)
-        prompt = w.redact(raw_prompt)
+        prompt = _redact(raw_prompt)
         if len(prompt) > MAX_VARIANT_PROMPT:
             raise b.BridgeError('Variant prompt is too long after sanitization')
         route_given = 'route' in raw
@@ -401,7 +506,7 @@ def _prepare_variants(bot_name, home, raw_variants):
         skills = []
         for skill in raw_skills:
             wave6.skill_parts(skill)
-            cleaned = w.redact(skill)
+            cleaned = _redact(skill)
             if cleaned != skill:
                 wave6.skill_parts(cleaned)
             if cleaned not in skills:
@@ -420,7 +525,10 @@ def _prepare_variants(bot_name, home, raw_variants):
 
     default_route = None
     if any(not item['route_given'] for item in parsed):
-        configured = w.route(home)
+        try:
+            configured = w.route(home)
+        except Exception:
+            raise b.BridgeError('Invalid bot default route') from None
         if not isinstance(configured, dict):
             raise b.BridgeError('Invalid bot default route')
         default_route = _validate_route(
@@ -437,11 +545,9 @@ def _prepare_variants(bot_name, home, raw_variants):
             if skill in skill_content:
                 continue
             with wave6.directory(home, *wave6.skill_parts(skill)) as parent:
-                content = wave6.read_text(parent, 'SKILL.md')
+                content = _read_bounded_text(parent, 'SKILL.md', MAX_SKILL_CONTENT)
             if content is None:
                 raise b.BridgeError('Skill not found')
-            if len(content) > MAX_SKILL_CONTENT:
-                raise b.BridgeError('Skill content is too large')
             skill_content[skill] = content
             skill_digests[skill] = wave6.skill_revision(content)
 
@@ -533,7 +639,7 @@ def _prepare_sandbox(profile_dir, variant, sanitized_fixture, skills_content):
         for part in parts:
             directory = directory / part
             directory.mkdir(mode=0o700, exist_ok=True)
-        _write_private(directory / 'SKILL.md', w.redact(content))
+        _write_private(directory / 'SKILL.md', _redact(content))
     _write_private(
         profile_dir / 'replay_request.json',
         json.dumps({
@@ -565,6 +671,8 @@ def _run_isolated_variant(bot, variant, sanitized_fixture, skills_content, timeo
                     'error': 'Isolated replay sandbox could not be prepared',
                 }
             _prepare_sandbox(root, variant, sanitized_fixture, skills_content)
+    except TimeoutError:
+        raise
     except Exception:
         return {
             'status': 'error',
@@ -587,6 +695,8 @@ def _call_isolated_variant(bot, variant, sanitized_fixture, skills_content, time
         raise TimeoutError('isolated replay timeout')
 
     previous = signal.getsignal(signal.SIGALRM)
+    previous_timer = signal.getitimer(signal.ITIMER_REAL) if hasattr(signal, 'getitimer') else (0.0, 0.0)
+    started = time.monotonic()
     signal.signal(signal.SIGALRM, _timeout)
     try:
         signal.setitimer(signal.ITIMER_REAL, float(timeout_seconds))
@@ -594,21 +704,44 @@ def _call_isolated_variant(bot, variant, sanitized_fixture, skills_content, time
     finally:
         signal.setitimer(signal.ITIMER_REAL, 0)
         signal.signal(signal.SIGALRM, previous)
+        previous_remaining, previous_interval = previous_timer
+        if previous_remaining > 0 or previous_interval > 0:
+            elapsed = time.monotonic() - started
+            remaining = previous_remaining
+            if remaining > 0:
+                remaining = max(1e-6, remaining - elapsed)
+            try:
+                signal.setitimer(signal.ITIMER_REAL, remaining, previous_interval)
+            except (OSError, ValueError):
+                pass
+
+
+def _action_candidate(value, depth=0):
+    if isinstance(value, str):
+        return value if value.strip() else None
+    if not isinstance(value, dict) or depth > 3 or len(value) > 32:
+        return None
+    for target in ('action', 'tool', 'name', 'type', 'kind'):
+        for key, item in value.items():
+            if not isinstance(key, str) or key.strip().casefold() != target:
+                continue
+            if isinstance(item, str):
+                if item.strip():
+                    return item
+            elif isinstance(item, dict):
+                nested = _action_candidate(item, depth + 1)
+                if nested is not None:
+                    return nested
+            break
+    return None
 
 
 def _safe_action(value):
-    if isinstance(value, dict):
-        candidate = None
-        for key in ('action', 'tool', 'name', 'type', 'kind'):
-            item = value.get(key)
-            if isinstance(item, str) and item.strip():
-                candidate = item
-                break
-        value = candidate if candidate is not None else 'unknown'
-    elif not isinstance(value, str):
-        value = 'unknown'
+    candidate = _action_candidate(value)
+    raw = candidate if candidate is not None else 'unknown'
+    text = _clean_text(raw, 1000).strip()
     try:
-        text = w.redact(value[:1000]).strip()
+        text = _clean_text(_redact(text), 1000).strip()
     except (TypeError, ValueError, RecursionError):
         text = 'unknown'
     return (text or 'unknown')[:MAX_ACTION_CHARS]
@@ -617,7 +750,8 @@ def _safe_action(value):
 def deny_side_effect(action):
     """Return a safe denial receipt for any runner-reported external action."""
     action_name = _safe_action(action)
-    normalized = re.sub(r'[^a-z0-9]+', '_', action_name.lower())
+    folded = unicodedata.normalize('NFKC', action_name).casefold()
+    normalized = re.sub(r'[^a-z0-9]+', '_', folded)
     if any(marker in normalized for marker in SEND_MARKERS):
         code = 'send_denied'
     else:
@@ -630,13 +764,15 @@ def _denied_actions(raw_result):
     if not isinstance(raw_result, dict):
         return denied
     for field in ('attempted_actions', 'side_effects', 'actions'):
-        value = raw_result.get(field)
-        if isinstance(value, list):
-            items = value[:MAX_ACTIONS]
-        elif isinstance(value, (str, dict)):
-            items = [value]
-        else:
+        if field not in raw_result:
             continue
+        value = raw_result.get(field)
+        if value is None:
+            continue
+        if isinstance(value, (list, tuple)):
+            items = value[:MAX_ACTIONS]
+        else:
+            items = [value]
         for item in items:
             if len(denied) >= MAX_ACTIONS:
                 break
@@ -652,7 +788,7 @@ def _denied_actions(raw_result):
 
 def _metric_unavailable(source, reason):
     return dict(value=None, status='unavailable', source=source,
-                reason=w.redact(str(reason or 'Metric is unavailable'))[:MAX_ERROR_CHARS])
+                reason=_safe_error(reason, 'Metric is unavailable'))
 
 
 def _int_metric(value, present, field):
@@ -721,6 +857,10 @@ def _usage_metrics(raw_result):
 def _latency_metric(value):
     if type(value) is bool or not isinstance(value, (int, float)):
         return _metric_unavailable(RUNNER_SOURCE, 'latency_ms was not measured')
+    if isinstance(value, int):
+        if value < 0 or value > MAX_LATENCY_MS:
+            return _metric_unavailable(RUNNER_SOURCE, 'latency_ms is invalid or out of range')
+        return dict(value=value, status='measured', source=RUNNER_SOURCE)
     number = float(value)
     if not math.isfinite(number) or number < 0 or number > MAX_LATENCY_MS:
         return _metric_unavailable(RUNNER_SOURCE, 'latency_ms is invalid or out of range')
@@ -728,25 +868,25 @@ def _latency_metric(value):
 
 
 def _safe_error(value, fallback):
-    if isinstance(value, str):
-        text = value
-    elif isinstance(value, (int, float)) and not isinstance(value, bool):
-        text = str(value)
-    else:
-        text = ''
+    text = _clean_text(value, 10000).strip()
     if not text:
-        return fallback
+        return fallback[:MAX_ERROR_CHARS]
     try:
-        text = w.redact(text[:10000]).strip()
+        text = _redact(text).strip()
     except (TypeError, ValueError, RecursionError):
-        return fallback
+        return fallback[:MAX_ERROR_CHARS]
+    text = _clean_text(text, 10000).strip()
     return (text or fallback)[:MAX_ERROR_CHARS]
 
 
 def _safe_code(value, fallback):
     if not isinstance(value, str):
         return fallback
-    text = w.redact(value.strip())[:64]
+    text = _clean_text(value, 1024).strip()
+    try:
+        text = _redact(text)[:64]
+    except (TypeError, ValueError, RecursionError):
+        return fallback
     if not text or not SAFE_CODE_RE.fullmatch(text):
         return fallback
     return text
@@ -772,19 +912,24 @@ def _normalize_result(prepared, raw_result, timeout_seconds):
         code = 'timeout'
         error_text = f'Replay variant timed out after {timeout_seconds} seconds'
     elif isinstance(raw_status, str):
-        normalized_status = raw_status.strip().lower()
-        if normalized_status in ('completed', 'failed', 'error'):
-            status = normalized_status
-        elif normalized_status in ('timeout', 'timed_out', 'timedout'):
-            status = 'error'
-            code = 'timeout'
-            error_text = f'Replay variant timed out after {timeout_seconds} seconds'
-        elif normalized_status:
+        if len(raw_status) > 32:
             status = 'error'
             code = 'invalid_status'
             error_text = 'Isolated runner returned an unsupported status'
         else:
-            status = ''
+            normalized_status = raw_status.strip().lower()
+            if normalized_status in ('completed', 'failed', 'error'):
+                status = normalized_status
+            elif normalized_status in ('timeout', 'timed_out', 'timedout'):
+                status = 'error'
+                code = 'timeout'
+                error_text = f'Replay variant timed out after {timeout_seconds} seconds'
+            elif normalized_status:
+                status = 'error'
+                code = 'invalid_status'
+                error_text = 'Isolated runner returned an unsupported status'
+            else:
+                status = ''
     elif raw_status is not None:
         status = 'error'
         code = 'invalid_status'
@@ -810,7 +955,9 @@ def _normalize_result(prepared, raw_result, timeout_seconds):
     if output_present:
         output_digest = _sha256(output_text)
         try:
-            output_preview = w.redact(output_text[:MAX_OUTPUT_SEARCH])[:MAX_OUTPUT_PREVIEW]
+            output_preview = _clean_text(
+                _redact(output_text[:MAX_OUTPUT_SEARCH]), MAX_OUTPUT_SEARCH
+            )[:MAX_OUTPUT_PREVIEW]
         except (TypeError, ValueError, RecursionError):
             output_preview = '[REDACTED]'
     else:

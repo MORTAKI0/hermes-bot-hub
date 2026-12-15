@@ -10,6 +10,7 @@ import hashlib
 import json
 import math
 import os
+import signal
 import stat
 import tempfile
 import time
@@ -1512,6 +1513,232 @@ class ReplayLabTests(unittest.TestCase):
                          ['run_replay_experiment', 'run_replay_experiment'])
         self.assertTrue(all(line['outcome'] == 'completed'
                             for line in audit_lines[-2:]))
+
+    # ------------------------------------------------------------------
+    # 6b. Security review regressions
+    # ------------------------------------------------------------------
+
+    def test_route_base_url_rejects_ssrf_in_variant_and_bot_default(self):
+        bad_urls = [
+            'http://localhost/v1',
+            'http://127.0.0.1:8080/v1',
+            'http://[::1]/v1',
+            'http://169.254.169.254/latest',
+            'http://metadata.google.internal/x',
+            'http://10.0.0.5/v1',
+            'http://0x7f000001/v1',
+            'http://service.internal/v1',
+            'https://example.test:99999/v1',
+            'http://localhost\u3002/v1',
+        ]
+        for url in bad_urls:
+            variants = [
+                {'name': 'baseline', 'prompt': 'prompt one'},
+                {'name': 'candidate', 'prompt': 'prompt two', 'route': {
+                    'provider': 'old', 'model': 'm0',
+                    'base_url': url.replace('/v1', '/PLANTED_URL_SECRET')}},
+            ]
+            with self.subTest(url=url), \
+                    mock.patch.object(rl, '_run_isolated_variant',
+                                      side_effect=AssertionError('runner called')) as runner:
+                with self.assertRaises(b.BridgeError) as cm:
+                    b.run_replay_experiment('alpha', self.fixture(), variants)
+                self.assertNotIn('PLANTED_URL_SECRET', str(cm.exception))
+                runner.assert_not_called()
+
+        (self.alpha / 'config.yaml').write_text(json.dumps({
+            'model': {'provider': 'old', 'default': 'm0',
+                      'base_url': 'http://127.0.0.1:8642/PLANTED_DEFAULT_SECRET'},
+        }))
+        with mock.patch.object(rl, '_run_isolated_variant',
+                               side_effect=AssertionError('runner called')) as runner:
+            with self.assertRaisesRegex(b.BridgeError, 'host is not allowed') as cm:
+                b.run_replay_experiment('alpha', self.fixture(), self.variants())
+            self.assertNotIn('PLANTED_DEFAULT_SECRET', str(cm.exception))
+            runner.assert_not_called()
+
+    def test_forbidden_key_names_unicode_case_and_separators_rejected(self):
+        aliases = ['TOKEN', 'Secret', 'ｓｅｃｒｅｔ', 'pass\u200bword',
+                   'api key', 'API-KEY', 'result_file', 'tool-args']
+        for alias in aliases:
+            marker = 'SYNTHETIC_ALIAS_VALUE'
+            fixture = self.fixture()
+            fixture['rubric'][0][alias] = marker
+            with self.subTest(alias=alias), \
+                    mock.patch.object(rl, '_run_isolated_variant',
+                                      side_effect=AssertionError('runner called')) as runner:
+                with self.assertRaises(b.BridgeError) as cm:
+                    b.run_replay_experiment('alpha', fixture, self.variants())
+                self.assertIn('forbidden', str(cm.exception).lower())
+                self.assertNotIn(marker, str(cm.exception))
+                runner.assert_not_called()
+
+    def test_unicode_obfuscated_secret_keys_redacted_in_input_and_output(self):
+        secret = 'synthetic-unicode-secret'
+        fixture = self.fixture(
+            input=(
+                'ｐａｓｓｗｏｒｄ=' + secret + ' pass\u200bword=' + secret
+                + ' explain widget safely'),
+            description='TOKEN=' + secret,
+            rubric=[{'id': 'widget', 'description': 'Mentions widget',
+                     'terms': ['widget'], 'weight': 1}],
+        )
+
+        def runner(bot, variant, fixture, skills, timeout):
+            return {'status': 'completed',
+                    'output': 'ｔｏｋｅｎ=' + secret + ' widget safe'}
+
+        result, mocked = self.run_with_runner(runner, fixture=fixture)
+        self.assertEqual(mocked.call_count, 2)
+        for call in mocked.call_args_list:
+            self.assertNotIn(secret, json.dumps(call.args[2], ensure_ascii=True))
+            self.assertIn('[REDACTED]', call.args[2]['input'])
+        encoded = json.dumps(result, ensure_ascii=True)
+        self.assertNotIn(secret, encoded)
+        self.assertNotIn(secret, result['fixture']['description'])
+        self.assertIn('[REDACTED]', result['variants'][0]['output_preview'])
+
+    def test_side_effect_malformed_action_shapes_fail_closed_and_sanitized(self):
+        raw = {
+            'baseline': {
+                'status': 'completed', 'output': 'widget safe',
+                'attempted_actions': (
+                    'send_message', 'write_file',
+                    'send_message\x00token=\ud800synthetic-action-secret\n',
+                ),
+                'side_effects': 42,
+                'actions': {'ACTION': 'POST'},
+            },
+            'candidate': {
+                'status': 'completed', 'output': 'widget safe',
+                'attempted_actions': {'action': {'name': 'send_message'}},
+                'side_effects': [{'TOOL': 'email'}],
+            },
+        }
+
+        def runner(bot, variant, fixture, skills, timeout):
+            return raw[variant['name']]
+
+        result, _ = self.run_with_runner(runner)
+        baseline, candidate = result['variants']
+        self.assertEqual(len(baseline['side_effects_denied']), 5)
+        codes = [item['code'] for item in baseline['side_effects_denied']]
+        self.assertGreaterEqual(codes.count('send_denied'), 3)
+        self.assertEqual(len(candidate['side_effects_denied']), 2)
+        self.assertTrue(all(item['code'] == 'send_denied'
+                            for item in candidate['side_effects_denied']))
+        for item in result['side_effects_denied']:
+            self.assertEqual(set(item), {'action', 'code', 'reason'})
+            self.assertLessEqual(len(item['action']), rl.MAX_ACTION_CHARS)
+            self.assertNotIn('\x00', item['action'])
+            self.assertNotIn('\n', item['action'])
+        json.dumps(result, ensure_ascii=False).encode('utf-8')
+        encoded = json.dumps(result, ensure_ascii=True)
+        self.assertNotIn('synthetic-action-secret', encoded)
+        self.assertEqual(result['side_effects_denied_total'], 7)
+
+    def test_malformed_runner_types_huge_numbers_and_surrogates_bounded(self):
+        huge_int = 10 ** 400
+        error_with_surrogate = (
+            '\ud800secret\x00\n token=synthetic-err-secret ' + 'e' * 10000)
+        raw = {
+            'v1': {
+                'status': 'x' * 100000,
+                'latency_ms': huge_int,
+                'output': 'widget safe',
+            },
+            'v2': {
+                'status': 'completed',
+                'latency_ms': huge_int,
+                'input_tokens': huge_int,
+                'output': 'widget safe \ud800 token=synthetic-output-secret',
+            },
+            'v3': {
+                'status': 'failed',
+                'code': 'CODE' * 50000,
+                'error': error_with_surrogate,
+            },
+        }
+        variants = [
+            {'name': name, 'prompt': 'prompt ' + name} for name in ('v1', 'v2', 'v3')
+        ]
+
+        def runner(bot, variant, fixture, skills, timeout):
+            return raw[variant['name']]
+
+        result, _ = self.run_with_runner(runner, variants=variants)
+        v1, v2, v3 = result['variants']
+        self.assertEqual((v1['status'], v1['code']), ('error', 'invalid_status'))
+        self.assertEqual(v1['latency_ms']['status'], 'unavailable')
+        self.assertEqual(v2['status'], 'completed')
+        self.assertEqual(v2['latency_ms']['status'], 'unavailable')
+        self.assertEqual(v2['usage']['input_tokens']['status'], 'unavailable')
+        self.assertIn('[REDACTED]', v2['output_preview'])
+        self.assertNotIn('synthetic-output-secret', v2['output_preview'])
+        self.assertEqual(v3['status'], 'failed')
+        self.assertLessEqual(len(v3['code']), 64)
+        self.assertRegex(v3['code'], rl.SAFE_CODE_RE)
+        self.assertLessEqual(len(v3['error']), rl.MAX_ERROR_CHARS)
+        self.assertIn('[REDACTED]', v3['error'])
+        self.assertNotIn('\x00', v3['error'])
+        self.assertNotIn('\n', v3['error'])
+        json.dumps(result, ensure_ascii=False).encode('utf-8')
+        encoded = json.dumps(result, ensure_ascii=True)
+        self.assertNotIn('synthetic-err-secret', encoded)
+        self.assertNotIn('synthetic-output-secret', encoded)
+        self.assertNotIn('e' * 400, encoded)
+
+    def test_timeout_preserves_prior_sigalarm_and_cleans_temp_on_timeout(self):
+        previous_handler = signal.getsignal(signal.SIGALRM)
+        sentinel = lambda signum, frame: None
+        signal.signal(signal.SIGALRM, sentinel)
+        signal.setitimer(signal.ITIMER_REAL, 1000.0)
+        try:
+            def runner(bot, variant, fixture, skills, timeout):
+                return {'status': 'completed', 'output': 'widget safe'}
+
+            result, _ = self.run_with_runner(runner)
+            self.assertEqual(result['variants'][0]['status'], 'completed')
+            self.assertIs(signal.getsignal(signal.SIGALRM), sentinel)
+            remaining, _ = signal.getitimer(signal.ITIMER_REAL)
+            self.assertGreater(remaining, 900.0)
+
+            captured = []
+
+            def slow_prepare(profile_dir, variant, sanitized_fixture, skills_content):
+                captured.append(Path(profile_dir))
+                time.sleep(5)
+
+            sanitized, _, _, _ = rl._sanitize_fixture(self.fixture())
+            variant = {'name': 'baseline', 'prompt': 'p',
+                       'route': {'provider': 'old', 'model': 'm0', 'base_url': ''}}
+            with mock.patch.object(rl, '_prepare_sandbox', side_effect=slow_prepare):
+                with self.assertRaises(TimeoutError):
+                    rl._call_isolated_variant(
+                        'alpha', variant, sanitized, {}, 0.05)
+            self.assertEqual(len(captured), 1)
+            self.assertFalse(captured[0].exists())
+            self.assertIs(signal.getsignal(signal.SIGALRM), sentinel)
+            remaining, _ = signal.getitimer(signal.ITIMER_REAL)
+            self.assertGreater(remaining, 900.0)
+        finally:
+            signal.setitimer(signal.ITIMER_REAL, 0)
+            signal.signal(signal.SIGALRM, previous_handler)
+
+    def test_oversized_sparse_skill_file_rejected_without_runner_call(self):
+        skill_dir = self.alpha / 'skills' / 'sparse'
+        skill_dir.mkdir(parents=True)
+        with open(skill_dir / 'SKILL.md', 'wb') as handle:
+            handle.truncate(rl.MAX_SKILL_CONTENT * 4 + 1)
+        variants = [
+            {'name': 'baseline', 'prompt': 'baseline'},
+            {'name': 'candidate', 'prompt': 'candidate', 'skills': ['sparse']},
+        ]
+        with mock.patch.object(rl, '_run_isolated_variant',
+                               side_effect=AssertionError('runner called')) as runner:
+            with self.assertRaisesRegex(b.BridgeError, 'Skill content is too large'):
+                b.run_replay_experiment('alpha', self.fixture(), variants)
+            runner.assert_not_called()
 
     # ------------------------------------------------------------------
     # 7. MCP catalog and schema
