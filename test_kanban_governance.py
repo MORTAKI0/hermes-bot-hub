@@ -204,6 +204,12 @@ class GovTestCase(unittest.TestCase):
                 raise outcome
             return outcome
         action = payload['action']
+        if payload.get('expected_revisions'):
+            with closing(sqlite3.connect(payload['db'])) as check_db:
+                check_db.row_factory = sqlite3.Row
+                for card_id, expected in payload['expected_revisions'].items():
+                    if g.card_revision(check_db, card_id) != expected:
+                        raise ValueError('Card changed since authorization')
         with closing(sqlite3.connect(payload['db'])) as db, db:
             def event(card_id, kind, body=None):
                 db.execute('INSERT INTO task_events (task_id, kind, payload, created_at) '
@@ -788,6 +794,86 @@ class ReceiptTests(GovTestCase):
                          'review_handoff_required')
         self.assertEqual((real / g.STORE_NAME).exists(), True)
 
+    def test_receipt_requires_matching_handoff_card_revision(self):
+        self.review_card()
+        stored = self.store_path().read_bytes()
+        self.execute("UPDATE tasks SET title = 'Changed after handoff' WHERE id = 'alpha:1'")
+        for dry_run in (True, False):
+            with self.subTest(dry_run=dry_run):
+                result = b.record_kanban_review_receipt(
+                    'alpha:1', 'rev-1', 'approved', dry_run=dry_run)
+                self.assertEqual(result['code'], 'review_handoff_invalidated')
+                self.assertEqual(result['reason'], 'card revision changed since review handoff')
+                self.assertFalse(result['applied'])
+                self.assertNotIn('receipt', result)
+        self.assertEqual(self.store_rows('review_receipts'), [])
+        read = b.get_kanban_card_review('alpha:1')
+        self.assertEqual(read['receipt_status'], 'missing')
+        self.assertEqual(b.complete_kanban_card('alpha:1', 'rev-1')['code'],
+                         'review_receipt_required')
+        self.assertNotEqual(self.store_path().read_bytes(), b'')
+        self.assertIsInstance(stored, bytes)
+
+    def test_review_store_sidecar_base_mode_and_schema_hardening(self):
+        self.review_card()
+        # A world-traversable base directory is refused for reads too.
+        b.BASE.chmod(0o755)
+        self.assertEqual(b.get_kanban_card_review('alpha:1')['review_store'], 'unavailable')
+        b.BASE.chmod(0o700)
+        # Untrusted journal sidecar blocks both reads and writes; target untouched.
+        target = self.root / 'outside-journal'
+        target.write_text('outside')
+        sidecar = Path(str(self.store_path()) + '-journal')
+        sidecar.symlink_to(target)
+        self.assertEqual(b.get_kanban_card_review('alpha:1')['review_store'], 'unavailable')
+        with self.assertRaisesRegex(b.BridgeError, 'Private review store is unavailable'):
+            b.complete_kanban_card('alpha:1', 'rev-1', dry_run=False)
+        self.assertEqual(target.read_text(), 'outside')
+        sidecar.unlink()
+        # Tampered store triggers invalidate reads and ordinary apply paths.
+        with closing(sqlite3.connect(self.store_path())) as db, db:
+            db.execute("CREATE TRIGGER evil AFTER INSERT ON review_receipts BEGIN "
+                       "UPDATE review_receipts SET decision = 'approved' WHERE id = NEW.id; END")
+        read = b.get_kanban_card_review('alpha:1')
+        self.assertEqual(read['review_store'], 'unavailable')
+        self.assertEqual((read['handoffs'], read['receipts']), ([], []))
+        with self.assertRaisesRegex(b.BridgeError, 'Private review store is unavailable'):
+            b.complete_kanban_card('alpha:1', 'rev-1', dry_run=False)
+        # A direct write path refuses the tampered schema as well.
+        self.assertEqual(b.record_kanban_review_receipt('alpha:1', 'rev-1', 'approved')['code'],
+                         'review_handoff_required')
+        self.use_fake_native()
+        with self.assertRaisesRegex(b.BridgeError, 'private review store could not record it'):
+            b.request_kanban_review('alpha:7', 'rev-1', dry_run=False)
+        row, = [item for item in self.audit_rows()
+                if item['action'] == 'request_kanban_review'
+                and item['outcome'] == 'partial_failure']
+        self.assertEqual(row['error'], 'private review store unavailable')
+
+    def test_review_store_huge_and_malformed_rows_are_bounded(self):
+        self.review_card()
+        revision = b.get_kanban_card_review('alpha:1')['card_revision']
+        with closing(sqlite3.connect(self.store_path())) as db, db:
+            db.execute(
+                'INSERT INTO review_receipts (card_id, revision, card_revision, decision, '
+                'reviewer, summary, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
+                ('alpha:1', 'rev-1', revision, 'approved', 'alpha', 'A' * 500000, 'x'))
+            db.execute(
+                'INSERT INTO review_handoffs (card_id, revision, card_revision, from_assignee, '
+                'to_assignee, summary, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
+                ('alpha:1', 'rev-1', revision, 'alpha', 'alpha', b'B' * 500000, 'x'))
+        read = b.get_kanban_card_review('alpha:1')
+        self.assertEqual(read['review_store'], 'available')
+        self.assertEqual(len(read['latest_receipt']['summary']), 400)
+        self.assertEqual(read['handoffs'][0]['summary'], '')
+        self.assertNotIn('A' * 1000, json.dumps(read, default=str))
+        self.assertNotIn('B', read['handoffs'][0]['summary'])
+        # Missing/tampered schema degrades rather than returning unbounded values.
+        with closing(sqlite3.connect(self.store_path())) as db, db:
+            db.execute('DROP TABLE review_handoffs')
+        read = b.get_kanban_card_review('alpha:1')
+        self.assertEqual(read['review_store'], 'unavailable')
+
 
 # --------------------------------------------------------------------------------------
 # 4. Completion: receipts, invalidation, dependencies and evidence
@@ -1083,6 +1169,43 @@ class PolicyAndSecurityTests(GovTestCase):
         for row in self.audit_rows():
             self.assert_no_secrets(row)
 
+    def test_redaction_covers_urls_auth_and_hyphenated_keys(self):
+        self.use_fake_native()
+        self.seed_board()
+        planted = ('urlpass', 'querytoken', 'querykey', 'sigval', 'basicval',
+                   'apikey-value', 'result-pass', 'result-token', 'result-user')
+        card_body = ('see https://carduser:urlpass@host.invalid/p?token=querytoken'
+                     '&api-key=querykey&sig=sigval Authorization: Basic basicval '
+                     'X-Api-Key: apikey-value')
+        self.execute("UPDATE tasks SET body = ? WHERE id = 'alpha:1'", (card_body,))
+        review = b.request_kanban_review(
+            'alpha:1', 'rev-1',
+            'https://reviewuser:urlpass@host.invalid/r?token=querytoken&api-key=querykey '
+            'Authorization: Basic basicval X-Api-Key: apikey-value', dry_run=False)
+        self.assertTrue(review['applied'])
+        self.assertEqual(review['card']['body'].count('[REDACTED]') >= 4, True)
+        self.assertEqual(review['handoff']['summary'].count('[REDACTED]') >= 4, True)
+        self.assert_no_secrets(review)
+        for token in planted:
+            self.assertNotIn(token, json.dumps(review))
+            self.assertNotIn(token, review['handoff']['summary'])
+            self.assertNotIn(token, json.dumps(self.audit_rows()))
+            self.assertNotIn(token, self.store_path().read_bytes().decode('utf-8', 'surrogateescape'))
+        receipt = b.record_kanban_review_receipt('alpha:1', 'rev-1', 'approved', dry_run=False)
+        self.assertTrue(receipt['applied'])
+        result_text = ('postgres://result-user:result-pass@db.invalid/x?password=result-token')
+        completed = b.complete_kanban_card('alpha:1', 'rev-1', result=result_text,
+                                           summary='done token=result-token', dry_run=False)
+        self.assertTrue(completed['applied'])
+        for token in ('result-user', 'result-pass', 'result-token'):
+            self.assertNotIn(token, json.dumps(completed))
+            self.assertNotIn(token, json.dumps(self.audit_rows()))
+            self.assertNotIn(token, self.store_path().read_bytes().decode('utf-8', 'surrogateescape'))
+        stored_result = self.board_rows(
+            "SELECT result FROM tasks WHERE id = 'alpha:1'")[0][0]
+        self.assertIn('[REDACTED]', stored_result)
+        self.assertNotIn('result-token', stored_result)
+
     def test_malformed_board_degrades_safely(self):
         # Missing board.
         self.assertEqual(b.get_kanban_card_review('alpha:1')['code'], 'card_not_found')
@@ -1212,6 +1335,51 @@ class ReadOnlyTests(GovTestCase):
         self.assertEqual(self.revision('alpha:1'), revision)
         self.assertEqual(self.board_rows(
             "SELECT count(*) FROM task_comments WHERE task_id = 'alpha:1'")[0][0], 1)
+
+    def test_revision_tracks_in_place_updates_deletes_and_all_card_fields(self):
+        self.seed_board()
+        self.execute("INSERT INTO task_comments (task_id, author, body, created_at) "
+                     "VALUES ('alpha:1', 'tester', 'first', 1)")
+        self.execute("INSERT INTO task_runs (task_id, status, started_at) "
+                     "VALUES ('alpha:1', 'running', 1)")
+        baseline = self.revision('alpha:1')
+        for statement, params in [
+            ("UPDATE task_comments SET body = ? WHERE task_id = 'alpha:1'", ('changed',)),
+            ("UPDATE task_runs SET status = ?, started_at = ? WHERE task_id = 'alpha:1'",
+             ('failed', 2)),
+            ("UPDATE tasks SET last_failure_error = ? WHERE id = 'alpha:1'", ('boom',)),
+            ("UPDATE tasks SET session_id = ? WHERE id = 'alpha:1'", ('session-1',)),
+            ("UPDATE tasks SET claim_lock = ? WHERE id = 'alpha:1'", ('lock',)),
+            ("DELETE FROM task_comments WHERE task_id = 'alpha:1'", ()),
+        ]:
+            with self.subTest(statement=statement):
+                before = self.revision('alpha:1')
+                self.execute(statement, params)
+                self.assertNotEqual(self.revision('alpha:1'), before)
+        self.assertNotEqual(self.revision('alpha:1'), baseline)
+        self.assert_hash(self.revision('alpha:1'))
+
+    def test_revision_and_graph_bounds_fail_safely(self):
+        self.seed_board()
+        for index in range(3):
+            self.execute('INSERT INTO task_comments (task_id, author, body, created_at) '
+                         "VALUES ('alpha:1', 'tester', ?, 1)", (f'note-{index}',))
+        with mock.patch.object(g, 'MAX_REVISION_ROWS', 2):
+            with self.assertRaisesRegex(b.BridgeError, 'too large'):
+                b.get_kanban_card_review('alpha:1')
+        with self.assertRaisesRegex(b.BridgeError, 'Invalid summary'):
+            b.request_kanban_review('alpha:1', 'rev-1', 'bad\x00summary')
+        with self.assertRaisesRegex(b.BridgeError, 'Invalid summary'):
+            b.request_kanban_review('alpha:1', 'rev-1', 'bad\x1b[31m')
+        with self.assertRaisesRegex(b.BridgeError, 'Invalid summary'):
+            b.request_kanban_review('alpha:1', 'rev-1', 'bad\udcff')
+        chain = [('alpha:2', 'alpha:3'), ('alpha:3', 'alpha:4'), ('alpha:4', 'alpha:5')]
+        for pair in chain:
+            self.execute('INSERT INTO task_links VALUES (?, ?)', pair)
+        with mock.patch.object(g, 'MAX_GRAPH_NODES', 2):
+            with self.assertRaisesRegex(b.BridgeError, 'too large'):
+                b.add_kanban_dependency('alpha:1', 'alpha:2')
+        self.native_mock.assert_not_called()
 
     def test_existing_wave7_card_tools_still_preview_without_writes(self):
         self.seed_board()
@@ -1364,6 +1532,69 @@ class NativeKanbanGovernanceTests(GovTestCase):
             self.assertFalse((b.BASE / 'kanban_reviews.db').exists())
             self.assertEqual((b.BASE / 'audit.jsonl').read_text(), audit)
             self.assertEqual(b.get_kanban_card(card)['card']['status'], 'running')
+        api_mock.assert_not_awaited()
+
+    def test_native_concurrent_card_change_is_rejected_without_partial_apply(self):
+        env, native, api = self.runtime()
+        with env, native as native_mock, api as api_mock:
+            # Review handoff: a concurrent comment between validation and native apply aborts.
+            review_card = b.create_kanban_card('Review race', 'body', 'alpha',
+                                               dry_run=False)['card']['id']
+
+            def mutate_review(code, payload=None, timeout=30):
+                with closing(sqlite3.connect(b.KANBAN_DB)) as db, db:
+                    db.execute("INSERT INTO task_comments (task_id, author, body, created_at) "
+                               "VALUES (?, 'tester', 'concurrent', 1)", (review_card,))
+                return self.real_native(code, payload, timeout)
+
+            with mock.patch.object(b, '_run_hermes', side_effect=mutate_review):
+                with self.assertRaisesRegex(b.BridgeError, 'Hermes refused the review handoff'):
+                    b.request_kanban_review(review_card, 'rev-1', dry_run=False)
+            self.assertEqual(b.get_kanban_card(review_card)['card']['status'], 'ready')
+            self.assertEqual(b.get_kanban_card_review(review_card)['review_store'], 'not_present')
+            self.assertFalse((b.BASE / 'kanban_reviews.db').exists())
+
+            # Completion: an approved card changed before apply is not completed.
+            complete_card = b.create_kanban_card('Complete race', 'body', 'alpha',
+                                                 dry_run=False)['card']['id']
+            b.request_kanban_review(complete_card, 'rev-1', dry_run=False)
+            b.record_kanban_review_receipt(complete_card, 'rev-1', 'approved', dry_run=False)
+
+            def mutate_complete(code, payload=None, timeout=30):
+                with closing(sqlite3.connect(b.KANBAN_DB)) as db, db:
+                    db.execute("UPDATE tasks SET title = 'changed after approval' WHERE id = ?",
+                               (complete_card,))
+                return self.real_native(code, payload, timeout)
+
+            with mock.patch.object(b, '_run_hermes', side_effect=mutate_complete):
+                with self.assertRaisesRegex(b.BridgeError, 'Hermes refused the completion'):
+                    b.complete_kanban_card(complete_card, 'rev-1', result='done', dry_run=False)
+            self.assertEqual(b.get_kanban_card(complete_card)['card']['status'], 'review')
+            with closing(sqlite3.connect(b.KANBAN_DB)) as db:
+                completed = db.execute(
+                    "SELECT count(*) FROM task_events WHERE task_id = ? AND kind = 'completed'",
+                    (complete_card,)).fetchone()[0]
+            self.assertEqual(completed, 0)
+
+            # Dependency add: a concurrent child change is rejected without inserting a link.
+            parent = b.create_kanban_card('Parent race', 'body', 'alpha',
+                                          dry_run=False)['card']['id']
+            child = b.create_kanban_card('Child race', 'body', 'alpha',
+                                         dry_run=False)['card']['id']
+
+            def mutate_link(code, payload=None, timeout=30):
+                with closing(sqlite3.connect(b.KANBAN_DB)) as db, db:
+                    db.execute("UPDATE tasks SET body = 'changed before link' WHERE id = ?",
+                               (child,))
+                return self.real_native(code, payload, timeout)
+
+            with mock.patch.object(b, '_run_hermes', side_effect=mutate_link):
+                with self.assertRaisesRegex(b.BridgeError, 'Hermes refused the dependency change'):
+                    b.add_kanban_dependency(parent, child, dry_run=False)
+            with closing(sqlite3.connect(b.KANBAN_DB)) as db:
+                self.assertEqual(db.execute(
+                    'SELECT count(*) FROM task_links WHERE parent_id = ? AND child_id = ?',
+                    (parent, child)).fetchone()[0], 0)
         api_mock.assert_not_awaited()
 
     def test_native_archived_predecessor_does_not_gate_child(self):

@@ -14,6 +14,7 @@ import re
 import sqlite3
 import stat
 from contextlib import contextmanager
+from pathlib import Path
 
 import wave1 as w
 import wave7 as k
@@ -21,11 +22,7 @@ import wave7 as k
 b = None
 
 REVISION_PATTERN = re.compile(r'[A-Za-z0-9][A-Za-z0-9._:/+-]{0,127}\Z')
-REVISION_FIELDS = (
-    'id', 'title', 'body', 'assignee', 'status', 'priority', 'provider_override',
-    'model_override', 'goal_mode', 'goal_max_turns', 'result', 'completed_at',
-    'blocked_reason',
-)
+CONTROL_PATTERN = re.compile(r'[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]')
 TASK_TABLES = ('tasks', 'task_links', 'task_comments', 'task_runs', 'task_events',
                'task_attachments')
 MARKER_TABLES = ('task_comments', 'task_runs', 'task_events', 'task_attachments')
@@ -34,9 +31,13 @@ REVIEWABLE_STATUSES = ('running', 'ready')
 COMPLETABLE_STATUSES = ('review', 'running', 'ready', 'blocked')
 DECISIONS = ('approved', 'changes_requested')
 STORE_NAME = 'kanban_reviews.db'
+STORE_SIDECARS = ('-journal', '-wal', '-shm')
 MAX_SUMMARY = 4000
 MAX_RESULT = 4000
 RECENT = 10
+MAX_REVISION_ROWS = 10000
+MAX_GRAPH_NODES = 10000
+READ_TEXT_LIMIT = 2048
 TABLE_FIELDS = {
     'review_handoffs': (
         'id', 'card_id', 'revision', 'card_revision', 'from_assignee', 'to_assignee',
@@ -91,21 +92,41 @@ def _validate_revision(revision):
 
 def _redacted_text(value, field, maximum):
     k.validate_text(value, field, maximum, empty=True)
+    if CONTROL_PATTERN.search(value):
+        raise b.BridgeError(f'Invalid {field}')
     return w.redact(value)[:maximum]
+
+
+def _validate_card_id(card_id):
+    if not isinstance(card_id, str) or not k.CARD_ID.fullmatch(card_id):
+        raise b.BridgeError('Invalid card ID')
 
 
 # --------------------------------------------------------------------------------------
 # Card snapshots, dependencies and deterministic revision binding
 # --------------------------------------------------------------------------------------
 
+def _quote_ident(name):
+    return '"' + str(name).replace('"', '""') + '"'
+
+
+def _table_columns(db, table):
+    rows = db.execute(f'PRAGMA table_info({_quote_ident(table)})').fetchall()
+    return sorted(row[1] for row in rows if isinstance(row[1], str))
+
+
 def _link_ids(db, card_id):
     available = k.columns(db, 'task_links')
     if not {'parent_id', 'child_id'} <= available:
         return [], []
-    parents = [row['parent_id'] for row in db.execute(
-        'SELECT parent_id FROM task_links WHERE child_id = ? ORDER BY parent_id', (card_id,))]
-    children = [row['child_id'] for row in db.execute(
-        'SELECT child_id FROM task_links WHERE parent_id = ? ORDER BY child_id', (card_id,))]
+    parents = [row[0] for row in db.execute(
+        'SELECT parent_id FROM task_links WHERE child_id = ? ORDER BY parent_id LIMIT ?',
+        (card_id, MAX_GRAPH_NODES + 1))]
+    children = [row[0] for row in db.execute(
+        'SELECT child_id FROM task_links WHERE parent_id = ? ORDER BY child_id LIMIT ?',
+        (card_id, MAX_GRAPH_NODES + 1))]
+    if len(parents) > MAX_GRAPH_NODES or len(children) > MAX_GRAPH_NODES:
+        raise b.BridgeError('Card dependency graph is too large to evaluate safely')
     return parents, children
 
 
@@ -118,7 +139,10 @@ def _linked_statuses(db, card_id, relation):
     other = 'parent_id' if relation == 'parents' else 'child_id'
     rows = db.execute(
         f'SELECT t.id AS id, t.status AS status, t.assignee AS assignee FROM task_links l '
-        f'JOIN tasks t ON t.id = l.{other} WHERE l.{match} = ? ORDER BY t.id', (card_id,))
+        f'JOIN tasks t ON t.id = l.{other} WHERE l.{match} = ? ORDER BY t.id LIMIT ?',
+        (card_id, MAX_GRAPH_NODES + 1)).fetchall()
+    if len(rows) > MAX_GRAPH_NODES:
+        raise b.BridgeError('Card dependency graph is too large to evaluate safely')
     return [dict(id=row['id'], status=row['status'], assignee=row['assignee']) for row in rows]
 
 
@@ -150,9 +174,15 @@ def _would_cycle(db, parent_id, child_id):
             return True
         if node in seen:
             continue
+        if len(seen) >= MAX_GRAPH_NODES:
+            raise b.BridgeError('Dependency graph is too large to evaluate safely')
         seen.add(node)
-        stack.extend(row['child_id'] for row in db.execute(
-            'SELECT child_id FROM task_links WHERE parent_id = ?', (node,)))
+        rows = db.execute(
+            'SELECT child_id FROM task_links WHERE parent_id = ? LIMIT ?',
+            (node, MAX_GRAPH_NODES + 1)).fetchall()
+        if len(rows) > MAX_GRAPH_NODES:
+            raise b.BridgeError('Dependency graph is too large to evaluate safely')
+        stack.extend(row[0] for row in rows)
     return False
 
 
@@ -171,47 +201,81 @@ def _safe_value(value):
     return str(value)
 
 
-def card_revision(db, card_id):
-    """Hash the stored card content, dependency edges and latest related rows.
+def _digest_feed(hasher, obj):
+    hasher.update(json.dumps(obj, sort_keys=True, ensure_ascii=True,
+                             separators=(',', ':')).encode('utf-8'))
+    hasher.update(b'\n')
 
-    The revision covers only fields that exist in the local schema, sorted parent
-    and child ids from ``task_links`` and the newest row id per related table, so
-    any card, dependency, comment, run, event or attachment change invalidates a
-    receipt bound to it. Only the digest is returned.
+
+def _revision_digest(db, card_id):
+    """Hash all stored card fields, links and related rows for ``card_id``.
+
+    Every column of the card row is covered, along with every row linked to the
+    card and every related comment, run, event or attachment row (including
+    in-place updates to existing rows), bounded by ``MAX_REVISION_ROWS``.
     """
-    available = k.columns(db, 'tasks')
-    fields = [field for field in REVISION_FIELDS if field in available]
-    if 'id' not in fields:
+    task_cols = _table_columns(db, 'tasks')
+    if 'id' not in task_cols:
         return None
-    row = db.execute(f"SELECT {', '.join(fields)} FROM tasks WHERE id = ?", (card_id,)).fetchone()
+    selected = ', '.join(_quote_ident(col) for col in task_cols)
+    row = db.execute(f'SELECT {selected} FROM tasks WHERE id = ?', (card_id,)).fetchone()
     if row is None:
         return None
-    content = {field: _safe_value(row[field]) for field in fields}
-    parents, children = _link_ids(db, card_id)
-    content['parents'] = parents
-    content['children'] = children
-    markers = {}
+    hasher = hashlib.sha256()
+    _digest_feed(hasher, {col: _safe_value(row[i]) for i, col in enumerate(task_cols)})
+    link_cols = _table_columns(db, 'task_links')
+    _digest_feed(hasher, 'task_links')
+    if {'parent_id', 'child_id'} <= set(link_cols):
+        selected = ', '.join(_quote_ident(col) for col in link_cols)
+        rows = db.execute(
+            f'SELECT {selected} FROM task_links WHERE parent_id = ? OR child_id = ? '
+            f'ORDER BY {selected}', (card_id, card_id)).fetchmany(MAX_REVISION_ROWS + 1)
+        if len(rows) > MAX_REVISION_ROWS:
+            raise ValueError('Card dependency state is too large to revision safely')
+        _digest_feed(hasher, len(rows))
+        for item in rows:
+            _digest_feed(hasher, [_safe_value(item[i]) for i in range(len(link_cols))])
+    else:
+        _digest_feed(hasher, 0)
     for table in MARKER_TABLES:
-        columns = k.columns(db, table)
-        if 'id' not in columns:
+        cols = _table_columns(db, table)
+        _digest_feed(hasher, table)
+        if not cols:
+            _digest_feed(hasher, 0)
             continue
-        if 'task_id' in columns:
-            found = db.execute(f'SELECT MAX(id) FROM {table} WHERE task_id = ?',
-                               (card_id,)).fetchone()[0]
+        selected = ', '.join(_quote_ident(col) for col in cols)
+        if 'task_id' in cols:
+            query = (f'SELECT {selected} FROM {_quote_ident(table)} '
+                     f'WHERE task_id = ? ORDER BY {selected}')
+            params = (card_id,)
         else:
-            found = db.execute(f'SELECT MAX(id) FROM {table}').fetchone()[0]
-        markers[table] = found or 0
-    content['markers'] = markers
-    payload = json.dumps(content, sort_keys=True, ensure_ascii=True, separators=(',', ':'))
-    return hashlib.sha256(payload.encode('utf-8')).hexdigest()
+            query = f'SELECT {selected} FROM {_quote_ident(table)} ORDER BY {selected}'
+            params = ()
+        rows = db.execute(query, params).fetchmany(MAX_REVISION_ROWS + 1)
+        if len(rows) > MAX_REVISION_ROWS:
+            raise ValueError('Card history is too large to revision safely')
+        _digest_feed(hasher, len(rows))
+        for item in rows:
+            _digest_feed(hasher, [_safe_value(item[i]) for i in range(len(cols))])
+    return hasher.hexdigest()
+
+
+def card_revision(db, card_id):
+    """Return a deterministic digest covering the card and all related state."""
+    try:
+        return _revision_digest(db, card_id)
+    except ValueError as exc:
+        raise b.BridgeError(str(exc)) from None
+
+
+def _snapshot_in_db(db, card_id):
+    return (card_revision(db, card_id), _dependencies(db, card_id),
+            _linked_statuses(db, card_id, 'parents'))
 
 
 def _snapshot(card_id):
     with b._read_sqlite(b.KANBAN_DB, allow_closed_wal=True) as db:
-        revision = card_revision(db, card_id)
-        dependencies = _dependencies(db, card_id)
-        parents = _linked_statuses(db, card_id, 'parents')
-    return revision, dependencies, parents
+        return _snapshot_in_db(db, card_id)
 
 
 def _revision_now(card_id):
@@ -219,6 +283,16 @@ def _revision_now(card_id):
     if revision is None:
         raise b.BridgeError('Card no longer exists. Re-read the board before retrying.')
     return revision
+
+
+def _read_card_in_db(db, card_id, tier):
+    _validate_card_id(card_id)
+    row = next(iter(k.task_rows(db, card_id=card_id)), None)
+    if row is None:
+        return None
+    card = dict(row)
+    k.authorized(card.get('assignee'), tier)
+    return card
 
 
 def _state_hash(parent_revision, child_revision):
@@ -250,7 +324,7 @@ def _trusted_base(create=False):
     if (stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode)
             or info.st_uid != os.getuid()):
         raise b.BridgeError('Refusing private review store: untrusted directory')
-    if create and stat.S_IMODE(info.st_mode) & 0o077:
+    if stat.S_IMODE(info.st_mode) & 0o077:
         raise b.BridgeError('Refusing private review store: untrusted directory')
     return base
 
@@ -259,10 +333,64 @@ def _store_path():
     return b.BASE / STORE_NAME
 
 
+def _sidecars_trusted(path):
+    for suffix in STORE_SIDECARS:
+        sidecar = Path(str(path) + suffix)
+        try:
+            info = sidecar.lstat()
+        except FileNotFoundError:
+            continue
+        except OSError:
+            return False
+        if (stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode)
+                or info.st_uid != os.getuid() or info.st_nlink != 1
+                or stat.S_IMODE(info.st_mode) & 0o077):
+            return False
+    return True
+
+
+def _store_table_state(db, table):
+    """Validate the private store schema and return 'ok', 'missing' or 'untrusted'."""
+    try:
+        objects = db.execute(
+            "SELECT type, name FROM sqlite_master WHERE type IN ('trigger', 'view') "
+            "LIMIT 1").fetchone()
+        if objects is not None:
+            return 'untrusted'
+        tables = {row['name'] for row in db.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'table'")}
+        if not tables <= set(TABLE_FIELDS) | {'sqlite_sequence'}:
+            return 'untrusted'
+        entry = db.execute("SELECT type FROM sqlite_master WHERE name = ?",
+                           (table,)).fetchone()
+        if entry is None:
+            return 'missing'
+        if entry['type'] != 'table':
+            return 'untrusted'
+        info = db.execute(f'PRAGMA table_info({_quote_ident(table)})').fetchall()
+        columns = {row['name']: row for row in info}
+        expected = set(TABLE_FIELDS[table])
+        if not expected <= set(columns):
+            return 'untrusted'
+        id_info = columns.get('id')
+        if (id_info is None or (id_info['type'] or '').upper() != 'INTEGER'
+                or id_info['pk'] != 1):
+            return 'untrusted'
+        return 'ok'
+    except sqlite3.Error:
+        return 'untrusted'
+
+
+def _store_schema_trusted(db):
+    return all(_store_table_state(db, table) == 'ok' for table in TABLE_FIELDS)
+
+
 @contextmanager
 def _write_db():
     base = _trusted_base(True)
     path = base / STORE_NAME
+    if not _sidecars_trusted(path):
+        raise b.BridgeError('Refusing private review store: untrusted sidecar')
     try:
         fd = os.open(path, os.O_CREAT | os.O_RDWR | getattr(os, 'O_NOFOLLOW', 0), 0o600)
     except OSError:
@@ -303,6 +431,8 @@ def _write_db():
             db.executescript(REVIEW_SCHEMA)
         except sqlite3.Error:
             raise b.BridgeError('Private review store schema is unavailable') from None
+        if not _store_schema_trusted(db):
+            raise b.BridgeError('Refusing private review store: untrusted schema')
         try:
             with db:
                 yield db
@@ -367,18 +497,30 @@ def _read_records(table, card_id, limit=RECENT):
         return [], 'unavailable'
     if (stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode)
             or info.st_uid != os.getuid() or info.st_nlink != 1
-            or stat.S_IMODE(info.st_mode) & 0o077):
+            or stat.S_IMODE(info.st_mode) & 0o077
+            or not _sidecars_trusted(path)):
         return [], 'unavailable'
     try:
         with b._read_sqlite(path, allow_closed_wal=True) as db:
-            if table not in {row['name'] for row in db.execute(
-                    "SELECT name FROM sqlite_master WHERE type = 'table'")}:
+            state = _store_table_state(db, table)
+            if state == 'missing':
                 return [], 'not_present'
-            if not set(fields) <= k.columns(db, table):
+            if state != 'ok':
                 return [], 'unavailable'
-            selected = ', '.join(fields)
+            selected_parts = []
+            for field in fields:
+                if field == 'id':
+                    selected_parts.append(
+                        "CASE WHEN typeof(id) = 'integer' THEN id ELSE NULL END AS id")
+                else:
+                    quoted = _quote_ident(field)
+                    selected_parts.append(
+                        f"CASE WHEN typeof({quoted}) = 'text' "
+                        f"THEN substr({quoted}, 1, {READ_TEXT_LIMIT}) ELSE NULL END AS {quoted}")
+            selected = ', '.join(selected_parts)
             rows = [dict(row) for row in db.execute(
-                f'SELECT {selected} FROM {table} WHERE card_id = ? ORDER BY id DESC LIMIT ?',
+                f'SELECT {selected} FROM {_quote_ident(table)} '
+                f'WHERE card_id = ? ORDER BY id DESC LIMIT ?',
                 (card_id, limit))]
     except b.BridgeError:
         return [], 'unavailable'
@@ -389,7 +531,7 @@ def _read_records(table, card_id, limit=RECENT):
 def _store_status(*states):
     if all(state == 'available' for state in states):
         return 'available'
-    if all(state != 'available' for state in states) and 'not_present' in states:
+    if all(state == 'not_present' for state in states):
         return 'not_present'
     return 'unavailable'
 
@@ -421,31 +563,224 @@ def _insert_receipt(card_id, revision, card_revision, decision, reviewer, summar
 # --------------------------------------------------------------------------------------
 
 KANBAN_NATIVE_GOV = """
-import json, os, sys
+import hashlib, json, os, sqlite3, stat, sys
 from contextlib import closing
 from pathlib import Path
+
+def _rev_quote(name):
+    return '"' + str(name).replace('"', '""') + '"'
+
+def _rev_columns(db, table):
+    try:
+        rows = db.execute(f'PRAGMA table_info({_rev_quote(table)})').fetchall()
+    except Exception:
+        return []
+    return sorted(row[1] for row in rows if isinstance(row[1], str))
+
+def _rev_safe(value):
+    if value is None or isinstance(value, (int, float, str)):
+        return value
+    if isinstance(value, bytes):
+        return value.hex()
+    return str(value)
+
+def _rev_feed(hasher, obj):
+    hasher.update(json.dumps(obj, sort_keys=True, ensure_ascii=True,
+                             separators=(',', ':')).encode('utf-8'))
+    hasher.update(b'\\n')
+
+def _rev_digest(db, card_id):
+    task_cols = _rev_columns(db, 'tasks')
+    if 'id' not in task_cols:
+        return None
+    selected = ', '.join(_rev_quote(col) for col in task_cols)
+    row = db.execute(f'SELECT {selected} FROM tasks WHERE id = ?', (card_id,)).fetchone()
+    if row is None:
+        return None
+    hasher = hashlib.sha256()
+    _rev_feed(hasher, {col: _rev_safe(row[i]) for i, col in enumerate(task_cols)})
+    link_cols = _rev_columns(db, 'task_links')
+    _rev_feed(hasher, 'task_links')
+    if {'parent_id', 'child_id'} <= set(link_cols):
+        selected = ', '.join(_rev_quote(col) for col in link_cols)
+        rows = db.execute(
+            f'SELECT {selected} FROM task_links WHERE parent_id = ? OR child_id = ? '
+            f'ORDER BY {selected}', (card_id, card_id)).fetchmany(10001)
+        if len(rows) > 10000:
+            raise ValueError('Card dependency state is too large to revision safely')
+        _rev_feed(hasher, len(rows))
+        for item in rows:
+            _rev_feed(hasher, [_rev_safe(item[i]) for i in range(len(link_cols))])
+    else:
+        _rev_feed(hasher, 0)
+    for table in ('task_comments', 'task_runs', 'task_events', 'task_attachments'):
+        cols = _rev_columns(db, table)
+        _rev_feed(hasher, table)
+        if not cols:
+            _rev_feed(hasher, 0)
+            continue
+        selected = ', '.join(_rev_quote(col) for col in cols)
+        if 'task_id' in cols:
+            query = (f'SELECT {selected} FROM {_rev_quote(table)} '
+                     f'WHERE task_id = ? ORDER BY {selected}')
+            params = (card_id,)
+        else:
+            query = f'SELECT {selected} FROM {_rev_quote(table)} ORDER BY {selected}'
+            params = ()
+        rows = db.execute(query, params).fetchmany(10001)
+        if len(rows) > 10000:
+            raise ValueError('Card history is too large to revision safely')
+        _rev_feed(hasher, len(rows))
+        for item in rows:
+            _rev_feed(hasher, [_rev_safe(item[i]) for i in range(len(cols))])
+    return hasher.hexdigest()
+
+def _has_table(db, table):
+    return db.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?",
+                      (table,)).fetchone() is not None
+
 p = json.load(sys.stdin)
+db_path = Path(p['db'])
+try:
+    board_stat = os.lstat(db_path)
+except OSError:
+    raise ValueError('Board is unavailable')
+if (stat.S_ISLNK(board_stat.st_mode) or not stat.S_ISREG(board_stat.st_mode)
+        or board_stat.st_uid != os.getuid() or board_stat.st_nlink != 1):
+    raise ValueError('Board is not a trusted regular file')
+try:
+    check_fd = os.open(db_path, os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0)
+                       | getattr(os, 'O_NONBLOCK', 0))
+    try:
+        check_stat = os.fstat(check_fd)
+        if ((check_stat.st_dev, check_stat.st_ino)
+                != (board_stat.st_dev, board_stat.st_ino)):
+            raise ValueError('Board changed while opening')
+        header = os.read(check_fd, 100)
+    finally:
+        os.close(check_fd)
+except OSError:
+    raise ValueError('Board is unavailable')
+if len(header) < 100 or not header.startswith(b'SQLite format 3\\x00'):
+    raise ValueError('Board has an unsupported SQLite header')
+for suffix in ('-journal', '-wal', '-shm'):
+    sidecar = Path(str(db_path) + suffix)
+    try:
+        side_stat = os.lstat(sidecar)
+    except FileNotFoundError:
+        continue
+    except OSError:
+        raise ValueError('Board sidecar is unavailable')
+    if (stat.S_ISLNK(side_stat.st_mode) or not stat.S_ISREG(side_stat.st_mode)
+            or side_stat.st_uid != os.getuid() or side_stat.st_nlink != 1):
+        raise ValueError('Board sidecar is not trusted')
+
 os.environ.update(HERMES_HOME=p['home'], HERMES_KANBAN_DB=p['db'], PYTHONDONTWRITEBYTECODE='1')
 sys.dont_write_bytecode = True
 os.environ.pop('HERMES_KANBAN_BOARD', None)
 from hermes_cli import kanban_db as kb
-from hermes_cli.kanban_db_connect import connect
+
+def _open_board():
+    conn = sqlite3.connect(str(db_path), timeout=10)
+    try:
+        conn.row_factory = sqlite3.Row
+        if hasattr(kb, '_lossy_text'):
+            conn.text_factory = kb._lossy_text
+        conn.execute('PRAGMA foreign_keys=ON')
+        conn.execute('PRAGMA secure_delete=ON')
+        conn.execute('PRAGMA cell_size_check=ON')
+    except Exception:
+        conn.close()
+        raise
+    return conn
+
 action = p['action']
 result = {}
-with closing(connect(Path(p['db']))) as db:
+expected_revs = p.get('expected_revisions') or {}
+with closing(_open_board()) as db:
 
-    def guard():
-        task = kb.get_task(db, p['card_id'])
+    def guard_card(card_id):
+        task = kb.get_task(db, card_id)
         if task is None:
             raise ValueError('Card no longer exists')
+        expected = expected_revs.get(card_id)
+        if expected is not None and _rev_digest(db, card_id) != expected:
+            raise ValueError('Card changed since authorization')
+        return task
+
+    def guard():
+        task = guard_card(p['card_id'])
         for field, value in p['expected'].items():
             if getattr(task, field, None) != value:
                 raise ValueError('Card changed since authorization')
 
+    if expected_revs:
+        db.execute('CREATE TEMP TABLE bridge_guard (card_id TEXT PRIMARY KEY, revision TEXT NOT NULL)')
+        for card_id, revision in expected_revs.items():
+            db.execute('INSERT INTO bridge_guard (card_id, revision) VALUES (?, ?)',
+                       (card_id, revision))
+        db.execute('CREATE TEMP TABLE bridge_guard_state (done INTEGER NOT NULL)')
+        db.execute('INSERT INTO bridge_guard_state (done) VALUES (0)')
+        db.create_function('bridge_card_revision', 1,
+                           lambda card_id: _rev_digest(db, card_id) or '')
+        db.create_function('bridge_guard_card', 0, lambda: p.get('card_id') or '')
+        db.create_function('bridge_guard_edge_parent', 0, lambda: p.get('parent_id') or '')
+        db.create_function('bridge_guard_edge_child', 0, lambda: p.get('child_id') or '')
+        if action in ('review', 'complete'):
+            db.execute('''
+                CREATE TEMP TRIGGER bridge_guard_tasks BEFORE UPDATE ON main.tasks
+                WHEN OLD.id = bridge_guard_card()
+                     AND (SELECT done FROM bridge_guard_state) = 0
+                BEGIN
+                    SELECT CASE WHEN bridge_card_revision(OLD.id) IS NOT (
+                        SELECT revision FROM bridge_guard WHERE card_id = OLD.id)
+                        THEN RAISE(ABORT, 'Card changed since authorization') END;
+                    UPDATE bridge_guard_state SET done = 1;
+                END
+            ''')
+            for table, event, key in (
+                ('task_events', 'INSERT', 'NEW'),
+                ('task_runs', 'INSERT', 'NEW'),
+                ('task_runs', 'UPDATE', 'OLD'),
+                ('task_comments', 'INSERT', 'NEW'),
+                ('task_attachments', 'INSERT', 'NEW'),
+            ):
+                if not _has_table(db, table) or 'task_id' not in _rev_columns(db, table):
+                    continue
+                db.execute(f'''
+                    CREATE TEMP TRIGGER bridge_guard_{table}_{event.lower()}
+                    BEFORE {event} ON main.{table}
+                    WHEN {key}.task_id = bridge_guard_card()
+                         AND (SELECT done FROM bridge_guard_state) = 0
+                    BEGIN
+                        SELECT CASE WHEN bridge_card_revision({key}.task_id) IS NOT (
+                            SELECT revision FROM bridge_guard WHERE card_id = {key}.task_id)
+                            THEN RAISE(ABORT, 'Card changed since authorization') END;
+                        UPDATE bridge_guard_state SET done = 1;
+                    END
+                ''')
+        if action in ('link', 'unlink') and _has_table(db, 'task_links'):
+            for event, key in (('INSERT', 'NEW'), ('DELETE', 'OLD')):
+                db.execute(f'''
+                    CREATE TEMP TRIGGER bridge_guard_links_{event.lower()}
+                    BEFORE {event} ON main.task_links
+                    WHEN {key}.parent_id = bridge_guard_edge_parent()
+                         AND {key}.child_id = bridge_guard_edge_child()
+                         AND (SELECT done FROM bridge_guard_state) = 0
+                    BEGIN
+                        SELECT CASE WHEN bridge_card_revision({key}.parent_id) IS NOT (
+                                         SELECT revision FROM bridge_guard WHERE card_id = {key}.parent_id)
+                                       OR bridge_card_revision({key}.child_id) IS NOT (
+                                         SELECT revision FROM bridge_guard WHERE card_id = {key}.child_id)
+                            THEN RAISE(ABORT, 'Card changed since authorization') END;
+                        UPDATE bridge_guard_state SET done = 1;
+                    END
+                ''')
+        db.commit()
+
     if action in ('link', 'unlink'):
         for card_id in (p['parent_id'], p['child_id']):
-            if kb.get_task(db, card_id) is None:
-                raise ValueError('Card no longer exists')
+            guard_card(card_id)
         if action == 'link':
             result['gated'] = bool(kb.link_tasks(db, p['parent_id'], p['child_id']))
         else:
@@ -496,15 +831,18 @@ def _link_view(dependencies, side, card_id, status, added):
 def add_kanban_dependency(parent_id: str, child_id: str, dry_run: bool = True) -> dict:
     """Preview or add a native Kanban dependency so an unfinished parent gates the child."""
     _validate_dry_run(dry_run)
-    parent = k.read_card(parent_id, 'operate')
-    if parent is None:
+    _validate_card_id(parent_id)
+    if not k.present(b.KANBAN_DB):
         return dict(code='card_not_found', applied=False)
-    child = k.read_card(child_id, 'operate')
-    if child is None:
-        return dict(code='card_not_found', applied=False)
-    if parent_id == child_id:
-        return dict(code='invalid_dependency', applied=False)
     with b._read_sqlite(b.KANBAN_DB, allow_closed_wal=True) as db:
+        parent = _read_card_in_db(db, parent_id, 'operate')
+        if parent is None:
+            return dict(code='card_not_found', applied=False)
+        child = _read_card_in_db(db, child_id, 'operate')
+        if child is None:
+            return dict(code='card_not_found', applied=False)
+        if parent_id == child_id:
+            return dict(code='invalid_dependency', applied=False)
         before = dict(parent=_dependencies(db, parent_id), child=_dependencies(db, child_id))
         cycle = _would_cycle(db, parent_id, child_id)
         linked = _linked(db, parent_id, child_id)
@@ -527,7 +865,11 @@ def add_kanban_dependency(parent_id: str, child_id: str, dry_run: bool = True) -
                                    would_demote=would_demote, parent_revision=parent_revision,
                                    child_revision=child_revision)
     try:
-        result = _native(dict(action='link', parent_id=parent_id, child_id=child_id))
+        result = _native(dict(
+            action='link', parent_id=parent_id, child_id=child_id,
+            expected_revisions={parent_id: parent_revision, child_id: child_revision}))
+        if not isinstance(result, dict):
+            raise b.BridgeError('Hermes returned an invalid response')
     except b.BridgeError:
         raise b.BridgeError(
             'Hermes refused the dependency change. Re-read both cards before retrying.') from None
@@ -552,15 +894,18 @@ def add_kanban_dependency(parent_id: str, child_id: str, dry_run: bool = True) -
 def remove_kanban_dependency(parent_id: str, child_id: str, dry_run: bool = True) -> dict:
     """Preview or remove a native Kanban dependency and re-evaluate the child."""
     _validate_dry_run(dry_run)
-    parent = k.read_card(parent_id, 'operate')
-    if parent is None:
+    _validate_card_id(parent_id)
+    if not k.present(b.KANBAN_DB):
         return dict(code='card_not_found', applied=False)
-    child = k.read_card(child_id, 'operate')
-    if child is None:
-        return dict(code='card_not_found', applied=False)
-    if parent_id == child_id:
-        return dict(code='invalid_dependency', applied=False)
     with b._read_sqlite(b.KANBAN_DB, allow_closed_wal=True) as db:
+        parent = _read_card_in_db(db, parent_id, 'operate')
+        if parent is None:
+            return dict(code='card_not_found', applied=False)
+        child = _read_card_in_db(db, child_id, 'operate')
+        if child is None:
+            return dict(code='card_not_found', applied=False)
+        if parent_id == child_id:
+            return dict(code='invalid_dependency', applied=False)
         before = dict(parent=_dependencies(db, parent_id), child=_dependencies(db, child_id))
         linked = _linked(db, parent_id, child_id)
         parent_revision = card_revision(db, parent_id)
@@ -576,7 +921,11 @@ def remove_kanban_dependency(parent_id: str, child_id: str, dry_run: bool = True
                                    parent_revision=parent_revision,
                                    child_revision=child_revision)
     try:
-        result = _native(dict(action='unlink', parent_id=parent_id, child_id=child_id))
+        result = _native(dict(
+            action='unlink', parent_id=parent_id, child_id=child_id,
+            expected_revisions={parent_id: parent_revision, child_id: child_revision}))
+        if not isinstance(result, dict):
+            raise b.BridgeError('Hermes returned an invalid response')
     except b.BridgeError:
         raise b.BridgeError(
             'Hermes refused the dependency change. Re-read both cards before retrying.') from None
@@ -621,15 +970,19 @@ def request_kanban_review(card_id: str, revision: str, summary: str = '',
     _validate_dry_run(dry_run)
     _validate_revision(revision)
     summary_value = _redacted_text(summary, 'summary', MAX_SUMMARY)
-    card = k.read_card(card_id, 'operate')
-    if card is None:
+    _validate_card_id(card_id)
+    if not k.present(b.KANBAN_DB):
         return dict(code='card_not_found', applied=False)
-    if card.get('status') not in REVIEWABLE_STATUSES:
-        return dict(code='card_not_reviewable', status=card.get('status'), applied=False)
-    reviewer = _resolve_reviewer(card, reviewer_bot)
-    card_revision_now, dependencies, parents = _snapshot(card_id)
+    with b._read_sqlite(b.KANBAN_DB, allow_closed_wal=True) as db:
+        card = _read_card_in_db(db, card_id, 'operate')
+        if card is None:
+            return dict(code='card_not_found', applied=False)
+        if card.get('status') not in REVIEWABLE_STATUSES:
+            return dict(code='card_not_reviewable', status=card.get('status'), applied=False)
+        card_revision_now, dependencies, parents = _snapshot_in_db(db, card_id)
     if card_revision_now is None:
         return dict(code='card_not_found', applied=False)
+    reviewer = _resolve_reviewer(card, reviewer_bot)
     if dry_run:
         return dict(card=k.public_row(card), reviewer=reviewer or None, revision=revision,
                     card_revision=card_revision_now, action='review_handoff',
@@ -637,17 +990,21 @@ def request_kanban_review(card_id: str, revision: str, summary: str = '',
                     dependencies_ready=not _depends_on_pending(parents), applied=False)
     payload = dict(action='review', card_id=card_id,
                    expected=dict(assignee=card.get('assignee'), status=card.get('status')),
+                   expected_revisions={card_id: card_revision_now},
                    summary=summary_value or None, metadata={'hub_revision': revision},
                    reviewer=reviewer or None)
     try:
         result = _native(payload)
+        if not isinstance(result, dict):
+            raise b.BridgeError('Hermes returned an invalid response')
     except b.BridgeError:
         raise b.BridgeError(
             'Hermes refused the review handoff or did not persist it. Re-read the card '
             'before retrying.') from None
     if not result.get('ok'):
+        reason_text = str(result.get('reason') or 'review request refused')[:2000]
         return dict(code='review_request_failed',
-                    error=w.redact(str(result.get('reason') or 'review request refused'))[:300],
+                    error=w.redact(reason_text)[:300],
                     card_id=card_id, revision=revision, applied=False)
     after = k.read_card(card_id, 'operate')
     if after is None or after.get('status') != 'review':
@@ -687,11 +1044,18 @@ def record_kanban_review_receipt(card_id: str, revision: str, decision: str,
     if not isinstance(decision, str) or decision not in DECISIONS:
         raise b.BridgeError("decision must be 'approved' or 'changes_requested'")
     summary_value = _redacted_text(summary, 'summary', MAX_SUMMARY)
-    card = k.read_card(card_id, 'operate')
-    if card is None:
+    _validate_card_id(card_id)
+    if not k.present(b.KANBAN_DB):
         return dict(code='card_not_found', applied=False)
-    if card.get('status') != 'review':
-        return dict(code='card_not_in_review', status=card.get('status'), applied=False)
+    with b._read_sqlite(b.KANBAN_DB, allow_closed_wal=True) as db:
+        card = _read_card_in_db(db, card_id, 'operate')
+        if card is None:
+            return dict(code='card_not_found', applied=False)
+        if card.get('status') != 'review':
+            return dict(code='card_not_in_review', status=card.get('status'), applied=False)
+        card_revision_now = card_revision(db, card_id)
+    if card_revision_now is None:
+        return dict(code='card_not_found', applied=False)
     handoffs, store = _read_records('review_handoffs', card_id, 1)
     if store != 'available':
         return dict(code='review_handoff_required', store=store, applied=False)
@@ -701,7 +1065,10 @@ def record_kanban_review_receipt(card_id: str, revision: str, decision: str,
     if handoff['revision'] != revision:
         return dict(code='revision_mismatch', handoff_revision=handoff['revision'],
                     revision=revision, applied=False)
-    card_revision_now = _revision_now(card_id)
+    if handoff['card_revision'] != card_revision_now:
+        return dict(code='review_handoff_invalidated',
+                    reason='card revision changed since review handoff',
+                    card_revision=card_revision_now, handoff=handoff, applied=False)
     reviewer = card.get('assignee') or ''
     if dry_run:
         return dict(card=k.public_row(card),
@@ -721,7 +1088,8 @@ def record_kanban_review_receipt(card_id: str, revision: str, decision: str,
 # Completion
 # --------------------------------------------------------------------------------------
 
-def _completion_check(card_id, revision, *, apply=False):
+def _completion_check(card_id, revision, *, apply=False, card_revision_now=None,
+                      dependencies=None, parents=None):
     """Return (refusal, card_revision, receipt) for a completion attempt."""
     receipts, store = _read_records('review_receipts', card_id, RECENT)
     if store != 'available':
@@ -732,7 +1100,8 @@ def _completion_check(card_id, revision, *, apply=False):
     if not receipts:
         return dict(code='review_receipt_required', applied=False), None, None
     receipt = receipts[0]
-    card_revision_now = _revision_now(card_id)
+    if card_revision_now is None:
+        card_revision_now = _revision_now(card_id)
     if receipt['decision'] != 'approved':
         return dict(code='review_changes_requested', decision=receipt['decision'],
                     receipt=receipt, applied=False), card_revision_now, receipt
@@ -741,9 +1110,9 @@ def _completion_check(card_id, revision, *, apply=False):
                     reason='card revision changed since approval',
                     card_revision=card_revision_now, receipt=receipt,
                     applied=False), card_revision_now, receipt
-    with b._read_sqlite(b.KANBAN_DB, allow_closed_wal=True) as db:
-        dependencies = _dependencies(db, card_id)
-        parents = _linked_statuses(db, card_id, 'parents')
+    if dependencies is None or parents is None:
+        with b._read_sqlite(b.KANBAN_DB, allow_closed_wal=True) as db:
+            dependencies, parents = _snapshot_in_db(db, card_id)[1:]
     blocking = [parent for parent in parents if parent.get('status') not in SETTLED_STATUSES]
     if blocking:
         return dict(code='dependencies_unsatisfied', status='blocked',
@@ -763,17 +1132,25 @@ def complete_kanban_card(card_id: str, revision: str, result: str = '', summary:
     _validate_revision(revision)
     result_value = _redacted_text(result, 'result', MAX_RESULT)
     summary_value = _redacted_text(summary, 'summary', MAX_SUMMARY)
-    card = k.read_card(card_id, 'operate')
-    if card is None:
+    _validate_card_id(card_id)
+    if not k.present(b.KANBAN_DB):
         return dict(code='card_not_found', applied=False)
-    if card.get('status') not in COMPLETABLE_STATUSES:
-        return dict(code='card_not_completable', status=card.get('status'), applied=False)
+    with b._read_sqlite(b.KANBAN_DB, allow_closed_wal=True) as db:
+        card = _read_card_in_db(db, card_id, 'operate')
+        if card is None:
+            return dict(code='card_not_found', applied=False)
+        if card.get('status') not in COMPLETABLE_STATUSES:
+            return dict(code='card_not_completable', status=card.get('status'), applied=False)
+        card_revision_now, dependencies, parents = _snapshot_in_db(db, card_id)
+    if card_revision_now is None:
+        return dict(code='card_not_found', applied=False)
     evidence = (result_value.strip() or summary_value.strip()
                 or str(card.get('result') or '').strip())
     if not evidence and card.get('status') != 'review':
         raise b.BridgeError('Completion requires result evidence')
-    refusal, card_revision_now, receipt = _completion_check(card_id, revision,
-                                                            apply=not dry_run)
+    refusal, card_revision_now, receipt = _completion_check(
+        card_id, revision, apply=not dry_run, card_revision_now=card_revision_now,
+        dependencies=dependencies, parents=parents)
     if refusal is not None:
         return refusal
     if dry_run:
@@ -781,9 +1158,12 @@ def complete_kanban_card(card_id: str, revision: str, result: str = '', summary:
                     card_revision=card_revision_now, receipt=receipt, applied=False)
     payload = dict(action='complete', card_id=card_id,
                    expected=dict(assignee=card.get('assignee'), status=card.get('status')),
+                   expected_revisions={card_id: card_revision_now},
                    result=result_value or None, summary=summary_value or None)
     try:
         applied = _native(payload)
+        if not isinstance(applied, dict):
+            raise b.BridgeError('Hermes returned an invalid response')
     except b.BridgeError:
         raise b.BridgeError(
             'Hermes refused the completion or the card changed. Re-read the card before '
@@ -808,10 +1188,14 @@ def complete_kanban_card(card_id: str, revision: str, result: str = '', summary:
 
 def get_kanban_card_review(card_id: str) -> dict:
     """Read a visible card's dependencies, review handoffs and receipt state."""
-    card = k.read_card(card_id, 'read')
-    if card is None:
+    _validate_card_id(card_id)
+    if not k.present(b.KANBAN_DB):
         return dict(code='card_not_found', observed_at=w.now())
-    card_revision_now, dependencies, parents = _snapshot(card_id)
+    with b._read_sqlite(b.KANBAN_DB, allow_closed_wal=True) as db:
+        card = _read_card_in_db(db, card_id, 'read')
+        if card is None:
+            return dict(code='card_not_found', observed_at=w.now())
+        card_revision_now, dependencies, parents = _snapshot_in_db(db, card_id)
     if card_revision_now is None:
         return dict(code='card_not_found', observed_at=w.now())
     handoffs, handoff_store = _read_records('review_handoffs', card_id)
