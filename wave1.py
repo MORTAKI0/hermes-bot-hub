@@ -435,9 +435,18 @@ def cron_home(home):
     return path
 
 
+MAX_JOBS_FILE_BYTES = 8 * 1024 * 1024
+
+
 def jobs_raw(home):
-    raw = b._trusted_read_text(cron_home(home) / 'jobs.json')
-    data = json.loads(raw) if raw else []
+    path = cron_home(home) / 'jobs.json'
+    if path.is_symlink():
+        raise b.BridgeError('Refusing jobs.json: untrusted file')
+    raw = b._trusted_read_text(path, max_bytes=MAX_JOBS_FILE_BYTES)
+    try:
+        data = json.loads(raw) if raw else []
+    except (ValueError, TypeError, RecursionError, OverflowError):
+        raise b.BridgeError('Invalid jobs file') from None
     rows = data.get('jobs', []) if isinstance(data, dict) else data
     if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
         raise b.BridgeError('Invalid jobs file')
@@ -737,14 +746,23 @@ def get_bot_status(bot: str, stale_after_seconds: int = 120) -> dict:
                 note='Gateway status reflects liveness and Bot Hub API key only; check provider_authenticated and inference_ready (or test_bot_inference) for model readiness.')
 
 
-def ledger(home, filename, table):
+def ledger(home, filename, table, max_rows=None):
+    if max_rows is not None and (type(max_rows) is not int or max_rows < 1):
+        raise b.BridgeError('Invalid ledger row limit')
     path = cron_home(home) / filename
+    if path.is_symlink():
+        raise b.BridgeError(f'Refusing {filename}: untrusted file')
     if not path.exists():
         return []
     # Reuse the audited SQLite opener, including ownership, WAL sidecar and inode checks.
     with b._read_sqlite(path, allow_closed_wal=True) as db:
         try:
-            return [dict(row) for row in db.execute('SELECT * FROM ' + table)]
+            query = 'SELECT * FROM ' + table
+            params = ()
+            if max_rows is not None:
+                query += ' LIMIT ?'
+                params = (max_rows,)
+            return [dict(row) for row in db.execute(query, params)]
         except sqlite3.Error:
             return []
 
