@@ -196,7 +196,7 @@ def _resolve_source_policy_value(bot, value):
         elif '*' in value:
             value = value['*']
         else:
-            raise b.BridgeError('Invalid policy file; access denied')
+            return set()
     return _validate_source_list(value)
 
 
@@ -497,13 +497,18 @@ def _has_write_conflicts(db):
 
 
 def _read_schema_ok(db):
+    present = []
     for table, required in (('triggers', TRIGGER_COLUMNS),
                             ('event_deliveries', DELIVERY_COLUMNS)):
         columns = _table_columns(db, table)
         if columns is None:
+            present.append(False)
             continue
         if not required <= columns:
             return False
+        present.append(True)
+    if len(set(present)) != 1:
+        return False
     return not _has_write_conflicts(db)
 
 
@@ -776,12 +781,15 @@ def _derive_repository(source, payload):
 
 
 def _derive_event(payload, event_type):
-    if event_type:
-        return event_type
-    for key in ('event_type', 'event', 'action', 'object_kind'):
+    # Prefer signed payload tokens for allowlist filtering. Caller-supplied
+    # event_type metadata is only a fallback when the signed payload has none,
+    # so unsigned metadata cannot satisfy an action filter for another action.
+    for key in ('action', 'object_kind', 'event', 'event_type'):
         value = payload.get(key)
         if isinstance(value, str) and value:
             return value
+    if event_type:
+        return event_type
     return ''
 
 
@@ -885,7 +893,7 @@ def _evaluate_event(bot, home, job_id, source, payload, canonical_bytes, signatu
     repository = _derive_repository(source, payload)
     event_name = _derive_event(payload, event_type)
     safe_repository = _clean_text(repository, MAX_TEXT)
-    safe_event = _clean_text(event_name, MAX_EVENT_TYPE_CHARS)
+    safe_event = _clean_text(event_type or event_name, MAX_EVENT_TYPE_CHARS)
     allowed_repos = {item.casefold() for item in trigger['allowed_repositories']}
     repo_key = _ascii_lower(repository)
     if (repo_key is None or not REPO_RE.fullmatch(repository)
@@ -1283,7 +1291,8 @@ async def ingest_event_trigger(bot: str, job_id: str, source: str, payload: dict
                 dispatch_result.get('error') or dispatch_result.get('code')
                 or 'Job dispatch failed',
                 context.get('secret'), signature)
-            code_text = _clean_text(dispatch_result.get('code'), 64)
+            code_text = _clean_text(
+                _redact_error(dispatch_result.get('code'), context.get('secret'), signature), 64)
             reason = code_text or 'dispatch_failed'
         else:
             status = 'dispatched'
@@ -1404,8 +1413,8 @@ def get_event_trigger(bot: str, job_id: str = '') -> dict:
                         else:
                             rows = db.execute(
                                 'SELECT * FROM triggers WHERE bot=? '
-                                'ORDER BY updated_at DESC, job_id ASC LIMIT 101',
-                                (name,)).fetchall()
+                                'ORDER BY updated_at DESC, job_id ASC LIMIT ?',
+                                (name, MAX_TRIGGERS + 1)).fetchall()
                             has_more = len(rows) > MAX_TRIGGERS
                             rows = rows[:MAX_TRIGGERS]
                         for row in rows:
@@ -1448,7 +1457,7 @@ def get_event_trigger(bot: str, job_id: str = '') -> dict:
                 bot=name,
                 job_id=wanted,
                 trigger=None,
-                job=None,
+                job=_job_summary_for(home, wanted),
                 recent_deliveries=[],
                 store_available=True,
                 code='event_trigger_not_found',

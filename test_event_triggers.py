@@ -2965,5 +2965,212 @@ class EventTriggerTests(unittest.TestCase):
         self.assert_no_live_calls()
 
 
+    def test_event_type_metadata_cannot_override_signed_action_filter(self):
+        self.policy(allowed_bots=['alpha'], allowed_tiers=['read', 'operate'])
+        os.environ['WEBHOOK_SECRET'] = self.SECRET
+        trigger = et.configure_event_trigger(
+            'alpha', 'job1', 'github', 'env:WEBHOOK_SECRET',
+            ['acme/widgets'], ['opened'], dry_run=False)
+        before = self.snapshot()
+        audit_before = self.audit_bytes()
+
+        # Unsigned event_type metadata must not satisfy the action allowlist for
+        # a signed payload whose action is different.
+        closed = self.github_payload(action='closed')
+        closed_sig = self.sign(closed, self.SECRET)
+        spoof = self.simulate(
+            payload=closed, signature=closed_sig, event_type='opened')
+        self.assertTrue(spoof['signature_valid'])
+        self.assertFalse(spoof['matched'])
+        self.assertFalse(spoof['would_dispatch'])
+        self.assertEqual(spoof['reason'], 'action_not_allowed')
+        self.assertEqual(spoof['status'], 'filtered_out')
+        self.assertEqual(spoof['idempotency_key_fingerprint'], '')
+        self.assertEqual(spoof['event_type'], 'opened')
+        blocked = self.ingest(
+            payload=closed, signature=closed_sig, event_type='opened',
+            dry_run=False)
+        self.assertFalse(blocked['dispatched'])
+        self.assertFalse(blocked['applied'])
+        self.assertEqual(blocked['reason'], 'action_not_allowed')
+        self.assertEqual(self.db_rows('event_deliveries'), [])
+        self.assertEqual(self.snapshot(), before)
+        self.assertEqual(self.audit_bytes(), audit_before)
+
+        # Realistic header event_type is preserved as metadata while filtering
+        # still uses the signed payload action.
+        opened = self.github_payload(action='opened')
+        opened_sig = self.sign(opened, self.SECRET)
+        actual = self.simulate(
+            payload=opened, signature=opened_sig, event_type='pull_request')
+        self.assertTrue(actual['matched'])
+        self.assertTrue(actual['would_dispatch'])
+        self.assertEqual(actual['event_type'], 'pull_request')
+        self.assertEqual(actual['repository'], 'acme/widgets')
+        self.assertEqual(
+            actual['idempotency_key_fingerprint'],
+            self.fingerprint(opened)[0])
+
+        # event_type is a fallback when the signed payload has no action token
+        # (for example a ping-style event).
+        et.configure_event_trigger(
+            'alpha', 'job1', 'github', 'env:WEBHOOK_SECRET',
+            ['acme/widgets'], ['opened', 'ping'],
+            expected_revision=trigger['revision'], dry_run=False)
+        ping = {'repository': {'full_name': 'acme/widgets'}, 'zen': 'hello'}
+        ping_sig = self.sign(ping, self.SECRET)
+        fallback = self.simulate(
+            payload=ping, signature=ping_sig, event_type='ping')
+        self.assertTrue(fallback['matched'])
+        self.assertTrue(fallback['would_dispatch'])
+        self.assertEqual(fallback['event_type'], 'ping')
+        self.assert_no_live_calls()
+
+    def test_dispatch_error_code_secret_redacted_in_reason_store_and_audit(self):
+        self.policy(allowed_bots=['alpha'], allowed_tiers=['operate'])
+        os.environ['WEBHOOK_SECRET'] = self.SECRET
+        et.configure_event_trigger(
+            'alpha', 'job1', 'github', 'env:WEBHOOK_SECRET',
+            ['acme/widgets'], ['opened'], dry_run=False)
+        payload = self.github_payload(marker='code-secret', seq=1)
+        signature = self.sign(payload, self.SECRET)
+        with mock.patch.object(
+                v, 'run_bot_job', new_callable=mock.AsyncMock,
+                return_value={'code': self.SECRET, 'error': ''}) as run:
+            result = self.ingest(
+                payload=payload, signature=signature, dry_run=False)
+            self.assertEqual(run.await_count, 1)
+        self.assertFalse(result['dispatched'])
+        self.assertEqual(result['status'], 'dispatch_failed')
+        self.assertEqual(result['error'], '[REDACTED]')
+        self.assertEqual(result['reason'], '[REDACTED]')
+        self.assertEqual(result['audit']['outcome'], 'dispatch_failed')
+        serialized = json.dumps(result)
+        self.assertNotIn(self.SECRET, serialized)
+        self.assertNotIn(self.SECRET, (b.BASE / 'audit.jsonl').read_text())
+        self.assertNotIn(self.SECRET.encode(),
+                         (b.BASE / et.STORE_NAME).read_bytes())
+        rows = self.db_rows('event_deliveries')
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]['status'], 'dispatch_failed')
+        self.assertEqual(rows[0]['error'], '[REDACTED]')
+        replay = self.ingest(
+            payload=payload, signature=signature, dry_run=False)
+        self.assertTrue(replay['duplicate'])
+        self.assertFalse(replay['dispatched'])
+        self.assert_no_live_calls()
+
+    def test_partial_store_schema_fails_closed_for_all_paths(self):
+        params = dict(
+            bot='alpha', job_id='job1', source='github',
+            secret_ref='env:WEBHOOK_SECRET',
+            allowed_repositories=['acme/widgets'],
+            allowed_actions=['opened'], dry_run=True)
+        github = self.github_payload()
+        for dropped in ('triggers', 'event_deliveries'):
+            base = self.root / ('partial-schema-' + dropped)
+            base.mkdir(mode=0o700)
+            base.chmod(0o700)
+            db_path = base / et.STORE_NAME
+            with sqlite3.connect(db_path) as db:
+                db.executescript(et.SCHEMA)
+                db.execute('DROP TABLE ' + dropped)
+            os.chmod(db_path, 0o600)
+            with mock.patch.object(b, 'BASE', base):
+                before = self.snapshot(base)
+                with self.subTest(dropped=dropped):
+                    with self.assertRaisesRegex(b.BridgeError, et.STORE_UNAVAILABLE):
+                        et.configure_event_trigger(**params)
+                    with self.assertRaisesRegex(b.BridgeError, et.STORE_UNAVAILABLE):
+                        et.configure_event_trigger(**dict(params, dry_run=False))
+                    with self.assertRaisesRegex(b.BridgeError, et.STORE_UNAVAILABLE):
+                        self.simulate(payload=github)
+                    with self.assertRaisesRegex(b.BridgeError, et.STORE_UNAVAILABLE):
+                        self.ingest(payload=github, dry_run=True, via_b=False)
+                    listed = et.get_event_trigger('alpha')
+                    self.assertFalse(listed['store_available'])
+                    self.assertEqual(listed['note'], et.STORE_UNAVAILABLE)
+                    specific = et.get_event_trigger('alpha', 'job1')
+                    self.assertFalse(specific['store_available'])
+                    self.assertEqual(specific['code'],
+                                     'event_trigger_store_unavailable')
+                    self.assertEqual(self.snapshot(base), before)
+                    self.assertFalse((base / 'audit.jsonl').exists())
+        self.assert_no_live_calls()
+
+    def test_source_policy_map_missing_bot_denies_and_wildcard_scopes(self):
+        github = dict(
+            bot='alpha', job_id='job1', source='github',
+            secret_ref='env:WEBHOOK_SECRET',
+            allowed_repositories=['acme/widgets'],
+            allowed_actions=['opened'], dry_run=True)
+        gitlab = dict(
+            bot='alpha', job_id='job1', source='gitlab',
+            secret_ref='env:WEBHOOK_SECRET',
+            allowed_repositories=['group/proj'],
+            allowed_actions=['push'], dry_run=True)
+        self.policy(
+            allowed_bots=['alpha'], allowed_tiers=['operate'],
+            allowed_event_sources={'beta': ['github']})
+        before = self.snapshot()
+        for params in (github, gitlab):
+            with self.assertRaisesRegex(
+                    b.BridgeError, 'Policy denies this event source'):
+                et.configure_event_trigger(**params)
+        self.assertEqual(self.snapshot(), before)
+
+        self.policy(
+            allowed_bots=['alpha'], allowed_tiers=['operate'],
+            allowed_event_sources={'*': ['github']})
+        self.assertFalse(et.configure_event_trigger(**github)['applied'])
+        with self.assertRaisesRegex(
+                b.BridgeError, 'Policy denies this event source'):
+            et.configure_event_trigger(**gitlab)
+
+        self.policy(
+            allowed_bots=['alpha'], allowed_tiers=['operate'],
+            allowed_event_sources={
+                'alpha': ['gitlab'], '*': ['github', 'gitlab']})
+        self.assertFalse(et.configure_event_trigger(**gitlab)['applied'])
+        with self.assertRaisesRegex(
+                b.BridgeError, 'Policy denies this event source'):
+            et.configure_event_trigger(**github)
+
+        for bad in (
+            {'alpha': ['github'], 'beta': 'bad'},
+            {'../alpha': ['github']},
+            {'alpha': ['bitbucket']},
+        ):
+            self.policy(
+                allowed_bots=['alpha'], allowed_tiers=['operate'],
+                allowed_event_sources=bad)
+            before = self.snapshot()
+            with self.subTest(bad=bad):
+                with self.assertRaisesRegex(
+                        b.BridgeError, 'Invalid policy file; access denied'):
+                    et.configure_event_trigger(**github)
+                self.assertEqual(self.snapshot(), before)
+        self.assertFalse((b.BASE / et.STORE_NAME).exists())
+        self.assertFalse((b.BASE / 'audit.jsonl').exists())
+        self.assert_no_live_calls()
+
+    def test_get_existing_job_without_trigger_returns_job_summary(self):
+        os.environ['WEBHOOK_SECRET'] = self.SECRET
+        et.configure_event_trigger(
+            'alpha', 'job1', 'github', 'env:WEBHOOK_SECRET',
+            ['acme/widgets'], ['opened'], dry_run=False)
+        before = self.snapshot()
+        audit_before = self.audit_bytes()
+        result = b.get_event_trigger('alpha', 'job2')
+        self.assertIsNone(result['trigger'])
+        self.assertEqual(result['job'], {'id': 'job2', 'name': 'Second Job'})
+        self.assertEqual(result['recent_deliveries'], [])
+        self.assertTrue(result['store_available'])
+        self.assertEqual(result['code'], 'event_trigger_not_found')
+        self.assertEqual(self.snapshot(), before)
+        self.assertEqual(self.audit_bytes(), audit_before)
+        self.assert_no_live_calls()
+
+
 if __name__ == '__main__':
     unittest.main()
