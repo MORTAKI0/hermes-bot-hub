@@ -1494,7 +1494,7 @@ class ConfigBundleTests(unittest.TestCase):
 
     def test_mcp_catalog_includes_bundle_tools_and_dry_run_default(self):
         tools = {tool.name: tool for tool in asyncio.run(b.mcp.list_tools())}
-        self.assertEqual(len(tools), 91)
+        self.assertEqual(len(tools), 93)
         for name in ('apply_bot_config_bundle', 'get_bot_config_bundle_state'):
             self.assertIn(name, tools)
             self.assertTrue(callable(getattr(b, name)))
