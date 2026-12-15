@@ -208,10 +208,25 @@ class ExternalHeartbeatTests(Wave1Tests):
         result = b.ingest_gateway_heartbeat_observation(**args)
         self.assertTrue(result['accepted'])
 
-        # A weak per-observer environment value falls back to the shared secret
-        # only when the shared secret is itself usable.
+        # A configured but weak per-observer environment value fails closed and
+        # must not silently fall back to the shared or file secret.
         os.environ['HERMES_HEARTBEAT_SECRET_EDGE_GW_01'] = 'too-short'
-        self.assertTrue(b.ingest_gateway_heartbeat_observation(**args)['accepted'])
+        for dry_run in (True, False):
+            with self.subTest(weak_per_observer_dry_run=dry_run):
+                with self.assertRaisesRegex(b.BridgeError, '^Observer authentication failed$'):
+                    eh.ingest_gateway_heartbeat_observation(**dict(args, dry_run=dry_run))
+        os.environ.pop('HERMES_HEARTBEAT_SECRET_EDGE_GW_01')
+        os.environ['HERMES_HEARTBEAT_OBSERVER_SECRET'] = ''
+        with self.assertRaisesRegex(b.BridgeError, '^Observer authentication failed$'):
+            eh.ingest_gateway_heartbeat_observation(**dict(args, dry_run=False))
+        os.environ.pop('HERMES_HEARTBEAT_OBSERVER_SECRET')
+
+        # An unusable shared environment value also fails closed even when a
+        # private observers file has a valid secret for this observer.
+        self.write_observers_file({'observers': {'edge.gw-01': self.SECRET}})
+        os.environ['HERMES_HEARTBEAT_OBSERVER_SECRET'] = 'too-short'
+        with self.assertRaisesRegex(b.BridgeError, '^Observer authentication failed$'):
+            eh.ingest_gateway_heartbeat_observation(**dict(args, dry_run=False))
         os.environ.pop('HERMES_HEARTBEAT_OBSERVER_SECRET')
 
         self.drop_env_secrets()
@@ -719,7 +734,9 @@ class ExternalHeartbeatTests(Wave1Tests):
             self.raw_ingest(**self.signed(observed_at=near_future), dry_run=True)['accepted'])
         # Source bounds, types, controls and trimming.
         for bad_source in (123, ['edge'], 'a' * 129, 'edge\x00', 'edge\nnewline',
-                           'edge\x7f', 'edge\u0085more'):
+                           'edge\x7f', 'edge\u0085more', 'edge\u2028line',
+                           'edge\u2029para', 'edge\u202eoverride', 'edge\ufeffbom',
+                           'edge\ud800surrogate'):
             with self.subTest(source=bad_source):
                 args = self.signed(source=bad_source)
                 with self.assertRaises(b.BridgeError):
@@ -1091,6 +1108,127 @@ class ExternalHeartbeatTests(Wave1Tests):
                 self.assertNotIn('planted-leak-token', text)
                 self.assertEqual(self.snapshot(case_dir), before)
                 self.assertFalse((case_dir / 'audit.jsonl').exists())
+
+    def test_status_corrupt_rows_types_and_future_timestamps_never_healthy(self):
+        now = datetime.now(timezone.utc)
+        stamp = now.isoformat()
+        epoch = now.timestamp()
+        old_dt = now - timedelta(seconds=900)
+        future_dt = now + timedelta(seconds=3600)
+        planted = 'Bearer planted-row-token'
+        rows = [
+            dict(observer='bad-at', observation_key='k-bad-at',
+                 observed_at='not-a-date', observed_epoch=epoch, healthy=1),
+            dict(observer='bad-type', observation_key='k-bad-type',
+                 observed_at=stamp, observed_epoch='not-a-number', healthy=1),
+            dict(observer='mismatch', observation_key='k-mismatch',
+                 observed_at=old_dt.isoformat(), observed_epoch=epoch, healthy=1),
+            dict(observer='future', observation_key='k-future',
+                 observed_at=future_dt.isoformat(),
+                 observed_epoch=future_dt.timestamp(), healthy=1),
+            dict(observer='huge', observation_key='k-huge',
+                 source=('a' * 5000) + ' ' + planted,
+                 state=planted, observed_at=stamp, observed_epoch=epoch, healthy=1),
+        ]
+        self.make_store(b.BASE / 'incidents.db', rows, mode=0o600)
+        before = self.snapshot()
+        result = b.get_external_heartbeat_status()
+        self.assertTrue(result['store_available'])
+        by_name = {entry['observer']: entry for entry in result['observers']}
+        self.assertEqual(set(by_name), {'bad-at', 'bad-type', 'mismatch', 'future', 'huge'})
+        for name in ('bad-at', 'bad-type', 'mismatch'):
+            with self.subTest(name=name):
+                entry = by_name[name]
+                self.assertEqual(entry['status'], 'unknown')
+                self.assertIsNone(entry['healthy'])
+                self.assertTrue(entry['stale'])
+                self.assertEqual(entry['reason'], eh.UNREADABLE_REASON)
+                self.assertIsNone(entry['age_seconds'])
+        future = by_name['future']
+        self.assertEqual(future['status'], 'unknown')
+        self.assertIsNone(future['healthy'])
+        self.assertTrue(future['stale'])
+        self.assertEqual(future['reason'], eh.FUTURE_REASON)
+        huge = by_name['huge']
+        self.assertEqual(huge['source'], '')
+        self.assertNotIn('planted-row-token', huge['last_reported_state'])
+        self.assertEqual(huge['status'], 'healthy')
+        self.assertNotIn('planted-row-token', json.dumps(result))
+        self.assertEqual(self.snapshot(), before)
+
+    def test_corrupt_schema_and_store_states_fail_closed_read_preview_apply(self):
+        cases = []
+        b.BASE.mkdir(parents=True, exist_ok=True, mode=0o700)
+        path = b.BASE / 'incidents.db'
+        # Malicious/incomplete external table schema.
+        db = sqlite3.connect(path)
+        try:
+            db.execute('CREATE TABLE external_heartbeats (observation_key TEXT PRIMARY KEY)')
+            db.commit()
+        finally:
+            db.close()
+        os.chmod(path, 0o600)
+        cases.append(('incomplete-schema', b.BASE))
+        # Valid tables but a trigger that could tamper with incident state.
+        trig_dir = self.root / 'case-trigger'
+        trig_dir.mkdir(mode=0o700)
+        trig_path = trig_dir / 'incidents.db'
+        with mock.patch.object(b, 'BASE', trig_dir):
+            with v.database('incidents') as db:
+                db.executescript(eh.SCHEMA)
+                db.execute(
+                    'CREATE TRIGGER evil_heartbeat AFTER INSERT ON external_heartbeats '
+                    'BEGIN UPDATE check_state SET consecutive_failures=0; END')
+        os.chmod(trig_path, 0o600)
+        cases.append(('trigger', trig_dir))
+        args = self.signed(observer='gw', state='healthy', observation_id='corrupt-1')
+        for name, case_dir in cases:
+            with self.subTest(case=name):
+                with mock.patch.object(b, 'BASE', case_dir):
+                    before = self.snapshot(case_dir)
+                    status = b.get_external_heartbeat_status()
+                    self.assertFalse(status['store_available'])
+                    self.assertIn('unavailable', status['store_note'].lower())
+                    with self.assertRaisesRegex(
+                            b.BridgeError, '^External heartbeat store is unavailable$'):
+                        eh.ingest_gateway_heartbeat_observation(
+                            **dict(args, dry_run=True))
+                    with self.assertRaisesRegex(
+                            b.BridgeError, '^External heartbeat store is unavailable$'):
+                        eh.ingest_gateway_heartbeat_observation(
+                            **dict(args, dry_run=False))
+                    self.assertEqual(self.snapshot(case_dir), before)
+                    self.assertFalse((case_dir / 'audit.jsonl').exists())
+
+        # Corrupt check_state field types fail closed on apply and degrade on read.
+        bad_dir = self.root / 'case-bad-state'
+        bad_dir.mkdir(mode=0o700)
+        bad_path = bad_dir / 'incidents.db'
+        with mock.patch.object(b, 'BASE', bad_dir):
+            with v.database('incidents') as db:
+                db.executescript(eh.SCHEMA)
+                stamp = w.now()
+                db.execute(
+                    'INSERT INTO check_state VALUES (?,?,?,?,?,?,?)',
+                    (eh.SUBJECT_PREFIX + 'gw', '', eh.KIND, 'not-an-int', stamp, stamp, None))
+                db.execute(
+                    'INSERT INTO external_heartbeats (observation_key, observer, source, '
+                    'state, healthy, observed_at, observed_epoch, sequence, observation_id, '
+                    'received_at, transition, incident_id) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)',
+                    ('manual-key', 'gw', '', 'healthy', 1, stamp,
+                     datetime.fromisoformat(stamp).timestamp(), 1, 'manual-1', stamp, '', None))
+        os.chmod(bad_path, 0o600)
+        with mock.patch.object(b, 'BASE', bad_dir):
+            status = b.get_external_heartbeat_status('gw')
+            self.assertTrue(status['store_available'])
+            self.assertEqual(status['observers'][0]['failure_count'], 0)
+            before = self.snapshot(bad_dir)
+            with self.assertRaisesRegex(
+                    b.BridgeError, '^External heartbeat store is unavailable$'):
+                eh.ingest_gateway_heartbeat_observation(
+                    **dict(args, dry_run=False))
+            self.assertEqual(self.snapshot(bad_dir), before)
+            self.assertFalse((bad_dir / 'audit.jsonl').exists())
 
     # ------------------------------------------------------------------
     # 5. Policy, tiers, scope and security

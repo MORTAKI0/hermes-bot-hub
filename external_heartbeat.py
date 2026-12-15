@@ -32,6 +32,7 @@ import os
 import re
 import sqlite3
 import stat
+import unicodedata
 from datetime import datetime, timezone
 
 import wave1 as w
@@ -54,6 +55,7 @@ MAX_OBSERVERS = 200
 MAX_STORE_ROWS = 2000
 MAX_INCIDENT_ROWS = 1000
 MAX_STATUS_AGE_SECONDS = 2592000
+MAX_CLEAN_INPUT_CHARS = 4096
 DEFAULT_STALE_AFTER_SECONDS = 300
 
 OBSERVER_RE = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z')
@@ -67,6 +69,21 @@ OBSERVATION_COLUMNS = {
     'observation_key', 'observer', 'source', 'state', 'healthy', 'observed_at',
     'observed_epoch', 'sequence', 'observation_id', 'received_at', 'transition',
     'incident_id',
+}
+
+CORE_TABLE_COLUMNS = {
+    'check_state': {
+        'subject_key', 'bot', 'kind', 'consecutive_failures', 'last_good_at',
+        'last_checked_at', 'open_incident_id',
+    },
+    'incidents': {
+        'id', 'subject_key', 'bot', 'kind', 'state', 'last_good_at', 'error',
+        'opened_at', 'resolved_at', 'failure_count',
+    },
+    'incident_events': {
+        'cursor', 'incident_id', 'bot', 'kind', 'event_type', 'last_good_at',
+        'error', 'created_at',
+    },
 }
 
 SCHEMA = '''
@@ -91,6 +108,7 @@ STORE_UNAVAILABLE = 'External heartbeat store is unavailable'
 NO_OBSERVATION_REASON = 'No external heartbeat observation; silence is not reported as healthy'
 STALE_REASON = 'External heartbeat is stale; silence is not reported as healthy'
 UNREADABLE_REASON = 'External heartbeat timestamp is unreadable; silence is not reported as healthy'
+FUTURE_REASON = 'External heartbeat timestamp is too far in the future; silence is not reported as healthy'
 
 
 # --------------------------------------------------------------------------------------
@@ -139,7 +157,11 @@ def signature_for(secret, observer, state, observed_at, sequence=0, observation_
 # --------------------------------------------------------------------------------------
 
 def _clean(value, limit=128):
-    if not isinstance(value, str):
+    if not isinstance(value, str) or len(value) > MAX_CLEAN_INPUT_CHARS:
+        return ''
+    try:
+        value.encode('utf-8')
+    except UnicodeError:
         return ''
     try:
         return w.redact(value).strip()[:limit]
@@ -148,7 +170,13 @@ def _clean(value, limit=128):
 
 
 def _has_controls(text):
-    return any(ord(char) < 32 or 127 <= ord(char) <= 159 for char in text)
+    for char in text:
+        code = ord(char)
+        if code < 32 or 127 <= code <= 159:
+            return True
+        if unicodedata.category(char) in ('Cs', 'Cf', 'Zl', 'Zp'):
+            return True
+    return False
 
 
 def _validate_observer(observer):
@@ -233,6 +261,10 @@ def _validate_source(source):
     text = source.strip()
     if len(text) > MAX_SOURCE_CHARS or _has_controls(text):
         raise b.BridgeError('Invalid source')
+    try:
+        text.encode('utf-8')
+    except UnicodeError:
+        raise b.BridgeError('Invalid source') from None
     return text
 
 
@@ -266,24 +298,59 @@ def _usable_secret(value):
     if not isinstance(value, str):
         return None
     text = value.strip()
-    return text if len(text) >= MIN_SECRET_LENGTH else None
+    if len(text) < MIN_SECRET_LENGTH:
+        return None
+    try:
+        text.encode('utf-8')
+    except UnicodeError:
+        return None
+    return text
 
 
 def _observers_file_secret(observer):
-    path = b.BASE / OBSERVERS_FILE
+    base = b.BASE
     try:
-        info = path.lstat()
+        base_info = base.lstat()
     except FileNotFoundError:
         return None
     except OSError:
         raise b.BridgeError(AUTH_FAILED) from None
-    if (stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode)
-            or info.st_uid != os.getuid() or info.st_nlink != 1
-            or stat.S_IMODE(info.st_mode) & 0o077):
+    if (stat.S_ISLNK(base_info.st_mode) or not stat.S_ISDIR(base_info.st_mode)
+            or base_info.st_uid != os.getuid()):
         raise b.BridgeError(AUTH_FAILED)
+    path = base / OBSERVERS_FILE
     try:
-        raw = b._trusted_read_text(path, False, max_bytes=MAX_OBSERVERS_FILE_BYTES)
-    except (b.BridgeError, OSError, UnicodeError):
+        fd = os.open(
+            path,
+            os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0),
+        )
+    except FileNotFoundError:
+        return None
+    except OSError:
+        raise b.BridgeError(AUTH_FAILED) from None
+    try:
+        info = os.fstat(fd)
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
+                or info.st_nlink != 1 or stat.S_IMODE(info.st_mode) & 0o077
+                or info.st_size > MAX_OBSERVERS_FILE_BYTES):
+            raise b.BridgeError(AUTH_FAILED)
+        chunks = []
+        total = 0
+        while True:
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > MAX_OBSERVERS_FILE_BYTES:
+                raise b.BridgeError(AUTH_FAILED)
+            chunks.append(chunk)
+    except OSError:
+        raise b.BridgeError(AUTH_FAILED) from None
+    finally:
+        os.close(fd)
+    try:
+        raw = b''.join(chunks).decode('utf-8')
+    except UnicodeError:
         raise b.BridgeError(AUTH_FAILED) from None
     try:
         data = json.loads(raw or '')
@@ -297,10 +364,15 @@ def _observers_file_secret(observer):
 
 def _observer_secret(observer):
     env_name = SECRET_ENV_PREFIX + re.sub(r'[^A-Z0-9]', '_', observer.upper())
-    for source in (os.environ.get(env_name), os.environ.get(SECRET_ENV_SHARED)):
-        secret = _usable_secret(source)
-        if secret:
-            return secret
+    for key in (env_name, SECRET_ENV_SHARED):
+        if key not in os.environ:
+            continue
+        secret = _usable_secret(os.environ.get(key))
+        if not secret:
+            # A configured but weak/empty higher-precedence secret must fail
+            # closed instead of silently falling back to another secret.
+            raise b.BridgeError(AUTH_FAILED)
+        return secret
     secret = _observers_file_secret(observer)
     if secret:
         return secret
@@ -382,23 +454,111 @@ def _store_path():
     return path, info
 
 
+def _table_columns(db, table):
+    """Return column names, ``None`` if the table is absent, or ``set()`` if not a table."""
+    entry = db.execute(
+        "SELECT type FROM sqlite_master WHERE name=?", (table,)).fetchone()
+    if entry is None:
+        return None
+    if str(entry[0]) != 'table':
+        return set()
+    return {str(row[1]) for row in db.execute(
+        'PRAGMA table_info(' + table + ')').fetchall()}
+
+
 def _columns(db, table):
     try:
-        return {str(row[1]) for row in db.execute('PRAGMA table_info(' + table + ')').fetchall()}
+        columns = _table_columns(db, table)
     except sqlite3.Error:
         return set()
+    return columns if isinstance(columns, set) else set()
+
+
+def _read_schema_ok(db):
+    """Validate any present core table; absent tables are allowed on read paths."""
+    observations = _table_columns(db, 'external_heartbeats')
+    if observations is not None and not OBSERVATION_COLUMNS <= observations:
+        return False
+    for table, required in CORE_TABLE_COLUMNS.items():
+        columns = _table_columns(db, table)
+        if columns is not None and not required <= columns:
+            return False
+    if _has_write_conflicts(db):
+        return False
+    return True
+
+
+def _has_write_conflicts(db):
+    triggers = db.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='trigger' AND tbl_name IN "
+        "('external_heartbeats','check_state','incidents','incident_events') LIMIT 1"
+    ).fetchone()
+    return bool(triggers)
+
+
+def _validate_write_schema(db):
+    if not OBSERVATION_COLUMNS <= (_table_columns(db, 'external_heartbeats') or set()):
+        raise b.BridgeError(STORE_UNAVAILABLE)
+    for table, required in CORE_TABLE_COLUMNS.items():
+        if not required <= (_table_columns(db, table) or set()):
+            raise b.BridgeError(STORE_UNAVAILABLE)
+    if _has_write_conflicts(db):
+        raise b.BridgeError(STORE_UNAVAILABLE)
+
+
+def _precheck_store_for_write():
+    """Reject an existing corrupt/malicious store before opening it for writing."""
+    path, _ = _store_path()
+    if path is None:
+        return
+    try:
+        with b._read_sqlite(path, allow_closed_wal=True) as db:
+            if not _read_schema_ok(db) or _has_write_conflicts(db):
+                raise b.BridgeError(STORE_UNAVAILABLE)
+    except b.BridgeError:
+        raise b.BridgeError(STORE_UNAVAILABLE) from None
+    except (sqlite3.Error, ValueError, TypeError, KeyError, OSError):
+        raise b.BridgeError(STORE_UNAVAILABLE) from None
+
+
+def _parse_stored_epoch(value):
+    if not isinstance(value, str):
+        return None
+    text = value.strip()
+    if not text or len(text) > 64:
+        return None
+    stamp = text[:-1] + '+00:00' if text[-1:] in ('Z', 'z') else text
+    try:
+        parsed = datetime.fromisoformat(stamp)
+    except (ValueError, TypeError, OverflowError):
+        return None
+    if parsed.tzinfo is None:
+        return None
+    try:
+        parsed = parsed.astimezone(timezone.utc)
+        epoch = parsed.timestamp()
+    except (ValueError, OverflowError, OSError):
+        return None
+    if not math.isfinite(epoch) or abs(epoch) > 1e12:
+        return None
+    return epoch
 
 
 def _stored_epoch(row):
-    value = row.get('observed_epoch') if isinstance(row, dict) else None
-    if isinstance(value, bool):
+    if not isinstance(row, dict):
         return None
-    if isinstance(value, (int, float)):
-        number = float(value)
-        if math.isfinite(number) and abs(number) < 1e12:
-            return number
+    epoch = _parse_stored_epoch(row.get('observed_at'))
+    if epoch is None:
         return None
-    return w.epoch(row.get('observed_at')) if isinstance(row, dict) else None
+    value = row.get('observed_epoch')
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    number = float(value)
+    if not math.isfinite(number) or abs(number) >= 1e12:
+        return None
+    if abs(number - epoch) > 1.0:
+        return None
+    return epoch
 
 
 def _preview_store(observer, observation_key, observation_id):
@@ -415,7 +575,12 @@ def _preview_store(observer, observation_key, observation_id):
         return view
     try:
         with b._read_sqlite(path, allow_closed_wal=True) as db:
-            if not OBSERVATION_COLUMNS <= _columns(db, 'external_heartbeats'):
+            if not _read_schema_ok(db):
+                view.update(available=False, duplicate=None, conflict=False, state=None,
+                            incident=None, note=STORE_UNAVAILABLE)
+                return view
+            columns = _table_columns(db, 'external_heartbeats')
+            if columns is None:
                 view['note'] = 'No external heartbeat observations recorded'
                 return view
             row = db.execute('SELECT * FROM external_heartbeats WHERE observation_key=? LIMIT 1',
@@ -429,14 +594,14 @@ def _preview_store(observer, observation_key, observation_id):
                     (observer, observation_id)).fetchone()
                 if other and str(other['observation_key']) != observation_key:
                     view['conflict'] = True
-            if {'subject_key', 'consecutive_failures', 'last_good_at', 'open_incident_id'} <= _columns(db, 'check_state'):
+            if _table_columns(db, 'check_state') is not None:
                 state = db.execute(
                     'SELECT * FROM check_state WHERE subject_key=?',
                     (SUBJECT_PREFIX + observer,)).fetchone()
                 if state:
                     view['state'] = dict(state)
                     open_id = state['open_incident_id']
-                    if open_id and {'id', 'state', 'opened_at', 'error', 'failure_count', 'last_good_at'} <= _columns(db, 'incidents'):
+                    if open_id and _table_columns(db, 'incidents') is not None:
                         incident = db.execute('SELECT * FROM incidents WHERE id=? LIMIT 1',
                                               (open_id,)).fetchone()
                         if incident:
@@ -460,8 +625,12 @@ def _status_store(wanted=''):
         return view
     try:
         with b._read_sqlite(path, allow_closed_wal=True) as db:
-            columns = _columns(db, 'external_heartbeats')
-            if not OBSERVATION_COLUMNS <= columns:
+            if not _read_schema_ok(db):
+                view.update(available=False, observations=[], states={}, incidents={},
+                            note=STORE_UNAVAILABLE)
+                return view
+            columns = _table_columns(db, 'external_heartbeats')
+            if columns is None:
                 view['note'] = 'No external heartbeat observations recorded'
                 return view
             rows = db.execute(
@@ -478,15 +647,14 @@ def _status_store(wanted=''):
                 view['observations'].append(dict(row))
                 if len(view['observations']) >= MAX_OBSERVERS:
                     break
-            if {'subject_key', 'consecutive_failures', 'last_good_at', 'open_incident_id'} <= _columns(db, 'check_state'):
+            if _table_columns(db, 'check_state') is not None:
                 for row in db.execute(
                         'SELECT subject_key, consecutive_failures, last_good_at, open_incident_id '
                         'FROM check_state LIMIT ' + str(MAX_STORE_ROWS)).fetchall():
                     key = str(row['subject_key'] or '')
                     if key.startswith(SUBJECT_PREFIX):
                         view['states'][key[len(SUBJECT_PREFIX):]] = dict(row)
-            incident_columns = {'id', 'state', 'opened_at', 'resolved_at', 'error', 'failure_count'}
-            if incident_columns <= _columns(db, 'incidents'):
+            if _table_columns(db, 'incidents') is not None:
                 for row in db.execute(
                         'SELECT id, state, opened_at, resolved_at, error, failure_count '
                         'FROM incidents ORDER BY opened_at DESC LIMIT ' + str(MAX_INCIDENT_ROWS)).fetchall():
@@ -500,6 +668,30 @@ def _status_store(wanted=''):
 # --------------------------------------------------------------------------------------
 # Result builders
 # --------------------------------------------------------------------------------------
+
+def _state_row_safe(state_row):
+    if state_row is None:
+        return True
+    if not isinstance(state_row, dict):
+        try:
+            state_row = dict(state_row)
+        except (TypeError, ValueError):
+            return False
+    streak = state_row.get('consecutive_failures')
+    if type(streak) is not int or not 0 <= streak <= 2 ** 63 - 1:
+        return False
+    for field in ('last_good_at', 'open_incident_id'):
+        value = state_row.get(field)
+        if value is None:
+            continue
+        if not isinstance(value, str) or len(value) > 64 or _has_controls(value):
+            return False
+        try:
+            value.encode('utf-8')
+        except UnicodeError:
+            return False
+    return True
+
 
 def _predicted_event(state_row, healthy):
     opened = bool(state_row and state_row.get('open_incident_id'))
@@ -629,6 +821,8 @@ def ingest_gateway_heartbeat_observation(observer: str, state: str, observed_at:
 
     if dry_run:
         view = _preview_store(observer, observation_key, observation_id)
+        if not view['available']:
+            raise b.BridgeError(STORE_UNAVAILABLE)
         if view['conflict']:
             return dict(code='observation_conflict', http_status=409, applied=False,
                         accepted=False, dry_run=True, would_record=False,
@@ -661,10 +855,12 @@ def ingest_gateway_heartbeat_observation(observer: str, state: str, observed_at:
         return result
 
     result = None
+    _precheck_store_for_write()
     try:
         with v.database('incidents') as db:
             db.executescript(SCHEMA)
             db.execute('BEGIN IMMEDIATE')
+            _validate_write_schema(db)
             existing = db.execute(
                 'SELECT * FROM external_heartbeats WHERE observation_key=? LIMIT 1',
                 (observation_key,)).fetchone()
@@ -673,6 +869,8 @@ def ingest_gateway_heartbeat_observation(observer: str, state: str, observed_at:
                 state_row = db.execute('SELECT * FROM check_state WHERE subject_key=?',
                                        (subject,)).fetchone()
                 if state_row:
+                    if not _state_row_safe(state_row):
+                        raise b.BridgeError(STORE_UNAVAILABLE)
                     open_id = state_row['open_incident_id'] or ''
                 incident = db.execute('SELECT * FROM incidents WHERE id=?', (open_id,)).fetchone() if open_id else None
                 result = _ingest_result(
@@ -699,13 +897,20 @@ def ingest_gateway_heartbeat_observation(observer: str, state: str, observed_at:
                 if result is None:
                     state_row = db.execute('SELECT * FROM check_state WHERE subject_key=?',
                                            (subject,)).fetchone()
+                    if not _state_row_safe(state_row):
+                        raise b.BridgeError(STORE_UNAVAILABLE)
                     previous_good = state_row['last_good_at'] if state_row else None
                     if not previous_good:
                         previous = db.execute(
                             "SELECT observed_at FROM external_heartbeats "
                             "WHERE observer=? AND healthy=1 ORDER BY observed_epoch DESC LIMIT 1",
                             (observer,)).fetchone()
-                        previous_good = previous['observed_at'] if previous else None
+                        previous_good = None
+                        if previous:
+                            candidate = previous['observed_at']
+                            if (isinstance(candidate, str) and 0 < len(candidate) <= 64
+                                    and _parse_stored_epoch(candidate) is not None):
+                                previous_good = candidate.strip()
                     before_cursor = db.execute(
                         'SELECT COALESCE(MAX(cursor),0) FROM incident_events').fetchone()[0]
                     db.execute(
@@ -755,7 +960,7 @@ def ingest_gateway_heartbeat_observation(observer: str, state: str, observed_at:
                     result['audit'] = dict(
                         action='ingest_gateway_heartbeat_observation', tier='operate',
                         outcome=event_type or normalized_state)
-    except sqlite3.Error:
+    except (sqlite3.Error, OSError):
         raise b.BridgeError(STORE_UNAVAILABLE) from None
     if result is not None and result.get('applied'):
         try:
@@ -801,6 +1006,8 @@ def get_external_heartbeat_status(observer: str = '',
         reported = _clean(row.get('state'), 32) or 'unknown'
         if epoch is None:
             status, healthy, stale, reason = 'unknown', None, True, UNREADABLE_REASON
+        elif epoch - now_epoch > MAX_FUTURE_SECONDS:
+            status, healthy, stale, reason = 'unknown', None, True, FUTURE_REASON
         elif age > stale_after_seconds:
             status, healthy, stale, reason = 'unknown', None, True, STALE_REASON
         elif row.get('healthy') in (1, True, '1'):
