@@ -1099,7 +1099,7 @@ class WorkflowRecipesTests(unittest.TestCase):
 
     def test_mcp_catalog_registers_recipe_tools_and_schema(self):
         tools = {tool.name: tool for tool in self.call(b.mcp.list_tools())}
-        self.assertEqual(len(tools), 94)
+        self.assertEqual(len(tools), 95)
         self.assertIn('run_replay_experiment', tools)
         for name in ('export_workflow_recipe', 'import_workflow_recipe'):
             self.assertIn(name, tools)
