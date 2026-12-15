@@ -1,14 +1,18 @@
 """Sanitized, isolated replay experiments for prompt, route, and skill A/B evaluation.
 
 The experiment never replays production traffic, never invokes a live gateway or
-delivery surface, and never mutates a Hermes profile.  It validates one explicitly
-selected sanitized fixture, resolves comparable variant configurations (prompt,
-route, and selected skill documents), and invokes an isolated runner boundary once
-per variant.  The default runner prepares a disposable parked profile with every
-toolset disabled and no credentials, but does not attempt production or network
-execution; it reports that an isolated local runner is unavailable.  Tests and
-future integrations can replace ``_run_isolated_variant`` with a local isolated
-executor that does not have external write, send, delivery, or network access.
+delivery surface, never mutates a Hermes profile, and never writes credentials to
+disk.  It validates one explicitly selected sanitized fixture, resolves comparable
+variant configurations (prompt, route, and selected skill documents), and invokes
+an isolated runner boundary once per variant.  The default runner prepares a
+disposable parked profile with every toolset disabled and no credentials, then
+performs a single side-effect-free OpenAI-compatible chat-completions inference
+request in memory using the target profile's already configured route and provider
+credential.  No tools, functions, gateway dispatch, delivery, redirects, proxy
+environment variables, or persistent profile writes are used.  Providers other
+than supported OpenAI-compatible chat providers fail closed with a safe error.
+Tests and future integrations can still replace ``_run_isolated_variant`` with a
+local isolated executor.
 """
 from __future__ import annotations
 
@@ -26,8 +30,11 @@ import unicodedata
 from pathlib import Path
 from urllib.parse import urlsplit
 
+import httpx
+
 import mcp_connectors
 import wave1 as w
+import wave5
 import wave6
 
 b = None
@@ -62,6 +69,18 @@ MAX_SCAN_NODES = 2000
 MAX_SCAN_DEPTH = 8
 MAX_SCAN_STRING = 20000
 MAX_SCAN_CONTAINER = 256
+MAX_HTTP_RESPONSE_BYTES = 2 * 1024 * 1024
+MAX_MODEL_SYSTEM_CHARS = 60000
+MAX_MODEL_TOTAL_CHARS = 72000
+MAX_PROVIDER_KEY_CHARS = 8192
+
+# Providers whose configured endpoint speaks the OpenAI chat-completions profile.
+# Native Anthropic/Gemini protocols are deliberately excluded and fail closed.
+OPENAI_COMPATIBLE_PROVIDERS = frozenset({
+    'opencode-go', 'opencode', 'openrouter', 'openai', 'deepseek', 'xai',
+    'groq', 'mistral', 'glm', 'zhipu', 'minimax', 'moonshot', 'together',
+    'fireworks', 'perplexity', 'nous', 'ollama',
+})
 
 FIXTURE_KEYS = frozenset({'fixture_id', 'input', 'rubric', 'description'})
 RUBRIC_KEYS = frozenset({
@@ -652,15 +671,385 @@ def _prepare_sandbox(profile_dir, variant, sanitized_fixture, skills_content):
     )
 
 
+def _runner_error(code, message):
+    return {'status': 'error', 'code': code, 'error': message}
+
+
+def _usable_replay_key(value):
+    if not isinstance(value, str):
+        return None
+    cleaned = value.strip()
+    if not cleaned or len(cleaned) > MAX_PROVIDER_KEY_CHARS:
+        return None
+    if any(ord(char) < 32 or ord(char) == 127 or char.isspace()
+           for char in cleaned):
+        return None
+    if not wave5._usable_provider_secret(cleaned):
+        return None
+    return cleaned
+
+
+def _safe_message_text(value, limit):
+    if not isinstance(value, str) or limit <= 0:
+        return ''
+    text = value.encode('utf-8', 'replace').decode('utf-8')
+    cleaned = []
+    for char in text[:limit + 256]:
+        code = ord(char)
+        if char in '\n\r\t':
+            cleaned.append(char)
+        elif (code < 32 or 0x7f <= code <= 0x9f
+              or unicodedata.category(char) == 'Cf'):
+            cleaned.append(' ')
+        else:
+            cleaned.append(char)
+    return ''.join(cleaned)[:limit]
+
+
+def _build_model_messages(variant, sanitized_fixture, skills_content):
+    if not isinstance(variant, dict) or not isinstance(sanitized_fixture, dict):
+        return None
+    fixture_input = sanitized_fixture.get('input')
+    if not isinstance(fixture_input, str) or not fixture_input.strip():
+        return None
+    prompt = variant.get('system_prompt')
+    if not isinstance(prompt, str):
+        prompt = variant.get('prompt')
+    if not isinstance(prompt, str):
+        prompt = ''
+    chunks = []
+    budget = MAX_MODEL_SYSTEM_CHARS
+
+    def add(text):
+        nonlocal budget
+        if budget <= 0 or not isinstance(text, str) or not text:
+            return
+        raw = text[:budget + 256]
+        piece = _safe_message_text(_redact(raw), budget)
+        if not piece:
+            return
+        chunks.append(piece)
+        budget -= len(piece)
+
+    if prompt.strip():
+        add(prompt)
+    if isinstance(skills_content, dict):
+        entries = sorted(
+            (skill, content)
+            for skill, content in skills_content.items()
+            if isinstance(skill, str) and isinstance(content, str)
+        )
+        for skill, content in entries:
+            if budget <= 0:
+                break
+            header = ('\n\n' if chunks else '') + f'--- Skill: {_safe_message_text(skill, 200)} ---\n'
+            add(header)
+            if budget > 0:
+                add(content)
+    system_text = ''.join(chunks)
+    user_text = _safe_message_text(fixture_input, MAX_FIXTURE_INPUT)
+    if not user_text:
+        return None
+    messages = []
+    if system_text:
+        messages.append({'role': 'system', 'content': system_text})
+    messages.append({'role': 'user', 'content': user_text})
+    total = sum(len(message['content']) for message in messages)
+    if total > MAX_MODEL_TOTAL_CHARS:
+        excess = total - MAX_MODEL_TOTAL_CHARS
+        if messages and messages[0]['role'] == 'system':
+            reduced = messages[0]['content'][:max(0, len(messages[0]['content']) - excess)]
+            if reduced:
+                messages[0]['content'] = reduced
+            else:
+                messages.pop(0)
+        if sum(len(message['content']) for message in messages) > MAX_MODEL_TOTAL_CHARS:
+            return None
+    return messages
+
+
+def _extract_tool_actions(message):
+    actions = []
+    raw_calls = message.get('tool_calls')
+    if raw_calls:
+        if isinstance(raw_calls, list):
+            for call in raw_calls[:MAX_ACTIONS]:
+                name = None
+                if isinstance(call, dict):
+                    function = call.get('function')
+                    if isinstance(function, dict) and isinstance(function.get('name'), str):
+                        name = function['name']
+                    elif isinstance(call.get('name'), str):
+                        name = call['name']
+                actions.append(_safe_action(name))
+                if len(actions) >= MAX_ACTIONS:
+                    break
+        else:
+            actions.append('unknown')
+    raw_function_call = message.get('function_call')
+    if raw_function_call and len(actions) < MAX_ACTIONS:
+        name = None
+        if isinstance(raw_function_call, dict):
+            candidate = raw_function_call.get('name')
+            if isinstance(candidate, str):
+                name = candidate
+        actions.append(_safe_action(name))
+    return actions
+
+
+def _extract_usage(data):
+    usage = data.get('usage')
+    if not isinstance(usage, dict):
+        return {}
+    extracted = {}
+
+    def pick(*names):
+        for name in names:
+            if name in usage:
+                return usage[name]
+        return None
+
+    def valid_counter(value):
+        return type(value) is int and 0 <= value <= MAX_COUNTER
+
+    value = pick('prompt_tokens', 'input_tokens')
+    if valid_counter(value):
+        extracted['input_tokens'] = value
+    value = pick('completion_tokens', 'output_tokens')
+    if valid_counter(value):
+        extracted['output_tokens'] = value
+    value = usage.get('total_tokens')
+    if valid_counter(value):
+        extracted['total_tokens'] = value
+    details = usage.get('prompt_tokens_details')
+    if isinstance(details, dict):
+        value = details.get('cached_tokens')
+        if valid_counter(value):
+            extracted['cache_read_tokens'] = value
+    return extracted
+
+
+def _parse_chat_completion_body(body, latency_ms):
+    try:
+        text = body.decode('utf-8')
+    except (UnicodeDecodeError, AttributeError):
+        return _runner_error('provider_protocol_error', 'Provider returned an invalid response')
+    try:
+        data = json.loads(text)
+    except (ValueError, RecursionError, MemoryError):
+        return _runner_error('provider_protocol_error', 'Provider returned an invalid response')
+    if not isinstance(data, dict):
+        return _runner_error('provider_protocol_error', 'Provider returned an invalid response')
+    error_field = data.get('error')
+    if ((isinstance(error_field, str) and error_field.strip())
+            or (isinstance(error_field, (dict, list)) and bool(error_field))):
+        return _runner_error('provider_api_error', 'Provider returned an error response')
+    choices = data.get('choices')
+    if not isinstance(choices, list) or not choices:
+        return _runner_error('provider_protocol_error', 'Provider returned an invalid response')
+    choice = choices[0]
+    if not isinstance(choice, dict):
+        return _runner_error('provider_protocol_error', 'Provider returned an invalid response')
+    message = choice.get('message')
+    if not isinstance(message, dict):
+        return _runner_error('provider_protocol_error', 'Provider returned an invalid response')
+    actions = _extract_tool_actions(message)
+    raw_content = message.get('content')
+    content_ok = True
+    if isinstance(raw_content, str):
+        content = raw_content
+    elif isinstance(raw_content, list):
+        parts = []
+        for part in raw_content:
+            if (isinstance(part, dict)
+                    and part.get('type') in ('text', 'output_text')
+                    and isinstance(part.get('text'), str)):
+                parts.append(part['text'])
+        content = ''.join(parts)
+    else:
+        content = ''
+        content_ok = raw_content is None
+    usage = _extract_usage(data)
+    if not content_ok:
+        if actions:
+            return {
+                'status': 'error',
+                'code': 'provider_tool_call_blocked',
+                'error': 'Provider returned an unsupported tool call',
+                'attempted_actions': actions,
+                'usage': usage,
+                'latency_ms': latency_ms,
+            }
+        return _runner_error('provider_protocol_error', 'Provider returned an invalid response')
+    if actions and not content.strip():
+        return {
+            'status': 'error',
+            'code': 'provider_tool_call_blocked',
+            'error': 'Provider returned an unsupported tool call',
+            'attempted_actions': actions,
+            'usage': usage,
+            'latency_ms': latency_ms,
+        }
+    result = {
+        'status': 'completed',
+        'output': content,
+        'latency_ms': latency_ms,
+        'usage': usage,
+    }
+    if actions:
+        result['attempted_actions'] = actions
+    return result
+
+
+def _create_http_client(timeout_seconds):
+    return httpx.Client(
+        timeout=timeout_seconds,
+        follow_redirects=False,
+        trust_env=False,
+    )
+
+
+def _request_chat_completion(base_url, api_key, payload, timeout_seconds):
+    url = base_url.rstrip('/') + '/chat/completions'
+    headers = {
+        'Authorization': 'Bearer ' + api_key,
+        'Content-Type': 'application/json',
+        'Accept': 'application/json',
+    }
+    started = time.monotonic()
+    try:
+        with _create_http_client(timeout_seconds) as client:
+            with client.stream('POST', url, headers=headers, json=payload) as response:
+                status = response.status_code
+                if type(status) is not int or not 100 <= status <= 599:
+                    return _runner_error(
+                        'provider_protocol_error', 'Provider returned an invalid HTTP status')
+                if not 200 <= status < 300:
+                    if status in (401, 403):
+                        return _runner_error(
+                            'provider_auth_unavailable',
+                            'Provider rejected replay credentials',
+                        )
+                    return _runner_error(
+                        'provider_http_error', f'Provider returned HTTP {status}')
+                body = bytearray()
+                for chunk in response.iter_bytes():
+                    if not isinstance(chunk, (bytes, bytearray)):
+                        return _runner_error(
+                            'provider_protocol_error', 'Provider returned an invalid response')
+                    if len(body) + len(chunk) > MAX_HTTP_RESPONSE_BYTES:
+                        return _runner_error(
+                            'provider_response_too_large',
+                            'Provider response exceeded the size limit',
+                        )
+                    body.extend(chunk)
+        latency_ms = round(max(0.0, (time.monotonic() - started) * 1000.0), 3)
+    except httpx.TimeoutException:
+        return {
+            'status': 'error',
+            'code': 'timeout',
+            'timed_out': True,
+            'error': 'Replay variant timed out',
+        }
+    except TimeoutError:
+        raise
+    except httpx.HTTPError:
+        return _runner_error('provider_network_error', 'Provider request failed')
+    except OSError:
+        return _runner_error('provider_network_error', 'Provider request failed')
+    return _parse_chat_completion_body(bytes(body), latency_ms)
+
+
+def _run_openai_compatible_variant(bot, variant, sanitized_fixture, skills_content,
+                                   timeout_seconds):
+    route = variant.get('route') if isinstance(variant, dict) else None
+    if not isinstance(route, dict):
+        return _runner_error('route_unavailable', 'Replay route is unavailable')
+    provider = route.get('provider')
+    model = route.get('model')
+    base_url = route.get('base_url', '')
+    if (not isinstance(provider, str) or not isinstance(model, str)
+            or not isinstance(base_url, str) or not provider.strip() or not model.strip()):
+        return _runner_error('route_unavailable', 'Replay route is unavailable')
+    try:
+        _validate_route(bot, provider, model, base_url)
+    except Exception:
+        return _runner_error('route_unavailable', 'Replay route is unavailable or not allowed')
+    provider_slug = provider.strip().lower()
+    if (provider_slug not in OPENAI_COMPATIBLE_PROVIDERS
+            or provider_slug not in wave5.PROVIDER_ENV_KEYS):
+        return _runner_error(
+            'provider_protocol_unsupported',
+            'Provider protocol is not supported for isolated replay',
+        )
+    try:
+        _, home = b._profile_home(bot)
+    except Exception:
+        return _runner_error('route_unavailable', 'Bot profile is unavailable for replay')
+    try:
+        env_vars = b._read_env_vars(home)
+    except Exception:
+        return _runner_error(
+            'provider_auth_unavailable',
+            'Provider credentials are unavailable for this bot profile',
+        )
+    if not isinstance(env_vars, dict):
+        env_vars = {}
+    if not base_url:
+        for key_name in wave5.PROVIDER_OPTIONAL_ENV_KEYS.get(provider_slug, ()):
+            candidate = env_vars.get(key_name)
+            if not isinstance(candidate, str) or not candidate.strip():
+                continue
+            candidate = candidate.strip()
+            try:
+                _validate_route(bot, provider, model, candidate)
+            except Exception:
+                return _runner_error(
+                    'route_unavailable',
+                    'Replay route base_url is unavailable or not allowed',
+                )
+            base_url = candidate
+            break
+    if not base_url:
+        return _runner_error('route_unavailable', 'Replay route has no configured base_url')
+    api_key = None
+    for key_name in wave5.PROVIDER_ENV_KEYS.get(provider_slug, ()):
+        candidate_key = _usable_replay_key(env_vars.get(key_name))
+        if candidate_key is not None:
+            api_key = candidate_key
+            break
+    if api_key is None:
+        return _runner_error(
+            'provider_auth_unavailable',
+            'Provider credentials are unavailable for this bot profile',
+        )
+    messages = _build_model_messages(variant, sanitized_fixture, skills_content)
+    if messages is None:
+        return _runner_error('invalid_fixture', 'Replay fixture input is unavailable')
+    payload = {
+        'model': model,
+        'messages': messages,
+        'temperature': 0,
+        'stream': False,
+    }
+    return _request_chat_completion(base_url, api_key, payload, timeout_seconds)
+
+
 def _run_isolated_variant(bot, variant, sanitized_fixture, skills_content, timeout_seconds):
     """Execute one variant in a disposable, side-effect-free sandbox.
 
     This boundary is intentionally mockable for deterministic tests.  The default
-    implementation has no live production runner: it prepares an isolated parked
-    profile under a temporary directory with no credentials, no MCP servers, no
-    cron jobs, no plugins, and all toolsets disabled, then reports that no local
-    isolated Hermes runner is available.  It never calls a live gateway, API,
-    delivery surface, or persistent bot profile.
+    implementation prepares an isolated parked profile under a temporary directory
+    with no credentials, no MCP servers, no cron jobs, no plugins, and all toolsets
+    disabled, then invokes one isolated OpenAI-compatible chat-completions request
+    in memory using only the route and provider credential already configured for
+    the target profile.  That credential is read in memory only and is never
+    written to the sandbox, results, audit, or logs.  No tools/functions are
+    offered, redirects and ambient proxies are disabled, responses are bounded,
+    and no live gateway, API production run, delivery surface, or persistent bot
+    profile is touched.  Process environment variables are not used as a
+    credential fallback so one bot can never borrow another profile's or the
+    host's ambient secrets.
     """
     try:
         with tempfile.TemporaryDirectory(prefix='hermes-replay-') as temp_dir:
@@ -668,25 +1057,21 @@ def _run_isolated_variant(bot, variant, sanitized_fixture, skills_content, timeo
             info = root.lstat()
             if (stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode)
                     or info.st_uid != os.getuid()):
-                return {
-                    'status': 'error',
-                    'code': 'sandbox_unavailable',
-                    'error': 'Isolated replay sandbox could not be prepared',
-                }
+                return _runner_error(
+                    'sandbox_unavailable', 'Isolated replay sandbox could not be prepared')
             _prepare_sandbox(root, variant, sanitized_fixture, skills_content)
     except TimeoutError:
         raise
     except Exception:
-        return {
-            'status': 'error',
-            'code': 'sandbox_unavailable',
-            'error': 'Isolated replay sandbox could not be prepared',
-        }
-    return {
-        'status': 'error',
-        'code': 'isolated_runner_unavailable',
-        'error': 'No isolated local Hermes runner is available; production replay is disabled',
-    }
+        return _runner_error(
+            'sandbox_unavailable', 'Isolated replay sandbox could not be prepared')
+    try:
+        return _run_openai_compatible_variant(
+            bot, variant, sanitized_fixture, skills_content, timeout_seconds)
+    except TimeoutError:
+        raise
+    except Exception:
+        return _runner_error('runner_error', 'Isolated replay runner failed')
 
 
 def _call_isolated_variant(bot, variant, sanitized_fixture, skills_content, timeout_seconds):

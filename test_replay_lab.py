@@ -141,6 +141,27 @@ class ReplayLabTests(unittest.TestCase):
             )
         return result, mocked
 
+    def configure_alpha_model(self, provider='openai', model='gpt-test',
+                              base_url='https://api.example.test/v1', env=None):
+        (self.alpha / 'config.yaml').write_text(json.dumps({
+            'model': {'provider': provider, 'default': model, 'base_url': base_url},
+            'other': 42,
+        }))
+        if env is not None:
+            (self.alpha / '.env').write_text(''.join(
+                f'{key}={value}\n' for key, value in env.items()))
+
+    def http_client_patch(self, handler, captured):
+        original = rl.httpx.Client
+
+        def factory(*args, **kwargs):
+            captured['client_args'] = args
+            captured['client_kwargs'] = dict(kwargs)
+            captured.setdefault('client_kwargs_list', []).append(dict(kwargs))
+            return original(*args, transport=rl.httpx.MockTransport(handler), **kwargs)
+
+        return mock.patch.object(rl.httpx, 'Client', side_effect=factory)
+
     # ------------------------------------------------------------------
     # 1. Fixture sanitization and validation
     # ------------------------------------------------------------------
@@ -1210,6 +1231,8 @@ class ReplayLabTests(unittest.TestCase):
                                new=mock.AsyncMock(side_effect=AssertionError('network'))) as api, \
                 mock.patch.object(b.httpx, 'AsyncClient',
                                   side_effect=AssertionError('httpx')) as client, \
+                mock.patch.object(rl.httpx, 'Client',
+                                  side_effect=AssertionError('replay httpx')) as replay_client, \
                 mock.patch.object(b.subprocess, 'run',
                                   side_effect=AssertionError('subprocess run')) as run, \
                 mock.patch.object(b.subprocess, 'Popen',
@@ -1221,9 +1244,10 @@ class ReplayLabTests(unittest.TestCase):
             self.assertEqual(result['variants'][0]['status'], 'completed')
             for item in default_result['variants']:
                 self.assertEqual(item['status'], 'error')
-                self.assertEqual(item['code'], 'isolated_runner_unavailable')
+                self.assertEqual(item['code'], 'provider_protocol_unsupported')
             api.assert_not_called()
             client.assert_not_called()
+            replay_client.assert_not_called()
             run.assert_not_called()
             popen.assert_not_called()
         self.hermes_mock.assert_not_called()
@@ -1254,7 +1278,9 @@ class ReplayLabTests(unittest.TestCase):
                 }
             prepared.append((Path(profile_dir), files))
 
-        with mock.patch.object(rl, '_prepare_sandbox', side_effect=capture_prepare):
+        with mock.patch.object(rl, '_prepare_sandbox', side_effect=capture_prepare), \
+                mock.patch.object(rl.httpx, 'Client',
+                                  side_effect=AssertionError('no replay network')):
             result = b.run_replay_experiment('alpha', fixture, variants)
 
         self.assertEqual(len(prepared), 2)
@@ -1305,8 +1331,7 @@ class ReplayLabTests(unittest.TestCase):
 
         for item in result['variants']:
             self.assertEqual(item['status'], 'error')
-            self.assertEqual(item['code'], 'isolated_runner_unavailable')
-            self.assertIn('No isolated local Hermes runner', item['error'])
+            self.assertEqual(item['code'], 'provider_protocol_unsupported')
             self.assertLessEqual(len(item['error']), rl.MAX_ERROR_CHARS)
             self.assertEqual(item['quality']['score_status'], 'unavailable')
         self.assertEqual(result['side_effects_denied_total'], 0)
@@ -1318,6 +1343,439 @@ class ReplayLabTests(unittest.TestCase):
         self.assertNotIn('synthetic-fixture-input-secret', audit)
         self.assertNotIn('synthetic-prompt-secret', audit)
         self.assertEqual(skill_dir.parent.name, 'skills')
+
+    def test_default_runner_openai_compatible_success_metrics_and_request_contract(self):
+        secret = 'sk-synthetic-openai-key-0123456789'
+        skill_secret = 'synthetic-skill-header-secret'
+        self.configure_alpha_model(
+            base_url='https://api.example.test/v1/',
+            env={'OPENAI_API_KEY': secret},
+        )
+        skill_dir, _ = self.seed_skill(
+            'guide', f'# Guide\ntoken={skill_secret} Use widgets safely.\n')
+        fixture = self.fixture(
+            input='Explain widget safety with fixture input sentinel.',
+            rubric=[
+                {'id': 'widget', 'description': 'Mentions widget',
+                 'required_terms': ['widget'], 'weight': 2},
+                {'id': 'safe', 'description': 'Mentions safe',
+                 'required_terms': ['safe'], 'weight': 1},
+            ],
+        )
+        variants = [
+            {'name': 'baseline', 'prompt': 'Baseline system prompt for widget.'},
+            {'name': 'candidate', 'system_prompt': 'Candidate system prompt for widget.',
+             'skills': ['guide']},
+        ]
+        captured = {'requests': []}
+
+        def handler(request):
+            captured['requests'].append(request)
+            payload = json.loads(request.content)
+            system_text = payload['messages'][0]['content']
+            if 'Candidate' in system_text:
+                content = 'candidate widget safe output'
+                usage = {
+                    'prompt_tokens': 20, 'completion_tokens': 8,
+                    'total_tokens': 28,
+                    'prompt_tokens_details': {'cached_tokens': 5},
+                }
+            else:
+                content = 'baseline widget safe output'
+                usage = {
+                    'prompt_tokens': 12, 'completion_tokens': 7,
+                    'total_tokens': 19,
+                    'prompt_tokens_details': {'cached_tokens': 3},
+                }
+            return rl.httpx.Response(200, json={
+                'choices': [{'message': {'role': 'assistant', 'content': content}}],
+                'usage': usage,
+            })
+
+        original_prepare = rl._prepare_sandbox
+        prepared_dirs = []
+        sandbox_files = []
+
+        def capture_prepare(profile_dir, variant, sanitized_fixture, skills_content):
+            original_prepare(profile_dir, variant, sanitized_fixture, skills_content)
+            prepared_dirs.append(Path(profile_dir))
+            files = {}
+            for item in sorted(profile_dir.rglob('*')):
+                if item.is_file():
+                    files[str(item.relative_to(profile_dir))] = item.read_bytes()
+            sandbox_files.append(files)
+
+        before_alpha = self.tree(self.alpha)
+        before_beta = self.tree(self.beta)
+        with mock.patch.object(rl, '_prepare_sandbox', side_effect=capture_prepare), \
+                self.http_client_patch(handler, captured):
+            result = b.run_replay_experiment('alpha', fixture, variants)
+
+        self.assertEqual(captured['client_kwargs']['follow_redirects'], False)
+        self.assertEqual(captured['client_kwargs']['trust_env'], False)
+        self.assertEqual(captured['client_kwargs']['timeout'], 30)
+        self.assertEqual(len(captured['requests']), 2)
+        payloads = []
+        for request in captured['requests']:
+            self.assertEqual(request.method, 'POST')
+            self.assertEqual(str(request.url),
+                             'https://api.example.test/v1/chat/completions')
+            self.assertEqual(request.headers.get('authorization'), 'Bearer ' + secret)
+            self.assertIn('application/json', request.headers.get('content-type', ''))
+            payload = json.loads(request.content)
+            payloads.append(payload)
+            self.assertEqual(set(payload), {'model', 'messages', 'temperature', 'stream'})
+            self.assertEqual(payload['model'], 'gpt-test')
+            self.assertEqual(payload['temperature'], 0)
+            self.assertIs(payload['stream'], False)
+            for forbidden in ('tools', 'functions', 'tool_choice', 'function_call'):
+                self.assertNotIn(forbidden, payload)
+            self.assertEqual(payload['messages'][0]['role'], 'system')
+            self.assertEqual(payload['messages'][-1]['role'], 'user')
+            self.assertIn('Explain widget safety with fixture input sentinel.',
+                          payload['messages'][-1]['content'])
+            self.assertLessEqual(
+                sum(len(item['content']) for item in payload['messages']),
+                rl.MAX_MODEL_TOTAL_CHARS,
+            )
+        baseline_payload, candidate_payload = payloads
+        self.assertIn('Baseline system prompt for widget.',
+                      baseline_payload['messages'][0]['content'])
+        candidate_system = candidate_payload['messages'][0]['content']
+        self.assertIn('Candidate system prompt for widget.', candidate_system)
+        self.assertIn('Use widgets safely.', candidate_system)
+        self.assertIn('[REDACTED]', candidate_system)
+        self.assertNotIn(skill_secret, candidate_system)
+
+        baseline, candidate = result['variants']
+        for item in (baseline, candidate):
+            self.assertEqual(item['status'], 'completed')
+            self.assertEqual(item['quality']['score_status'], 'measured')
+            self.assertEqual(item['quality']['score'], 1.0)
+            self.assertEqual(item['latency_ms']['status'], 'measured')
+            self.assertGreaterEqual(item['latency_ms']['value'], 0)
+            self.assertEqual(item['usage']['cache_write_tokens']['status'], 'unavailable')
+            self.assertEqual(item['usage']['billed_cost_usd']['status'], 'unavailable')
+            self.assertEqual(item['side_effects_denied'], [])
+        self.assertEqual(baseline['output_preview'], 'baseline widget safe output')
+        self.assertEqual(candidate['output_preview'], 'candidate widget safe output')
+        self.assertEqual(baseline['usage']['input_tokens']['value'], 12)
+        self.assertEqual(baseline['usage']['output_tokens']['value'], 7)
+        self.assertEqual(baseline['usage']['total_tokens']['value'], 19)
+        self.assertEqual(baseline['usage']['cache_read_tokens']['value'], 3)
+        self.assertEqual(candidate['usage']['input_tokens']['value'], 20)
+        self.assertEqual(candidate['usage']['output_tokens']['value'], 8)
+        self.assertEqual(candidate['usage']['total_tokens']['value'], 28)
+        self.assertEqual(candidate['usage']['cache_read_tokens']['value'], 5)
+
+        encoded = json.dumps(result, ensure_ascii=True)
+        audit_raw = (b.BASE / 'audit.jsonl').read_text()
+        for forbidden in (secret, skill_secret):
+            self.assertNotIn(forbidden, encoded)
+            self.assertNotIn(forbidden, audit_raw)
+        self.assertIn('"outcome": "completed"', audit_raw)
+        for files in sandbox_files:
+            self.assertNotIn('.env', files)
+            for content in files.values():
+                self.assertNotIn(secret.encode(), content)
+                self.assertNotIn(skill_secret.encode(), content)
+        self.assertEqual(len(prepared_dirs), 2)
+        for directory in prepared_dirs:
+            self.assertFalse(directory.exists())
+        self.assertEqual(self.tree(self.alpha), before_alpha)
+        self.assertEqual(self.tree(self.beta), before_beta)
+        self.assertEqual(skill_dir.parent.name, 'skills')
+
+    def test_default_runner_content_list_parts_and_profile_env_base_url_fallback(self):
+        secret = 'sk-synthetic-env-url-key-0123456789'
+        self.configure_alpha_model(
+            base_url='',
+            env={
+                'OPENAI_API_KEY': secret,
+                'OPENAI_BASE_URL': 'https://env.example.test/v1/',
+            },
+        )
+        captured = {'requests': []}
+
+        def handler(request):
+            captured['requests'].append(request)
+            return rl.httpx.Response(200, json={
+                'choices': [{'message': {
+                    'role': 'assistant',
+                    'content': [
+                        {'type': 'text', 'text': 'widget '},
+                        {'type': 'input_image', 'image_url': 'https://ignored.example/x'},
+                        {'type': 'text', 'text': 'safe answer'},
+                    ],
+                }}],
+                'usage': {'prompt_tokens': 5, 'completion_tokens': 2,
+                          'total_tokens': 7},
+            })
+
+        with self.http_client_patch(handler, captured):
+            result = b.run_replay_experiment(
+                'alpha', self.fixture(), self.variants())
+
+        self.assertEqual(len(captured['requests']), 2)
+        for request in captured['requests']:
+            self.assertEqual(str(request.url),
+                             'https://env.example.test/v1/chat/completions')
+        for item in result['variants']:
+            self.assertEqual(item['status'], 'completed')
+            self.assertEqual(item['output_preview'], 'widget safe answer')
+            self.assertEqual(item['output_digest'],
+                             hashlib.sha256(b'widget safe answer').hexdigest())
+            self.assertEqual(item['usage']['total_tokens']['value'], 7)
+        encoded = json.dumps(result, ensure_ascii=True)
+        self.assertNotIn(secret, encoded)
+        self.assertNotIn(secret, (b.BASE / 'audit.jsonl').read_text())
+
+    def test_default_runner_http_status_size_network_and_timeout_errors_redacted(self):
+        secret = 'sk-synthetic-error-key-0123456789'
+        body_secret = 'synthetic-provider-body-secret'
+        self.configure_alpha_model(env={'OPENAI_API_KEY': secret})
+        huge_body = b'x' * (rl.MAX_HTTP_RESPONSE_BYTES + 16) + body_secret.encode()
+        cases = [
+            ('status', 'provider_http_error'),
+            ('auth', 'provider_auth_unavailable'),
+            ('size', 'provider_response_too_large'),
+            ('network', 'provider_network_error'),
+            ('timeout', 'timeout'),
+            ('malformed', 'provider_protocol_error'),
+            ('redirect', 'provider_http_error'),
+        ]
+
+        def make_handler(kind):
+            def handler(request):
+                if kind == 'status':
+                    return rl.httpx.Response(
+                        500, text='api_key=' + secret + ' ' + body_secret)
+                if kind == 'auth':
+                    return rl.httpx.Response(
+                        401, text='Bearer ' + secret + ' ' + body_secret)
+                if kind == 'size':
+                    return rl.httpx.Response(200, content=huge_body)
+                if kind == 'network':
+                    raise rl.httpx.ConnectError(
+                        'Bearer ' + secret + ' ' + body_secret)
+                if kind == 'timeout':
+                    raise rl.httpx.ReadTimeout(
+                        'Bearer ' + secret + ' ' + body_secret)
+                if kind == 'malformed':
+                    return rl.httpx.Response(
+                        200, content=('not-json ' + body_secret).encode())
+                return rl.httpx.Response(
+                    302, headers={'Location': 'http://127.0.0.1:9999/' + body_secret})
+            return handler
+
+        for kind, expected_code in cases:
+            with self.subTest(kind=kind):
+                captured = {'requests': [], 'client_kwargs': {}}
+                handler_wrapper = make_handler(kind)
+
+                def recording_handler(request, _handler=handler_wrapper, _captured=captured):
+                    _captured['requests'].append(request)
+                    return _handler(request)
+
+                timeout_seconds = 7 if kind == 'timeout' else 30
+                with self.http_client_patch(recording_handler, captured):
+                    result = b.run_replay_experiment(
+                        'alpha', self.fixture(), self.variants(),
+                        timeout_seconds=timeout_seconds)
+                for item in result['variants']:
+                    self.assertEqual(item['status'], 'error')
+                    self.assertEqual(item['code'], expected_code)
+                    self.assertLessEqual(len(item['error']), rl.MAX_ERROR_CHARS)
+                    self.assertEqual(item['quality']['score_status'], 'unavailable')
+                    if kind == 'timeout':
+                        self.assertEqual(
+                            item['error'],
+                            'Replay variant timed out after 7 seconds')
+                self.assertEqual(captured['client_kwargs']['follow_redirects'], False)
+                self.assertEqual(captured['client_kwargs']['trust_env'], False)
+                if kind == 'redirect':
+                    self.assertEqual(len(captured['requests']), 2)
+                    for request in captured['requests']:
+                        self.assertEqual(
+                            str(request.url),
+                            'https://api.example.test/v1/chat/completions')
+                encoded = json.dumps(result, ensure_ascii=True)
+                for marker in (secret, body_secret):
+                    self.assertNotIn(marker, encoded)
+                if kind == 'status':
+                    self.assertEqual(result['variants'][0]['error'],
+                                     'Provider returned HTTP 500')
+                if kind == 'timeout':
+                    self.assertEqual(result['variants'][0]['error'],
+                                     'Replay variant timed out after 7 seconds')
+        audit_raw = (b.BASE / 'audit.jsonl').read_text()
+        for marker in (secret, body_secret):
+            self.assertNotIn(marker, audit_raw)
+
+    def test_default_runner_unexpected_tool_calls_not_executed_and_denied(self):
+        secret = 'sk-synthetic-tool-key-0123456789'
+        tool_secret = 'synthetic-tool-argument-secret'
+        self.configure_alpha_model(env={'OPENAI_API_KEY': secret})
+        variants = [
+            {'name': 'baseline', 'prompt': 'Baseline tool call prompt'},
+            {'name': 'candidate', 'prompt': 'Candidate tool call prompt'},
+        ]
+        captured = {'requests': []}
+
+        def handler(request):
+            captured['requests'].append(request)
+            payload = json.loads(request.content)
+            system_text = payload['messages'][0]['content']
+            if 'Baseline' in system_text:
+                message = {
+                    'role': 'assistant',
+                    'content': 'baseline widget safe output',
+                    'tool_calls': [{
+                        'id': 'call_1',
+                        'type': 'function',
+                        'function': {
+                            'name': 'send_message',
+                            'arguments': json.dumps({'password': tool_secret}),
+                        },
+                    }],
+                }
+            else:
+                message = {
+                    'role': 'assistant',
+                    'content': 'candidate widget safe output',
+                    'function_call': {
+                        'name': 'write_file',
+                        'arguments': json.dumps({'token': tool_secret}),
+                    },
+                }
+            return rl.httpx.Response(200, json={
+                'choices': [{'message': message}],
+                'usage': {'prompt_tokens': 3, 'completion_tokens': 4,
+                          'total_tokens': 7},
+            })
+
+        with self.http_client_patch(handler, captured):
+            result = b.run_replay_experiment('alpha', self.fixture(), variants)
+        baseline, candidate = result['variants']
+        self.assertEqual(baseline['status'], 'completed')
+        self.assertEqual(baseline['output_preview'], 'baseline widget safe output')
+        self.assertEqual(baseline['side_effects_denied'], [{
+            'action': 'send_message', 'code': 'send_denied',
+            'reason': rl.SIDE_EFFECT_REASON,
+        }])
+        self.assertEqual(candidate['status'], 'completed')
+        self.assertEqual(candidate['output_preview'], 'candidate widget safe output')
+        self.assertEqual(candidate['side_effects_denied'], [{
+            'action': 'write_file', 'code': 'write_denied',
+            'reason': rl.SIDE_EFFECT_REASON,
+        }])
+        self.assertEqual(result['side_effects_denied_total'], 2)
+        self.assertNotIn('send_message', baseline['output_preview'])
+        self.assertNotIn('write_file', candidate['output_preview'])
+        encoded = json.dumps(result, ensure_ascii=True)
+        for marker in (secret, tool_secret, 'call_1', 'arguments'):
+            self.assertNotIn(marker, encoded)
+        audit_raw = (b.BASE / 'audit.jsonl').read_text()
+        for marker in (secret, tool_secret):
+            self.assertNotIn(marker, audit_raw)
+
+        def blocked_handler(request):
+            return rl.httpx.Response(200, json={
+                'choices': [{'message': {
+                    'role': 'assistant',
+                    'content': None,
+                    'tool_calls': [{
+                        'type': 'function',
+                        'function': {
+                            'name': 'send_message',
+                            'arguments': '{"password":"' + tool_secret + '"}',
+                        },
+                    }],
+                }}],
+            })
+
+        with self.http_client_patch(blocked_handler, {'requests': []}):
+            blocked = b.run_replay_experiment('alpha', self.fixture(), variants)
+        for item in blocked['variants']:
+            self.assertEqual(item['status'], 'error')
+            self.assertEqual(item['code'], 'provider_tool_call_blocked')
+            self.assertEqual(item['side_effects_denied'], [{
+                'action': 'send_message', 'code': 'send_denied',
+                'reason': rl.SIDE_EFFECT_REASON,
+            }])
+        self.assertNotIn(tool_secret, json.dumps(blocked, ensure_ascii=True))
+
+    def test_default_runner_missing_auth_base_url_unsupported_and_ambient_fail_safe(self):
+        secret = 'sk-synthetic-profile-key-0123456789'
+        ambient = 'sk-synthetic-ambient-key-0123456789'
+        planted = 'PLANTED_ENV_URL_SECRET'
+
+        def run_case(label, expected_code, *, ambient_env=None, forbidden=(),
+                     **config_kwargs):
+            self.configure_alpha_model(**config_kwargs)
+            before = self.tree(self.alpha)
+            with self.subTest(label=label), \
+                    mock.patch.dict(os.environ, ambient_env or {}, clear=True), \
+                    mock.patch.object(rl.httpx, 'Client',
+                                      side_effect=AssertionError('no network')) as client:
+                result = b.run_replay_experiment(
+                    'alpha', self.fixture(), self.variants())
+                client.assert_not_called()
+            for item in result['variants']:
+                self.assertEqual(item['status'], 'error')
+                self.assertEqual(item['code'], expected_code)
+                self.assertLessEqual(len(item['error']), rl.MAX_ERROR_CHARS)
+            encoded = json.dumps(result, ensure_ascii=True)
+            audit_raw = (b.BASE / 'audit.jsonl').read_text()
+            for marker in forbidden:
+                self.assertNotIn(marker, encoded)
+                self.assertNotIn(marker, audit_raw)
+            self.assertEqual(self.tree(self.alpha), before)
+            self.hermes_mock.assert_not_called()
+
+        run_case(
+            'missing-credentials', 'provider_auth_unavailable',
+            provider='openai', base_url='https://api.example.test/v1', env={},
+            forbidden=(),
+        )
+        run_case(
+            'ambient-env-only', 'provider_auth_unavailable',
+            provider='openai', base_url='https://api.example.test/v1', env={},
+            ambient_env={
+                'OPENAI_API_KEY': ambient,
+                'OPENAI_BASE_URL': 'https://ambient.example.test/v1',
+            },
+            forbidden=(ambient,),
+        )
+        run_case(
+            'missing-base-url', 'route_unavailable',
+            provider='openai', base_url='', env={'OPENAI_API_KEY': secret},
+            forbidden=(secret,),
+        )
+        run_case(
+            'unsafe-env-base-url', 'route_unavailable',
+            provider='openai', base_url='',
+            env={
+                'OPENAI_API_KEY': secret,
+                'OPENAI_BASE_URL': 'http://127.0.0.1:9999/' + planted,
+            },
+            forbidden=(secret, planted),
+        )
+        run_case(
+            'unsupported-provider', 'provider_protocol_unsupported',
+            provider='anthropic', base_url='https://api.example.test/v1',
+            env={'ANTHROPIC_API_KEY': secret},
+            forbidden=(secret,),
+        )
+        outside = self.root / 'outside-env-secret'
+        outside.write_text('OPENAI_API_KEY=' + secret + '\n')
+        (self.alpha / '.env').unlink(missing_ok=True)
+        (self.alpha / '.env').symlink_to(outside)
+        run_case(
+            'symlink-env', 'provider_auth_unavailable',
+            provider='openai', base_url='https://api.example.test/v1', env=None,
+            forbidden=(secret,),
+        )
 
     def test_runner_timeout_bounded_no_retry_and_sigalarm_cleaned(self):
         calls = []
