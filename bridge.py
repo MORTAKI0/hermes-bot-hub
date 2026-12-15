@@ -905,7 +905,7 @@ def _yaml_load(path):
 
 
 def _atomic_write_text(path, content, mode=None, *, errors="strict"):
-    if path.exists():
+    if path.exists() or path.is_symlink():
         try:
             info = path.lstat()
         except OSError as exc:

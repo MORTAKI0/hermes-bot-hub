@@ -10,7 +10,9 @@ import re
 import sqlite3
 import stat
 import tempfile
+from urllib.parse import urlsplit
 
+import mcp_connectors
 import wave1 as w
 import wave3
 import wave6
@@ -31,6 +33,8 @@ MAX_NODES = 12000
 MAX_DEPTH = 12
 MAX_STRING = 300000
 MAX_FILE_BYTES = 4 * 1024 * 1024
+MAX_SKILL_FILE_BYTES = 1024 * 1024
+MAX_SKILLS_TOTAL_BYTES = 16 * 1024 * 1024
 MAX_RECENT_RECEIPTS = 10
 STORE_NAME = 'config_bundles.db'
 SNAPSHOT_GROUP = 'config_bundle_snapshots'
@@ -133,6 +137,56 @@ def _forbidden_key(key):
     return False
 
 
+def _has_control(value, *, allow_whitespace=False):
+    for char in value:
+        code = ord(char)
+        if code < 32:
+            if allow_whitespace and char in '\n\r\t':
+                continue
+            return True
+        if 0x7f <= code <= 0x9f:
+            return True
+    return False
+
+
+def _valid_utf8(value):
+    try:
+        value.encode('utf-8')
+    except UnicodeEncodeError:
+        return False
+    return True
+
+
+def _validate_single_line(value, *, label, max_len):
+    if not isinstance(value, str) or len(value) > max_len or not _valid_utf8(value):
+        _error(f'Invalid {label}')
+    if _has_control(value):
+        _error(f'Invalid {label}')
+
+
+def _validate_base_url(value, *, label='base_url'):
+    if not isinstance(value, str) or len(value) > 2048 or not _valid_utf8(value):
+        _error(f'Invalid {label}')
+    if not value:
+        return ''
+    if _has_control(value) or any(char.isspace() for char in value):
+        _error(f'Invalid {label}')
+    if wave6.safe_url(value) != value or value == '[REDACTED]':
+        _error(f'{label} must be an HTTP(S) URL without credentials, query, or fragment')
+    if any(char in value for char in '\\${}'):
+        _error(f'Invalid {label}')
+    try:
+        parsed = urlsplit(value)
+        hostname = parsed.hostname
+        port = parsed.port
+    except ValueError:
+        _error(f'Invalid {label}')
+    if (not hostname or (port is not None and not 1 <= port <= 65535)
+            or mcp_connectors._unsafe_url_host(hostname)):
+        _error(f'{label} host is not allowed')
+    return value
+
+
 def _validate_json_tree(value, depth=0, counter=None):
     if counter is None:
         counter = [0]
@@ -145,7 +199,10 @@ def _validate_json_tree(value, depth=0, counter=None):
         if len(value) > 2000:
             _error('Bundle mapping is too large')
         for key, item in value.items():
-            if not isinstance(key, str) or not key or len(key) > 256:
+            if not isinstance(key, str):
+                _error('Bundle keys must be bounded strings')
+            if (not key or len(key) > 256 or not _valid_utf8(key)
+                    or _has_control(key)):
                 _error('Bundle keys must be bounded strings')
             if _forbidden_key(key):
                 _error('Bundle cannot include credential, secret, environment, or archive fields')
@@ -158,12 +215,10 @@ def _validate_json_tree(value, depth=0, counter=None):
     elif isinstance(value, str):
         if len(value) > MAX_STRING:
             _error('Bundle string is too large')
-        if '\x00' in value:
-            _error('Bundle strings cannot contain NUL bytes')
-        try:
-            value.encode('utf-8')
-        except UnicodeEncodeError:
+        if not _valid_utf8(value):
             _error('Bundle strings must be valid UTF-8')
+        if _has_control(value, allow_whitespace=True):
+            _error('Bundle strings cannot contain control characters')
     elif isinstance(value, bool) or isinstance(value, int):
         return
     elif isinstance(value, float):
@@ -197,34 +252,57 @@ def _normalize_route_entry(entry, *, allow_auto=False):
     base_url = entry.get('base_url', '')
     if not isinstance(provider, str) or not isinstance(model, str) or not isinstance(base_url, str):
         _error('Route provider, model, and base_url must be strings')
-    if len(provider) > 200 or len(model) > 200 or len(base_url) > 2048:
-        _error('Route field is too long')
-    if any(char in provider + model + base_url for char in '\r\n\x00'):
-        _error('Invalid route field')
+    _validate_single_line(provider, label='route provider', max_len=200)
+    _validate_single_line(model, label='route model', max_len=200)
+    base_url = _validate_base_url(base_url)
     if allow_auto and provider.strip().lower() == 'auto':
         if model != '' or base_url != '':
             _error('Auto routing requires an empty model and base_url')
     else:
         if not provider.strip() or not model.strip():
             _error('provider and model are required')
-        if base_url and wave6.safe_url(base_url) != base_url:
-            _error('base_url must be an HTTP(S) URL without credentials, query, or fragment')
     out = dict(provider=provider, model=model)
     if 'base_url' in entry:
         out['base_url'] = base_url
     return out
 
 
+SCHEDULE_DICT_KEYS = frozenset({'kind', 'type', 'expr', 'run_at', 'value', 'display'})
+
+
 def _normalize_schedule_value(schedule):
     if not isinstance(schedule, (str, dict)) or not schedule:
         _error('Schedule is required')
     if isinstance(schedule, str):
-        if not schedule.strip() or len(schedule) > 500:
+        if not schedule.strip() or len(schedule) > 500 or not _valid_utf8(schedule) or _has_control(schedule):
             _error('Invalid schedule')
         return schedule
+    if set(schedule) - SCHEDULE_DICT_KEYS:
+        _error('Schedule objects accept only bounded schedule fields')
     if not any(key in schedule for key in ('expr', 'run_at', 'value', 'display')):
         _error('Invalid schedule')
-    return copy.deepcopy(schedule)
+    out = {}
+    text_fields = 0
+    for key, value in schedule.items():
+        if not isinstance(value, str) or len(value) > 500 or not _valid_utf8(value) or _has_control(value):
+            _error('Invalid schedule')
+        if key in ('kind', 'type') and value.strip().lower() not in ('cron', 'once', 'interval', 'structured'):
+            _error('Invalid schedule')
+        if key in ('expr', 'run_at', 'value', 'display') and value.strip():
+            text_fields += 1
+        out[key] = value
+    if not text_fields:
+        _error('Invalid schedule')
+    raw_kind = out.get('kind') or out.get('type')
+    if isinstance(raw_kind, str):
+        kind = raw_kind.strip().lower()
+        if kind == 'cron' and not out.get('expr', '').strip():
+            _error('Invalid schedule')
+        if kind == 'once' and not (out.get('run_at', '').strip() or out.get('value', '').strip()):
+            _error('Invalid schedule')
+        if kind == 'interval' and out.get('expr', '').strip():
+            _error('Invalid schedule')
+    return out
 
 
 def _normalize_job(job):
@@ -245,40 +323,52 @@ def _normalize_job(job):
     name = job['name']
     if not isinstance(name, str) or not name.strip() or len(name) > 200:
         _error('Invalid job name')
+    _validate_single_line(name, label='job name', max_len=200)
     prompt = job['prompt']
-    if not isinstance(prompt, str) or not prompt.strip() or len(prompt) > 12000:
+    if (not isinstance(prompt, str) or not prompt.strip() or len(prompt) > 12000
+            or not _valid_utf8(prompt) or _has_control(prompt, allow_whitespace=True)):
         _error('Invalid job prompt')
     schedule = _normalize_schedule_value(job['schedule'])
     deliver = job.get('deliver', 'local')
-    if not isinstance(deliver, str) or not deliver.strip() or len(deliver) > 500 or '\x00' in deliver:
+    if not isinstance(deliver, str) or not deliver.strip() or len(deliver) > 500:
         _error('Invalid job deliver')
+    _validate_single_line(deliver, label='job deliver', max_len=500)
     timezone = job.get('timezone', 'UTC')
     if not isinstance(timezone, str) or not timezone.strip() or len(timezone) > 100:
         _error('Invalid job timezone')
+    _validate_single_line(timezone, label='job timezone', max_len=100)
     normalized.update(name=name, schedule=schedule, prompt=prompt,
                       deliver=deliver, timezone=timezone)
     for field in ('provider', 'model'):
         if field in job:
             value = job[field]
-            if (not isinstance(value, str) or len(value) > 200
-                    or any(char in value for char in '\r\n\x00')):
+            if not isinstance(value, str) or len(value) > 200:
                 _error('Invalid job ' + field)
+            _validate_single_line(value, label='job ' + field, max_len=200)
             normalized[field] = value
     if 'base_url' in job:
-        base_url = job['base_url']
-        if not isinstance(base_url, str) or len(base_url) > 2048:
-            _error('Invalid job base_url')
-        if base_url and wave6.safe_url(base_url) != base_url:
-            _error('base_url must be an HTTP(S) URL without credentials, query, or fragment')
+        base_url = _validate_base_url(job['base_url'], label='job base_url')
         if not (job.get('provider') or '') or not (job.get('model') or ''):
             _error('Job base_url requires provider and model')
         normalized['base_url'] = base_url
     if 'skills' in job:
         skills = job['skills']
-        if (not isinstance(skills, list) or len(skills) > 100
-                or any(not isinstance(item, str) or not item or len(item) > 128 for item in skills)):
+        if not isinstance(skills, list) or len(skills) > 100:
             _error('Invalid job skills')
-        normalized['skills'] = list(skills)
+        norm_skills = []
+        seen_skills = set()
+        for item in skills:
+            if not isinstance(item, str) or not item or len(item) > 128:
+                _error('Invalid job skills')
+            try:
+                wave6.skill_parts(item)
+            except b.BridgeError:
+                _error('Invalid job skills')
+            if item in seen_skills:
+                _error('Invalid job skills')
+            seen_skills.add(item)
+            norm_skills.append(item)
+        normalized['skills'] = norm_skills
     for flag in ('enabled', 'paused'):
         if flag in job:
             if type(job[flag]) is not bool:
@@ -291,20 +381,25 @@ def _normalize_job(job):
         normalized['repeat'] = repeat
     if 'reasoning_effort' in job:
         effort = job['reasoning_effort']
-        if (not isinstance(effort, str) or not effort.strip() or len(effort) > 64
-                or any(char in effort for char in '\r\n\x00')):
+        if not isinstance(effort, str) or not effort.strip() or len(effort) > 64:
             _error('Invalid job reasoning_effort')
+        _validate_single_line(effort, label='job reasoning_effort', max_len=64)
         normalized['reasoning_effort'] = effort
     if 'context_from' in job:
         context = job['context_from']
         if isinstance(context, str):
-            if not context or len(context) > 128 or any(c in context for c in '\r\n\x00'):
+            if not context or len(context) > 128:
                 _error('Invalid job context_from')
+            _validate_single_line(context, label='job context_from', max_len=128)
             normalized['context_from'] = context
-        elif isinstance(context, list) and len(context) <= 100 and all(
-                isinstance(item, str) and item and len(item) <= 128
-                and not any(c in item for c in '\r\n\x00') for item in context):
-            normalized['context_from'] = list(context)
+        elif isinstance(context, list) and len(context) <= 100:
+            norm_context = []
+            for item in context:
+                if not isinstance(item, str) or not item or len(item) > 128:
+                    _error('Invalid job context_from')
+                _validate_single_line(item, label='job context_from', max_len=128)
+                norm_context.append(item)
+            normalized['context_from'] = norm_context
         else:
             _error('Invalid job context_from')
     return normalized
@@ -315,9 +410,10 @@ def _normalize_bundle(bundle):
         _error('bundle must be an object')
     try:
         encoded = json.dumps(bundle, allow_nan=False, ensure_ascii=False)
-    except (TypeError, ValueError, RecursionError, OverflowError):
+        encoded_bytes = encoded.encode('utf-8')
+    except (TypeError, ValueError, RecursionError, OverflowError, UnicodeEncodeError):
         _error('Bundle must be bounded JSON-serializable data')
-    if len(encoded.encode('utf-8')) > MAX_BUNDLE_BYTES:
+    if len(encoded_bytes) > MAX_BUNDLE_BYTES:
         _error('Bundle is too large')
     _validate_json_tree(bundle)
     if set(bundle) - ALLOWED_BUNDLE_KEYS:
@@ -411,22 +507,25 @@ def _normalize_bundle(bundle):
                     _error('platform_toolsets is too large')
                 norm_platforms = {}
                 for platform, items in platforms.items():
-                    if not isinstance(platform, str) or platform.strip() not in wave6.TOOLSET_PLATFORMS:
+                    if (not isinstance(platform, str)
+                            or platform != platform.strip()
+                            or platform not in wave6.TOOLSET_PLATFORMS):
                         _error('Unsupported toolset platform')
                     norm_platforms[platform] = _normalize_toolset_list(items, 'platform_toolsets')
                 norm_tools['platform_toolsets'] = norm_platforms
             elif isinstance(platforms, list):
+                if len(platforms) > len(wave6.TOOLSET_PLATFORMS) + 16:
+                    _error('platform_toolsets is too large')
                 seen = set()
                 norm_platforms = []
                 for platform in platforms:
                     if not isinstance(platform, str):
                         _error('Unsupported toolset platform')
-                    name = platform.strip()
-                    if name not in wave6.TOOLSET_PLATFORMS:
+                    if platform != platform.strip() or platform not in wave6.TOOLSET_PLATFORMS:
                         _error('Unsupported toolset platform')
-                    if name not in seen:
-                        seen.add(name)
-                        norm_platforms.append(name)
+                    if platform not in seen:
+                        seen.add(platform)
+                        norm_platforms.append(platform)
                 norm_tools['platform_toolsets'] = norm_platforms
             else:
                 _error('platform_toolsets must be a mapping or list of platform names')
@@ -472,12 +571,16 @@ def _validate_bundle_for_bot(name, home, normalized):
             details = getattr(exc, 'structured', None)
             if isinstance(details, dict):
                 safe = w.redact({
-                    key: details.get(key)
-                    for key in ('code', 'error_type', 'provider', 'model', 'error', 'hint')
+                    'code': details.get('code') if isinstance(details.get('code'), str) else 'model_rejected',
+                    'error_type': details.get('error_type') if isinstance(details.get('error_type'), str) else 'ModelValidationRejected',
+                    'provider': details.get('provider') if isinstance(details.get('provider'), str) else '',
+                    'model': details.get('model') if isinstance(details.get('model'), str) else '',
+                    'error': 'Native route validation failed',
+                    'hint': 'Check the provider, model identifier, and base_url for this profile.',
                 })
                 err = b.BridgeError(
                     f"{safe.get('error_type') or 'ModelValidationRejected'}: "
-                    f"{safe.get('error') or 'native route validation failed'}")
+                    f"{safe.get('error') or 'Native route validation failed'}")
                 err.structured = safe
             else:
                 err = b.BridgeError('Native model validation rejected the primary route')
@@ -547,29 +650,69 @@ def _read_managed_file(path, max_bytes=MAX_FILE_BYTES):
     return b._trusted_read_text(path, allow_missing=False, max_bytes=max_bytes)
 
 
+def _read_skill_text(parent, max_bytes):
+    if parent is None:
+        return None
+    try:
+        fd = os.open(parent / 'SKILL.md',
+                     os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0)
+                     | getattr(os, 'O_NONBLOCK', 0))
+    except FileNotFoundError:
+        return None
+    except OSError:
+        raise b.BridgeError('Cannot open trusted file') from None
+    try:
+        info = os.fstat(fd)
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
+                or info.st_nlink != 1):
+            raise b.BridgeError('Expected an owned regular file')
+        chunks = []
+        total = 0
+        while True:
+            data = os.read(fd, 65536)
+            if not data:
+                break
+            total += len(data)
+            if total > max_bytes:
+                raise b.BridgeError('Profile skill file is too large')
+            chunks.append(data)
+        return b''.join(chunks).decode('utf-8', 'surrogateescape')
+    finally:
+        os.close(fd)
+
+
 def _read_skills(home):
     rows = {}
+    seen = [0]
+    used = [0]
 
     def visit(root, prefix=''):
         try:
             entries = sorted(os.listdir(root))
         except OSError:
-            return
+            raise b.BridgeError('Cannot inspect profile skills') from None
         for entry in entries:
             skill = prefix + entry
             if not wave6.SKILL_PATH_RE.fullmatch(skill):
                 continue
-            if len(rows) >= MAX_SKILLS_WALK:
+            seen[0] += 1
+            if seen[0] > MAX_SKILLS_WALK:
                 raise b.BridgeError('Too many profile skills to inspect safely')
             try:
                 with wave6.directory(home, *wave6.skill_parts(skill)) as parent:
-                    content = wave6.read_text(parent, 'SKILL.md')
+                    remaining = MAX_SKILLS_TOTAL_BYTES - used[0]
+                    if remaining <= 0:
+                        raise b.BridgeError('Profile skills are too large to inspect safely')
+                    content = _read_skill_text(parent, min(MAX_SKILL_FILE_BYTES, remaining))
                     if content is not None:
+                        used[0] += len(content.encode('utf-8', 'surrogateescape'))
                         rows[skill] = content
                     if parent is not None and not prefix:
                         visit(parent, skill + '/')
+            except b.BridgeError:
+                raise
             except (ValueError, OSError):
-                continue
+                raise b.BridgeError('Cannot inspect profile skill') from None
 
     with wave6.directory(home, 'skills') as root:
         if root is not None:
@@ -647,6 +790,8 @@ def _raw_read_file(path, max_bytes=MAX_FILE_BYTES):
 
 def _scan_skills_independent(home):
     rows = {}
+    seen = [0]
+    used = [0]
     root = home / 'skills'
     try:
         root_info = root.lstat()
@@ -659,35 +804,41 @@ def _scan_skills_independent(home):
         try:
             entries = sorted(os.listdir(directory))
         except OSError:
-            return
+            raise b.BridgeError('Cannot inspect profile skills') from None
         for entry in entries:
             skill = prefix + entry
             if not wave6.SKILL_PATH_RE.fullmatch(skill):
                 continue
+            seen[0] += 1
+            if seen[0] > MAX_SKILLS_WALK:
+                raise b.BridgeError('Too many profile skills to inspect safely')
             child = directory / entry
             try:
                 info = child.lstat()
             except OSError:
-                continue
+                raise b.BridgeError('Cannot inspect profile skill') from None
             if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid():
-                continue
+                raise b.BridgeError('Refusing untrusted skill directory')
             skill_file = child / 'SKILL.md'
             try:
                 file_info = skill_file.lstat()
             except FileNotFoundError:
                 file_info = None
             except OSError:
-                file_info = None
-            if (file_info is not None and stat.S_ISREG(file_info.st_mode)
-                    and not stat.S_ISLNK(file_info.st_mode)
-                    and file_info.st_uid == os.getuid() and file_info.st_nlink == 1):
-                try:
-                    content = _raw_read_file(skill_file)
-                except b.BridgeError:
-                    content = None
+                raise b.BridgeError('Cannot inspect skill file') from None
+            if file_info is not None:
+                if (stat.S_ISLNK(file_info.st_mode) or not stat.S_ISREG(file_info.st_mode)
+                        or file_info.st_uid != os.getuid() or file_info.st_nlink != 1):
+                    raise b.BridgeError('Refusing untrusted skill file')
+                remaining = MAX_SKILLS_TOTAL_BYTES - used[0]
+                if remaining <= 0:
+                    raise b.BridgeError('Profile skills are too large to inspect safely')
+                content = _raw_read_file(
+                    skill_file, max_bytes=min(MAX_SKILL_FILE_BYTES, remaining))
                 if content is not None:
+                    used[0] += len(content.encode('utf-8', 'surrogateescape'))
                     rows[skill] = content
-            if not prefix and len(rows) < MAX_SKILLS_WALK:
+            if not prefix:
                 visit(child, skill + '/')
 
     visit(root)
@@ -781,15 +932,17 @@ def _ensure_private_dir(base, *parts):
             except FileExistsError:
                 pass
             info = cur.lstat()
-            try:
-                os.chmod(cur, 0o700)
-            except OSError:
-                pass
         except OSError:
             raise b.BridgeError('Cannot inspect private store directory') from None
         if (stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode)
                 or info.st_uid != os.getuid()):
             raise b.BridgeError('Refusing private store directory: untrusted directory')
+        if stat.S_IMODE(info.st_mode) & 0o022:
+            raise b.BridgeError('Refusing private store directory: insecure permissions')
+        try:
+            os.chmod(cur, 0o700)
+        except OSError:
+            raise b.BridgeError('Cannot secure private store directory') from None
     return cur
 
 
@@ -852,6 +1005,16 @@ def _parse_jobs_raw(raw):
     return rows
 
 
+def _parse_config_text(raw):
+    try:
+        config = w.parse_config(raw)
+    except Exception:
+        raise b.BridgeError('Cannot read profile config') from None
+    if not isinstance(config, dict):
+        raise b.BridgeError('Invalid profile config')
+    return config
+
+
 def _jobs_wrapper(raw, jobs):
     if raw:
         try:
@@ -867,27 +1030,113 @@ def _jobs_wrapper(raw, jobs):
     return {'jobs': jobs}
 
 
-def _route_summary(config):
+def _safe_text(value, limit=200):
+    if not isinstance(value, str):
+        return ''
+    return w.redact(value[:max(limit * 4, limit)])[:limit]
+
+
+def _safe_id(value, limit=128):
+    if not isinstance(value, str) or not value:
+        return None
+    return w.redact(value)[:limit]
+
+
+def _safe_route_summary(route):
     try:
-        primary = wave6.route_summary(w.config_route(config))
+        summary = wave6.route_summary(route)
     except Exception:
-        primary = {'provider': '', 'model': '', 'base_url': ''}
+        summary = {'provider': '', 'model': '', 'base_url': ''}
     return {
-        'primary': primary,
-        'fallbacks': wave6.fallbacks(config),
-        'auxiliary': {
-            task: wave6.route_summary(route)
-            for task, route in wave6.mapping(config.get('auxiliary')).items()
-            if isinstance(task, str) and AUX_TASK_RE.fullmatch(task) and isinstance(route, dict)
-        },
+        'provider': _safe_text(summary.get('provider'), 200),
+        'model': _safe_text(summary.get('model'), 200),
+        'base_url': _safe_text(summary.get('base_url'), 2048),
     }
 
 
+def _route_summary(config):
+    try:
+        primary = _safe_route_summary(w.config_route(config))
+    except Exception:
+        primary = {'provider': '', 'model': '', 'base_url': ''}
+    fallbacks = []
+    try:
+        for key in ('fallback_providers', 'fallback_model'):
+            value = config.get(key)
+            if isinstance(value, dict):
+                value = [value]
+            if isinstance(value, list):
+                for entry in value:
+                    if len(fallbacks) >= MAX_FALLBACKS:
+                        break
+                    if isinstance(entry, dict):
+                        fallbacks.append(_safe_route_summary(entry))
+                if len(fallbacks) >= MAX_FALLBACKS:
+                    break
+    except Exception:
+        fallbacks = []
+    auxiliary = {}
+    try:
+        for task, route in wave6.mapping(config.get('auxiliary')).items():
+            if len(auxiliary) >= MAX_AUX_TASKS:
+                break
+            if isinstance(task, str) and AUX_TASK_RE.fullmatch(task) and isinstance(route, dict):
+                auxiliary[task] = _safe_route_summary(route)
+    except Exception:
+        auxiliary = {}
+    return {'primary': primary, 'fallbacks': fallbacks, 'auxiliary': auxiliary}
+
+
+def _bounded_toolset_names(value):
+    if not isinstance(value, list):
+        return []
+    out = []
+    for item in value:
+        if len(out) >= MAX_TOOLSETS:
+            break
+        if isinstance(item, str) and len(item) <= 128 and wave6.identifier(item):
+            out.append(w.redact(item))
+    return out
+
+
 def _tools_summary(config):
+    platforms = {}
+    try:
+        raw_platforms = config.get('platform_toolsets')
+        if isinstance(raw_platforms, dict):
+            for plat, items in raw_platforms.items():
+                if len(platforms) >= len(wave6.TOOLSET_PLATFORMS) + 16:
+                    break
+                if isinstance(plat, str) and plat in wave6.TOOLSET_PLATFORMS:
+                    platforms[plat] = _bounded_toolset_names(items)
+    except Exception:
+        platforms = {}
+    disabled = []
+    try:
+        seen = set()
+        sources = (
+            wave6.mapping(config.get('agent')).get('disabled_toolsets'),
+            config.get('disabled_toolsets'),
+        )
+        for source in sources:
+            if not isinstance(source, list):
+                continue
+            for item in source:
+                if len(disabled) >= MAX_TOOLSETS:
+                    break
+                if isinstance(item, str) and len(item) <= 128 and wave6.identifier(item):
+                    safe = w.redact(item)
+                    if safe not in seen:
+                        seen.add(safe)
+                        disabled.append(safe)
+            if len(disabled) >= MAX_TOOLSETS:
+                break
+    except Exception:
+        disabled = []
     return {
-        'enabled_toolsets': wave6.toolset_names(config.get('enabled_toolsets')),
-        'platform_toolsets': wave6.platform_toolsets_summary(config),
-        'disabled_toolsets': wave6.disabled_toolsets_summary(config),
+        'enabled_toolsets': _bounded_toolset_names(config.get('enabled_toolsets')),
+        'platform_toolsets': platforms,
+        'disabled_toolsets': disabled,
     }
 
 
@@ -906,25 +1155,25 @@ def _schedule_summary(schedule):
 
 def _job_summary(job):
     out = {
-        'id': job.get('id') if isinstance(job.get('id'), str) else None,
-        'name': w.redact(job.get('name')) if isinstance(job.get('name'), str) else '',
+        'id': _safe_id(job.get('id'), 128),
+        'name': _safe_text(job.get('name'), 200),
         'schedule': _schedule_summary(job.get('schedule')),
-        'deliver': w.redact(job.get('deliver')) if isinstance(job.get('deliver'), str) else '',
-        'timezone': w.redact(job.get('timezone')) if isinstance(job.get('timezone'), str) else '',
-        'provider': w.redact(job.get('provider')) if isinstance(job.get('provider'), str) else '',
-        'model': w.redact(job.get('model')) if isinstance(job.get('model'), str) else '',
+        'deliver': _safe_text(job.get('deliver'), 500),
+        'timezone': _safe_text(job.get('timezone'), 100),
+        'provider': _safe_text(job.get('provider'), 200),
+        'model': _safe_text(job.get('model'), 200),
     }
     if isinstance(job.get('base_url'), str) and job.get('base_url'):
-        out['base_url'] = wave6.safe_url(job.get('base_url'))
+        out['base_url'] = _safe_text(wave6.safe_url(job.get('base_url')), 2048)
     return out
 
 
 def _job_key(job, seen):
     job_id = job.get('id')
     if isinstance(job_id, str) and job_id:
-        base = 'id:' + job_id
+        base = 'id:' + str(_safe_id(job_id, 128) or '')
     else:
-        base = 'name:' + str(job.get('name') or '')
+        base = 'name:' + _safe_text(job.get('name') or '', 200)
     key = base
     index = 1
     while key in seen:
@@ -949,10 +1198,12 @@ def _schedule_change(before_jobs, after_jobs):
         key = _job_key(job, seen_after)
         new[key] = _job_summary(job)
         new_order.append(key)
-    added = [new[key] for key in new_order if key not in old]
-    removed = [old[key] for key in old_order if key not in new]
+    added = [new[key] for key in new_order if key not in old][:MAX_JOBS]
+    removed = [old[key] for key in old_order if key not in new][:MAX_JOBS]
     updated = []
     for key in new_order:
+        if len(updated) >= MAX_JOBS:
+            break
         if key in old and old[key] != new[key]:
             changed_fields = sorted(
                 f for f in set(old[key]) | set(new[key]) if old[key].get(f) != new[key].get(f))
@@ -964,8 +1215,18 @@ def _schedule_change(before_jobs, after_jobs):
                 'before': old[key],
                 'after': new[key],
             })
-    before_ids = [job.get('id') for job in before_jobs if isinstance(job.get('id'), str)]
-    after_ids = [job.get('id') for job in after_jobs if isinstance(job.get('id'), str)]
+    before_ids = [
+        item for item in (
+            _safe_id(job.get('id'), 128)
+            for job in before_jobs[:MAX_JOBS] if isinstance(job.get('id'), str)
+        ) if item is not None
+    ]
+    after_ids = [
+        item for item in (
+            _safe_id(job.get('id'), 128)
+            for job in after_jobs[:MAX_JOBS] if isinstance(job.get('id'), str)
+        ) if item is not None
+    ]
     return {
         'before_ids': before_ids,
         'after_ids': after_ids,
@@ -997,10 +1258,7 @@ def _build_plan(name, home, normalized, before_state=None):
         'cron_existed': (home / 'cron').exists(),
     }
     info = _validate_bundle_for_bot(name, home, normalized)
-    try:
-        config_before = wave6.load_config(home)
-    except b.BridgeError:
-        raise
+    config_before = _parse_config_text(before_state['files']['config.yaml'])
     try:
         meta_before = b._yaml_load(home / 'profile.yaml')
     except Exception:
@@ -1027,7 +1285,7 @@ def _build_plan(name, home, normalized, before_state=None):
     for skill in sorted(normalized.get('skills', {})):
         content = normalized['skills'][skill]
         with wave6.directory(home, *wave6.skill_parts(skill)) as parent:
-            existing = wave6.read_text(parent, 'SKILL.md')
+            existing = _read_skill_text(parent, MAX_SKILL_FILE_BYTES)
         if existing is None:
             added_skills.append(skill)
         elif existing == content:
@@ -1039,7 +1297,7 @@ def _build_plan(name, home, normalized, before_state=None):
     missing_skills = []
     for skill in sorted(normalized.get('skills_delete', [])):
         with wave6.directory(home, *wave6.skill_parts(skill)) as parent:
-            existing = wave6.read_text(parent, 'SKILL.md')
+            existing = _read_skill_text(parent, MAX_SKILL_FILE_BYTES)
         if existing is None:
             missing_skills.append(skill)
             warnings.append({'code': 'missing_skill', 'skill': skill})
@@ -1222,6 +1480,83 @@ def _build_plan(name, home, normalized, before_state=None):
 # Private snapshot/receipt store
 # --------------------------------------------------------------------------------------
 
+STORE_TABLE_COLUMNS = {
+    'bundle_snapshots': ('bot', 'revision', 'bundle_digest', 'path', 'created_at'),
+    'receipts': (
+        'entry_id', 'bot', 'request_id', 'bundle_digest', 'bundle_version',
+        'preview_version', 'before_revision', 'revision', 'outcome', 'applied',
+        'readback_verified', 'rolled_back', 'error', 'receipt_json', 'result_json',
+        'created_at', 'updated_at',
+    ),
+}
+
+
+def _validate_store_schema(db, *, require_tables=True):
+    try:
+        objects = db.execute(
+            "SELECT type,name FROM sqlite_master WHERE name NOT LIKE 'sqlite_%'").fetchall()
+    except sqlite3.Error:
+        raise b.BridgeError('Configuration bundle store schema is unavailable') from None
+    tables = set()
+    for row in objects:
+        obj_type = row[0]
+        name = row[1]
+        if obj_type not in ('table', 'index'):
+            raise b.BridgeError('Refusing configuration bundle store: tampered schema')
+        if obj_type == 'table':
+            if name not in STORE_TABLE_COLUMNS:
+                raise b.BridgeError('Refusing configuration bundle store: tampered schema')
+            tables.add(name)
+    if require_tables and tables != set(STORE_TABLE_COLUMNS):
+        raise b.BridgeError('Configuration bundle store schema is unavailable')
+    for table in tables:
+        try:
+            info = db.execute(f'PRAGMA table_info({table})').fetchall()
+        except sqlite3.Error:
+            raise b.BridgeError('Configuration bundle store schema is unavailable') from None
+        columns = tuple(row[1] for row in info)
+        if columns != STORE_TABLE_COLUMNS[table]:
+            raise b.BridgeError('Refusing configuration bundle store: tampered schema')
+
+
+def _check_store_sidecars(path):
+    for suffix in ('-wal', '-shm', '-journal'):
+        sidecar = str(path) + suffix
+        try:
+            side_info = os.lstat(sidecar)
+        except FileNotFoundError:
+            continue
+        except OSError:
+            raise b.BridgeError('Refusing configuration bundle store: untrusted file') from None
+        if (stat.S_ISLNK(side_info.st_mode) or not stat.S_ISREG(side_info.st_mode)
+                or side_info.st_uid != os.getuid() or side_info.st_nlink != 1
+                or stat.S_IMODE(side_info.st_mode) & 0o022):
+            raise b.BridgeError('Refusing configuration bundle store: untrusted file')
+
+
+def _validate_readable_store_file(path):
+    try:
+        fd = os.open(path, os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0)
+                     | getattr(os, 'O_NONBLOCK', 0))
+    except OSError:
+        raise b.BridgeError('Refusing configuration bundle store: untrusted file') from None
+    try:
+        info = os.fstat(fd)
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
+                or info.st_nlink != 1):
+            raise b.BridgeError('Refusing configuration bundle store: untrusted file')
+        try:
+            header = os.pread(fd, 100, 0)
+        except OSError:
+            raise b.BridgeError('Configuration bundle store is unavailable') from None
+    finally:
+        os.close(fd)
+    if (len(header) < 100 or not header.startswith(b'SQLite format 3\x00')
+            or header[18] != 1 or header[19] != 1):
+        raise b.BridgeError('Configuration bundle store is unavailable')
+    _check_store_sidecars(path)
+
+
 def _trusted_base(create=False):
     base = b.BASE
     try:
@@ -1231,10 +1566,7 @@ def _trusted_base(create=False):
             return None
         try:
             base.mkdir(parents=True, exist_ok=True, mode=0o700)
-            try:
-                os.chmod(base, 0o700)
-            except OSError:
-                pass
+            os.chmod(base, 0o700)
             info = base.lstat()
         except OSError:
             raise b.BridgeError('Cannot create private bridge state directory') from None
@@ -1243,6 +1575,22 @@ def _trusted_base(create=False):
     if (stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode)
             or info.st_uid != os.getuid()):
         raise b.BridgeError('Refusing private bridge state directory: untrusted directory')
+    if stat.S_IMODE(info.st_mode) & 0o022:
+        if not create:
+            raise b.BridgeError('Refusing private bridge state directory: insecure permissions')
+        try:
+            os.chmod(base, 0o700)
+            info = base.lstat()
+        except OSError:
+            raise b.BridgeError('Cannot secure private bridge state directory') from None
+        if (stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode)
+                or info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) & 0o022):
+            raise b.BridgeError('Refusing private bridge state directory: untrusted directory')
+    elif create and stat.S_IMODE(info.st_mode) != 0o700:
+        try:
+            os.chmod(base, 0o700)
+        except OSError:
+            raise b.BridgeError('Cannot secure private bridge state directory') from None
     return base
 
 
@@ -1288,19 +1636,18 @@ def _write_db(base):
             os.fchmod(fd, 0o600)
         except OSError:
             pass
+        try:
+            header = os.pread(fd, 100, 0)
+        except OSError:
+            raise b.BridgeError('Cannot read configuration bundle store') from None
     finally:
         os.close(fd)
-    for suffix in ('-wal', '-shm'):
-        sidecar = str(path) + suffix
-        try:
-            side_info = os.lstat(sidecar)
-        except FileNotFoundError:
-            continue
-        except OSError:
-            raise b.BridgeError('Refusing configuration bundle store: untrusted file') from None
-        if (stat.S_ISLNK(side_info.st_mode) or not stat.S_ISREG(side_info.st_mode)
-                or side_info.st_uid != os.getuid() or side_info.st_nlink != 1):
-            raise b.BridgeError('Refusing configuration bundle store: untrusted file')
+    if header:
+        if len(header) < 100 or not header.startswith(b'SQLite format 3\x00'):
+            raise b.BridgeError('Configuration bundle store is unavailable')
+        if header[18] != 1 or header[19] != 1:
+            raise b.BridgeError('Refusing configuration bundle store journal mode')
+    _check_store_sidecars(path)
     try:
         db = sqlite3.connect(str(path), timeout=10)
     except sqlite3.Error:
@@ -1320,9 +1667,18 @@ def _write_db(base):
     db.row_factory = sqlite3.Row
     try:
         try:
+            _validate_store_schema(db, require_tables=False)
+        except sqlite3.Error:
+            raise b.BridgeError('Configuration bundle store schema is unavailable') from None
+        try:
             db.executescript(STORE_SCHEMA)
         except sqlite3.Error:
             raise b.BridgeError('Configuration bundle store schema is unavailable') from None
+        try:
+            _validate_store_schema(db, require_tables=True)
+        except sqlite3.Error:
+            raise b.BridgeError('Configuration bundle store schema is unavailable') from None
+        _check_store_sidecars(path)
         try:
             yield db
         except sqlite3.Error:
@@ -1332,6 +1688,12 @@ def _write_db(base):
 
 
 def _save_private_snapshot(base, name, before_rev, bundle_digest, before_state, flags):
+    if not isinstance(name, str) or not b.PROFILE_ID.fullmatch(name):
+        raise b.BridgeError('Invalid snapshot bot')
+    if not isinstance(before_rev, str) or not re.fullmatch(r'[a-f0-9]{64}\Z', before_rev):
+        raise b.BridgeError('Invalid snapshot revision')
+    if not isinstance(bundle_digest, str) or not re.fullmatch(r'[a-f0-9]{64}\Z', bundle_digest):
+        raise b.BridgeError('Invalid snapshot digest')
     directory = _ensure_private_dir(base, SNAPSHOT_GROUP, name)
     path = directory / (before_rev + '.json')
     payload = json.dumps({
@@ -1366,11 +1728,9 @@ def _lookup_receipt_readonly(bot, request_id):
             or info.st_uid != os.getuid() or info.st_nlink != 1):
         return None
     try:
-        with b._read_sqlite(path, allow_closed_wal=True) as db:
-            tables = {row[0] for row in db.execute(
-                "SELECT name FROM sqlite_master WHERE type='table'")}
-            if 'receipts' not in tables:
-                return None
+        _validate_readable_store_file(path)
+        with b._read_sqlite(path, allow_closed_wal=False) as db:
+            _validate_store_schema(db, require_tables=True)
             row = db.execute(
                 'SELECT entry_id,bundle_digest,outcome,result_json FROM receipts '
                 'WHERE bot=? AND request_id=? LIMIT 1', (bot, request_id)).fetchone()
@@ -1397,11 +1757,9 @@ def _read_receipts_readonly(bot):
             or info.st_uid != os.getuid() or info.st_nlink != 1):
         return [], 'unavailable', 'Configuration bundle store is unavailable or untrusted'
     try:
-        with b._read_sqlite(path, allow_closed_wal=True) as db:
-            tables = {row[0] for row in db.execute(
-                "SELECT name FROM sqlite_master WHERE type='table'")}
-            if 'receipts' not in tables:
-                return [], 'unavailable', 'Configuration bundle store schema is unavailable'
+        _validate_readable_store_file(path)
+        with b._read_sqlite(path, allow_closed_wal=False) as db:
+            _validate_store_schema(db, require_tables=True)
             rows = db.execute(
                 'SELECT entry_id,bot,request_id,bundle_digest,bundle_version,preview_version,'
                 'before_revision,revision,outcome,applied,readback_verified,rolled_back,error,'
@@ -1412,32 +1770,64 @@ def _read_receipts_readonly(bot):
         return [], 'unavailable', 'Configuration bundle store is unavailable or untrusted'
 
 
+def _bounded_metadata(value, depth=0, counter=None):
+    if counter is None:
+        counter = [0]
+    counter[0] += 1
+    if depth > 8 or counter[0] > 4000:
+        return '[TRUNCATED]'
+    if value is None or isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        return w.redact(value)[:2000]
+    if isinstance(value, int):
+        return value if -(10 ** 18) <= value <= 10 ** 18 else 0
+    if isinstance(value, float):
+        return value if value == value and value not in (float('inf'), float('-inf')) else None
+    if isinstance(value, dict):
+        out = {}
+        for key, item in value.items():
+            if len(out) >= 100:
+                break
+            safe_key = w.redact(str(key))[:128]
+            out[safe_key] = _bounded_metadata(item, depth + 1, counter)
+        return out
+    if isinstance(value, list):
+        return [_bounded_metadata(item, depth + 1, counter) for item in value[:100]]
+    return w.redact(str(value))[:200]
+
+
 def _public_receipt_row(row):
+    raw_receipt = row.get('receipt_json')
+    if not isinstance(raw_receipt, str) or len(raw_receipt) > 2 * 1024 * 1024:
+        raw_receipt = '{}'
     try:
-        parsed = json.loads(row.get('receipt_json') or '{}')
-    except (ValueError, TypeError):
+        parsed = json.loads(raw_receipt or '{}')
+    except (ValueError, TypeError, RecursionError, OverflowError):
         parsed = {}
     if not isinstance(parsed, dict):
         parsed = {}
+    entry_id = row.get('entry_id') if type(row.get('entry_id')) is int else None
+    summary = parsed.get('summary') if isinstance(parsed.get('summary'), dict) else {}
     return w.redact({
-        'entry_id': row.get('entry_id'),
-        'receipt_id': row.get('entry_id'),
-        'bot': row.get('bot'),
-        'request_id': row.get('request_id') or '',
-        'bundle_digest': row.get('bundle_digest') or '',
-        'bundle_version': row.get('bundle_version') or '',
-        'preview_version': row.get('preview_version') or '',
-        'before_revision': row.get('before_revision') or '',
-        'revision': row.get('revision') or '',
-        'outcome': row.get('outcome') or '',
+        'entry_id': entry_id,
+        'receipt_id': entry_id,
+        'bot': _safe_text(row.get('bot'), 64),
+        'request_id': _safe_text(row.get('request_id'), 255),
+        'bundle_digest': _safe_text(row.get('bundle_digest'), 128),
+        'bundle_version': _safe_text(row.get('bundle_version'), 128),
+        'preview_version': _safe_text(row.get('preview_version'), 128),
+        'before_revision': _safe_text(row.get('before_revision'), 128),
+        'revision': _safe_text(row.get('revision'), 128),
+        'outcome': _safe_text(row.get('outcome'), 64),
         'success': row.get('outcome') == 'success',
-        'applied': bool(row.get('applied')),
-        'readback_verified': bool(row.get('readback_verified')),
-        'rolled_back': bool(row.get('rolled_back')),
-        'error': row.get('error') or '',
-        'summary': parsed.get('summary') if isinstance(parsed.get('summary'), dict) else {},
-        'created_at': row.get('created_at') or '',
-        'updated_at': row.get('updated_at') or '',
+        'applied': row.get('applied') in (1, True),
+        'readback_verified': row.get('readback_verified') in (1, True),
+        'rolled_back': row.get('rolled_back') in (1, True),
+        'error': _safe_text(row.get('error'), 1000),
+        'summary': _bounded_metadata(summary),
+        'created_at': _safe_text(row.get('created_at'), 64),
+        'updated_at': _safe_text(row.get('updated_at'), 64),
     })
 
 
@@ -1493,12 +1883,15 @@ def _create_receipt(bot, request_id, bundle_digest, preview_version, bundle_vers
 
 
 def _replay_result(row):
+    raw = row.get('result_json')
+    if not isinstance(raw, str) or len(raw) > 2 * 1024 * 1024:
+        return None
     try:
-        saved = json.loads(row.get('result_json') or '{}')
-    except (ValueError, TypeError):
+        saved = json.loads(raw or '{}')
+    except (ValueError, TypeError, RecursionError, OverflowError):
         saved = {}
     if isinstance(saved, dict) and saved:
-        saved = dict(saved)
+        saved = w.redact(dict(saved))
         saved['replayed'] = True
         return saved
     return None
@@ -1509,6 +1902,16 @@ def _replay_result(row):
 # --------------------------------------------------------------------------------------
 
 def _component_write(path, content):
+    path = Path(path)
+    parent = path.parent
+    if not (str(parent).startswith('/proc/self/fd/') and parent.name.isdigit()):
+        try:
+            info = parent.lstat()
+        except OSError:
+            raise b.BridgeError('Cannot inspect managed directory') from None
+        if (stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode)
+                or info.st_uid != os.getuid()):
+            raise b.BridgeError('Refusing untrusted managed directory')
     b._atomic_write_text(path, content, 0o600)
 
 
@@ -1534,7 +1937,7 @@ def restore_file(parent, filename, content):
             raise b.BridgeError('Refusing untrusted skill file')
         path.unlink(missing_ok=True)
     else:
-        b._atomic_write_text(path, content, 0o600)
+        b._atomic_write_text(path, content, 0o600, errors='surrogateescape')
 
 
 def _write_jobs_component(home, content):
@@ -1765,7 +2168,8 @@ def _record_prewrite_failure(name, request_id, bundle_digest, preview_version, b
 # --------------------------------------------------------------------------------------
 
 def _validate_edit(expected_revision, dry_run, request_id):
-    if not isinstance(expected_revision, str) or len(expected_revision) > 128:
+    if (not isinstance(expected_revision, str) or len(expected_revision) > 128
+            or not _valid_utf8(expected_revision) or _has_control(expected_revision)):
         raise b.BridgeError('expected_revision must be a string of at most 128 characters')
     if type(dry_run) is not bool:
         raise b.BridgeError('dry_run must be a boolean')
@@ -1838,6 +2242,8 @@ def apply_bot_config_bundle(bot: str, bundle: dict, expected_revision: str = '',
                     'dry_run': False,
                     'applied': False,
                     'code': 'idempotency_key_conflict',
+                    'http_status': 409,
+                    'status': 'conflict',
                     'error': 'That request_id was already used with a different bundle. Use a new request_id.',
                     'bundle_digest': bundle_digest,
                     'replayed': False,
@@ -1850,6 +2256,8 @@ def apply_bot_config_bundle(bot: str, bundle: dict, expected_revision: str = '',
                     'dry_run': False,
                     'applied': False,
                     'code': 'bundle_apply_in_progress',
+                    'http_status': 409,
+                    'status': 'conflict',
                     'error': 'A bundle apply with that request_id is already in progress',
                     'bundle_digest': bundle_digest,
                     'replayed': False,
@@ -1858,6 +2266,19 @@ def apply_bot_config_bundle(bot: str, bundle: dict, expected_revision: str = '',
             replayed = _replay_result(existing)
             if replayed is not None:
                 return replayed
+            return {
+                'bot': name,
+                'mode': 'apply',
+                'dry_run': False,
+                'applied': False,
+                'code': 'bundle_receipt_invalid',
+                'http_status': 409,
+                'status': 'conflict',
+                'error': 'That request_id has an unreadable receipt; use a new request_id.',
+                'bundle_digest': bundle_digest,
+                'replayed': False,
+                'observed_at': w.now(),
+            }
 
     try:
         current_state = _read_managed_state(home)
@@ -1952,6 +2373,7 @@ def apply_bot_config_bundle(bot: str, bundle: dict, expected_revision: str = '',
                             return {
                                 'bot': name, 'mode': 'apply', 'dry_run': False,
                                 'applied': False, 'code': 'idempotency_key_conflict',
+                                'http_status': 409, 'status': 'conflict',
                                 'error': 'That request_id was already used with a different bundle. Use a new request_id.',
                                 'bundle_digest': bundle_digest, 'replayed': False,
                                 'observed_at': w.now(),
@@ -1960,6 +2382,7 @@ def apply_bot_config_bundle(bot: str, bundle: dict, expected_revision: str = '',
                             return {
                                 'bot': name, 'mode': 'apply', 'dry_run': False,
                                 'applied': False, 'code': 'bundle_apply_in_progress',
+                                'http_status': 409, 'status': 'conflict',
                                 'error': 'A bundle apply with that request_id is already in progress',
                                 'bundle_digest': bundle_digest, 'replayed': False,
                                 'observed_at': w.now(),
@@ -1967,6 +2390,14 @@ def apply_bot_config_bundle(bot: str, bundle: dict, expected_revision: str = '',
                         replayed = _replay_result(dict(existing))
                         if replayed is not None:
                             return replayed
+                        return {
+                            'bot': name, 'mode': 'apply', 'dry_run': False,
+                            'applied': False, 'code': 'bundle_receipt_invalid',
+                            'http_status': 409, 'status': 'conflict',
+                            'error': 'That request_id has an unreadable receipt; use a new request_id.',
+                            'bundle_digest': bundle_digest, 'replayed': False,
+                            'observed_at': w.now(),
+                        }
 
                 stamp = w.now()
                 cur = db.execute(
@@ -2138,7 +2569,7 @@ def get_bot_config_bundle_state(bot: str) -> dict:
     state = _read_managed_state(home)
     revision = _state_revision(state)
     try:
-        config = wave6.load_config(home)
+        config = _parse_config_text(state['files']['config.yaml'])
     except b.BridgeError:
         config = None
     if config is not None:
@@ -2150,7 +2581,7 @@ def get_bot_config_bundle_state(bot: str) -> dict:
             'fallback_count': len(wave6.fallbacks(config)),
             'auxiliary_tasks': sorted(
                 task for task in wave6.mapping(config.get('auxiliary'))
-                if isinstance(task, str) and AUX_TASK_RE.fullmatch(task)),
+                if isinstance(task, str) and AUX_TASK_RE.fullmatch(task))[:MAX_AUX_TASKS],
             'toolsets': _tools_summary(config),
         }
     else:
@@ -2168,15 +2599,15 @@ def get_bot_config_bundle_state(bot: str) -> dict:
     schedule_ids = []
     schedule_types = []
     schedule_items = []
-    for job in jobs:
-        job_id = job.get('id') if isinstance(job.get('id'), str) else None
+    for job in jobs[:MAX_JOBS]:
+        job_id = _safe_id(job.get('id'), 128)
         schedule = job.get('schedule')
         if isinstance(schedule, str):
             schedule_type = 'cron'
         elif isinstance(schedule, dict):
             raw_type = schedule.get('kind') or schedule.get('type')
             if isinstance(raw_type, str) and wave6.identifier(raw_type):
-                schedule_type = raw_type[:32]
+                schedule_type = w.redact(raw_type)[:32]
             elif 'run_at' in schedule:
                 schedule_type = 'once'
             elif 'expr' in schedule:

@@ -226,19 +226,58 @@ def redact(value):
 
 
 def record_audit(bot='', action='', tier='read', revision='', before_hash='', after_hash='', outcome='success', error=''):
-    b.BASE.mkdir(parents=True, exist_ok=True, mode=0o700)
-    receipt = redact(dict(ts=now(), actor='uid:' + str(os.getuid()), bot=bot, action=action, tier=tier,
-                          revision=revision, before_hash=before_hash, after_hash=after_hash, outcome=outcome, error=error))
-    fd = os.open(b.BASE / 'audit.jsonl', os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, 'O_NOFOLLOW', 0), 0o600)
+    base = Path(b.BASE)
     try:
-        info = os.fstat(fd)
-        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_nlink != 1:
-            raise b.BridgeError('Untrusted audit file')
-        b.fcntl.flock(fd, b.fcntl.LOCK_EX)
-        os.write(fd, (json.dumps(receipt) + '\n').encode())
-        os.fsync(fd)
+        base_info = base.lstat()
+    except FileNotFoundError:
+        try:
+            base.mkdir(parents=True, exist_ok=True, mode=0o700)
+            os.chmod(base, 0o700)
+            base_info = base.lstat()
+        except OSError:
+            raise b.BridgeError('Cannot create private audit directory') from None
+    except OSError:
+        raise b.BridgeError('Cannot inspect private audit directory') from None
+    if (stat.S_ISLNK(base_info.st_mode) or not stat.S_ISDIR(base_info.st_mode)
+            or base_info.st_uid != os.getuid()):
+        raise b.BridgeError('Refusing private audit directory: untrusted directory')
+    if stat.S_IMODE(base_info.st_mode) & 0o022:
+        raise b.BridgeError('Refusing private audit directory: insecure permissions')
+    try:
+        dir_fd = os.open(base, os.O_RDONLY | getattr(os, 'O_DIRECTORY', 0)
+                         | getattr(os, 'O_NOFOLLOW', 0))
+    except OSError:
+        raise b.BridgeError('Refusing private audit directory: untrusted directory') from None
+    try:
+        dir_info = os.fstat(dir_fd)
+        if not stat.S_ISDIR(dir_info.st_mode) or dir_info.st_uid != os.getuid():
+            raise b.BridgeError('Refusing private audit directory: untrusted directory')
+        try:
+            os.fchmod(dir_fd, 0o700)
+        except OSError:
+            pass
+        receipt = redact(dict(ts=now(), actor='uid:' + str(os.getuid()), bot=bot, action=action, tier=tier,
+                              revision=revision, before_hash=before_hash, after_hash=after_hash, outcome=outcome, error=error))
+        try:
+            fd = os.open('audit.jsonl', os.O_WRONLY | os.O_CREAT | os.O_APPEND
+                         | getattr(os, 'O_NOFOLLOW', 0), 0o600, dir_fd=dir_fd)
+        except OSError:
+            raise b.BridgeError('Cannot open audit file') from None
+        try:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_nlink != 1:
+                raise b.BridgeError('Untrusted audit file')
+            try:
+                os.fchmod(fd, 0o600)
+            except OSError:
+                pass
+            b.fcntl.flock(fd, b.fcntl.LOCK_EX)
+            os.write(fd, (json.dumps(receipt) + '\n').encode())
+            os.fsync(fd)
+        finally:
+            os.close(fd)
     finally:
-        os.close(fd)
+        os.close(dir_fd)
 
 
 def govern(tier, *, scoped=False):

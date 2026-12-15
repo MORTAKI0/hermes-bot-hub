@@ -340,8 +340,8 @@ class ConfigBundleTests(unittest.TestCase):
             b.apply_bot_config_bundle('alpha', {'skills': {'alias/check': '# Check'}})
         with self.assertRaises(b.BridgeError):
             b.apply_bot_config_bundle('alpha', {'skills_delete': ['alias/check']})
-        state = b.get_bot_config_bundle_state('alpha')
-        self.assertNotIn('alias/check', state['components']['skills']['ids'])
+        with self.assertRaises(b.BridgeError):
+            b.get_bot_config_bundle_state('alpha')
         self.assertEqual(list(outside.iterdir()), [])
         self.assertFalse((b.BASE / config_bundles.STORE_NAME).exists())
         self.assertFalse((b.BASE / config_bundles.SNAPSHOT_GROUP).exists())
@@ -822,9 +822,9 @@ class ConfigBundleTests(unittest.TestCase):
         self.assertFalse(conflict['applied'])
         self.assertFalse(conflict['replayed'])
         self.assertEqual(conflict['code'], 'idempotency_key_conflict')
+        self.assertEqual(conflict['http_status'], 409)
+        self.assertEqual(conflict['status'], 'conflict')
         self.assertIn('different bundle', conflict['error'])
-        if 'http_status' in conflict:
-            self.assertEqual(conflict['http_status'], 409)
         self.assertEqual(self.tree(self.home), home_before)
         self.assertEqual((b.BASE / 'audit.jsonl').read_text(), audit_before)
         self.assertEqual(self.tree(b.BASE / config_bundles.SNAPSHOT_GROUP), snapshots_before)
@@ -1188,8 +1188,8 @@ class ConfigBundleTests(unittest.TestCase):
         skill_file = self.seed_skill('linked', '# Linked skill')
         skill_file.unlink()
         skill_file.symlink_to(outside)
-        state = b.get_bot_config_bundle_state('alpha')
-        self.assertNotIn('linked', state['components']['skills']['ids'])
+        with self.assertRaises(b.BridgeError):
+            b.get_bot_config_bundle_state('alpha')
         with self.assertRaises(b.BridgeError):
             b.apply_bot_config_bundle('alpha', {'skills': {'linked': '# Overwrite'}})
         with self.assertRaises(b.BridgeError):
@@ -1199,8 +1199,8 @@ class ConfigBundleTests(unittest.TestCase):
         skill_file.write_text('# Linked skill')
         os.chmod(skill_file, 0o600)
         os.link(skill_file, self.root / 'skill-hardlink')
-        state = b.get_bot_config_bundle_state('alpha')
-        self.assertNotIn('linked', state['components']['skills']['ids'])
+        with self.assertRaises(b.BridgeError):
+            b.get_bot_config_bundle_state('alpha')
         with self.assertRaises(b.BridgeError):
             b.apply_bot_config_bundle('alpha', {'skills': {'linked': '# Overwrite'}})
         with self.assertRaises(b.BridgeError):
@@ -1260,17 +1260,20 @@ class ConfigBundleTests(unittest.TestCase):
         self.assertEqual(self.tree(outside), outside_before)
         db_link.unlink()
 
-        # Symlinked BASE directory: store refuses and never creates the DB there.
+        # Symlinked BASE directory: store and audit refuse and never create files there.
         shutil.rmtree(b.BASE)
         b.BASE.symlink_to(outside, target_is_directory=True)
         with self.assertRaises(b.BridgeError):
             b.apply_bot_config_bundle('alpha', {'soul': 'x'}, dry_run=False)
+        with self.assertRaises(b.BridgeError):
+            w.record_audit('alpha', 'symlink-base-audit', 'operate')
         state = b.get_bot_config_bundle_state('alpha')
         self.assertEqual(state['store_status'], 'unavailable')
         self.assertEqual(self.stable_tree(self.home), self.stable_tree(before_home))
         self.assertEqual(outside_db.read_text(), 'outside store untouched')
         self.assertFalse((outside / config_bundles.STORE_NAME).exists())
         self.assertFalse((outside / config_bundles.SNAPSHOT_GROUP).exists())
+        self.assertFalse((outside / 'audit.jsonl').exists())
         b.BASE.unlink()
 
         # Corrupt store file.
@@ -1281,6 +1284,154 @@ class ConfigBundleTests(unittest.TestCase):
         state = b.get_bot_config_bundle_state('alpha')
         self.assertEqual(state['store_status'], 'unavailable')
         self.assertEqual(self.stable_tree(self.home), self.stable_tree(before_home))
+
+    def test_rejects_control_surrogate_ssrf_and_schedule_injection(self):
+        base_job = {'name': 'Routine', 'schedule': '0 9 * * *', 'prompt': 'Check'}
+        bad = [
+            {'soul': 'bad\ud800'},
+            {'soul': 'bad\x1b[31m'},
+            {'description': 'bad\x07'},
+            {'skills': {'valid': '# Body\x1b'}},
+            {'\ud800': 'x'},
+            {'routes': {'primary': {'provider': 'new\x07', 'model': 'm1'}}},
+            {'routes': {'primary': {'provider': 'new', 'model': 'm1',
+                                     'base_url': 'http://localhost/v1'}}},
+            {'routes': {'primary': {'provider': 'new', 'model': 'm1',
+                                     'base_url': 'http://127.0.0.1:8080/v1'}}},
+            {'routes': {'primary': {'provider': 'new', 'model': 'm1',
+                                     'base_url': 'http://169.254.169.254/latest'}}},
+            {'routes': {'primary': {'provider': 'new', 'model': 'm1',
+                                     'base_url': 'http://metadata.google.internal/x'}}},
+            {'routes': {'primary': {'provider': 'new', 'model': 'm1',
+                                     'base_url': 'http://[::1]/v1'}}},
+            {'routes': {'primary': {'provider': 'new', 'model': 'm1',
+                                     'base_url': 'http://10.0.0.5/v1'}}},
+            {'routes': {'primary': {'provider': 'new', 'model': 'm1',
+                                     'base_url': 'http://0x7f000001/v1'}}},
+            {'routes': {'primary': {'provider': 'new', 'model': 'm1',
+                                     'base_url': 'http://service.internal/v1'}}},
+            {'routes': {'primary': {'provider': 'new', 'model': 'm1',
+                                     'base_url': 'http://user:PLANTED_URL_SECRET@localhost'}}},
+            {'tools': {'platform_toolsets': {' api_server': ['default']}}},
+            {'tools': {'platform_toolsets': [' api_server']}},
+            {'schedules': [dict(base_job, name='bad\x07name')]},
+            {'schedules': [dict(base_job, prompt='bad\x1bprompt')]},
+            {'schedules': [dict(base_job, timezone='UTC\n')]},
+            {'schedules': [dict(base_job, skills=['../escape'])]},
+            {'schedules': [dict(base_job, skills=['valid', 'valid'])]},
+            {'schedules': [dict(base_job, schedule={'expr': '0 9 * * *', 'extra': 'x'})]},
+            {'schedules': [dict(base_job, schedule={'expr': 'x' * 501})]},
+            {'schedules': [dict(base_job, schedule={'kind': 'cron', 'display': 'daily'})]},
+            {'schedules': [dict(base_job, schedule={'kind': 'interval', 'expr': '0 9 * * *'})]},
+        ]
+        before = self.tree(self.home)
+        for bundle in bad:
+            with self.subTest(bundle=str(bundle)[:100]):
+                with self.assertRaises(b.BridgeError) as cm:
+                    b.apply_bot_config_bundle('alpha', bundle)
+                self.assertNotIn('PLANTED_URL_SECRET', str(cm.exception))
+        self.assertEqual(self.tree(self.home), before)
+        self.assertFalse((b.BASE / config_bundles.STORE_NAME).exists())
+        self.assertFalse((b.BASE / config_bundles.SNAPSHOT_GROUP).exists())
+
+    def test_store_sidecar_trigger_wal_and_malformed_rows_fail_safely(self):
+        first = b.apply_bot_config_bundle(
+            'alpha', {'soul': 'Seed soul'}, dry_run=False, request_id='row-1')
+        self.assertTrue(first['applied'])
+        db_path = b.BASE / config_bundles.STORE_NAME
+        outside = self.root / 'outside-journal'
+        outside.write_text('outside journal untouched')
+        os.chmod(outside, 0o600)
+        outside_before = (stat.S_IMODE(outside.stat().st_mode), outside.read_bytes())
+        before_home = self.stable_tree(self.home)
+
+        # Symlinked journal sidecar is refused without touching its target.
+        journal = Path(str(db_path) + '-journal')
+        journal.symlink_to(outside)
+        with self.assertRaises(b.BridgeError):
+            b.apply_bot_config_bundle('alpha', {'soul': 'Blocked'}, dry_run=False)
+        journal.unlink()
+        self.assertEqual((stat.S_IMODE(outside.stat().st_mode), outside.read_bytes()),
+                         outside_before)
+        self.assertEqual(self.stable_tree(self.home), before_home)
+
+        # Malformed receipt rows degrade safely and cannot replay a forged result.
+        with sqlite3.connect(db_path) as db:
+            db.execute(
+                "UPDATE receipts SET receipt_json=?, result_json=?, error=? WHERE request_id='row-1'",
+                ('not json', '{"broken":', 'Bearer PLANTED_RECEIPT_SECRET'))
+        state = b.get_bot_config_bundle_state('alpha')
+        self.assertEqual(state['store_status'], 'ok')
+        self.assertEqual(state['recent_receipts'][0]['summary'], {})
+        self.assertNotIn('PLANTED_RECEIPT_SECRET', json.dumps(state))
+        invalid = b.apply_bot_config_bundle(
+            'alpha', {'soul': 'Seed soul'}, dry_run=False, request_id='row-1')
+        self.assertEqual(invalid['code'], 'bundle_receipt_invalid')
+        self.assertEqual(invalid['http_status'], 409)
+        self.assertFalse(invalid['applied'])
+        self.assertEqual(self.stable_tree(self.home), before_home)
+
+        # Tampered WAL header is refused for reads and writes.
+        original_header = db_path.read_bytes()
+        tampered = bytearray(original_header)
+        tampered[18] = 2
+        tampered[19] = 2
+        db_path.write_bytes(bytes(tampered))
+        os.chmod(db_path, 0o600)
+        state = b.get_bot_config_bundle_state('alpha')
+        self.assertEqual(state['store_status'], 'unavailable')
+        with self.assertRaises(b.BridgeError):
+            b.apply_bot_config_bundle('alpha', {'soul': 'Blocked'}, dry_run=False)
+        db_path.write_bytes(original_header)
+        os.chmod(db_path, 0o600)
+        self.assertEqual(self.stable_tree(self.home), before_home)
+
+        # A trigger/view/tampered schema is refused rather than executed.
+        with sqlite3.connect(db_path) as db:
+            db.execute(
+                'CREATE TRIGGER injected AFTER INSERT ON receipts BEGIN '
+                "UPDATE receipts SET outcome='success'; END")
+        state = b.get_bot_config_bundle_state('alpha')
+        self.assertEqual(state['store_status'], 'unavailable')
+        with self.assertRaises(b.BridgeError):
+            b.apply_bot_config_bundle('alpha', {'soul': 'Blocked'}, dry_run=False)
+        self.assertEqual(self.stable_tree(self.home), before_home)
+        self.assertEqual(outside.read_text(), 'outside journal untouched')
+
+    def test_base_permissions_dangling_symlink_and_snapshot_path_validation(self):
+        b.BASE.mkdir(mode=0o700)
+        db_path = b.BASE / config_bundles.STORE_NAME
+        applied = b.apply_bot_config_bundle('alpha', {'soul': 'Base ok'}, dry_run=False)
+        self.assertTrue(applied['applied'])
+        self.assert_private(b.BASE, 0o700)
+
+        # Group/world-writable BASE is refused for reads and tightened on writes.
+        os.chmod(b.BASE, 0o777)
+        state = b.get_bot_config_bundle_state('alpha')
+        self.assertEqual(state['store_status'], 'unavailable')
+        applied2 = b.apply_bot_config_bundle('alpha', {'soul': 'Secured'}, dry_run=False)
+        self.assertTrue(applied2['applied'])
+        self.assert_private(b.BASE, 0o700)
+
+        # Dangling symlinks are refused by atomic replacement, not replaced.
+        dangling = self.home / 'dangling-target'
+        link = self.root / 'dangling-link'
+        link.symlink_to(dangling)
+        with self.assertRaises(b.BridgeError):
+            b._atomic_write_text(link, 'nope', 0o600)
+        self.assertTrue(link.is_symlink())
+        self.assertFalse(dangling.exists())
+
+        with self.assertRaises(b.BridgeError):
+            config_bundles._save_private_snapshot(
+                b.BASE, '../escape', 'a' * 64, 'b' * 64,
+                {'files': {}, 'skills': {}, 'jobs': None}, {})
+        self.assertFalse((self.root / 'escape').exists())
+        with self.assertRaises(b.BridgeError):
+            config_bundles._save_private_snapshot(
+                b.BASE, 'alpha', '../escape', 'b' * 64,
+                {'files': {}, 'skills': {}, 'jobs': None}, {})
+        self.assertTrue(db_path.exists())
 
     # ----------------------------------------------- 6. MCP catalog / schema
 
