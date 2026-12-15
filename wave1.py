@@ -204,24 +204,296 @@ def model_allowed(bot, provider, model):
     return isinstance(patterns, list) and any(isinstance(x, str) and fnmatchcase(provider + '/' + model, x) for x in patterns)
 
 
+_REDACT_KEY_RE = re.compile(
+    r'key|token|secret|authorization|password|passwd|credential|bearer|'
+    r'signature|^auth$|^sig$', re.I)
+_REDACT_PRESERVED_KEYS = frozenset({'credential_ref_names', 'requires_auth'})
+_REDACT_QUERY_WORDS = (
+    'key', 'token', 'secret', 'password', 'passwd', 'sig', 'signature', 'auth',
+    'credential',
+)
+_REDACT_VALUE_WORDS = (
+    'key', 'token', 'secret', 'password', 'passwd', 'sig', 'signature',
+    'authorization', 'auth', 'credential',
+)
+_REDACT_WHITESPACE = frozenset(' \t\n\r\f\v')
+_REDACT_ASCII_LOWER = str.maketrans(
+    'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz')
+
+
+def _is_redact_space(char):
+    return char in _REDACT_WHITESPACE or char.isspace()
+
+
+def _is_redact_key_char(char):
+    return ('a' <= char <= 'z' or 'A' <= char <= 'Z'
+            or '0' <= char <= '9' or char in '_-')
+
+
+def _is_redact_scheme_char(char):
+    return ('a' <= char <= 'z' or 'A' <= char <= 'Z'
+            or '0' <= char <= '9' or char in '+.-')
+
+
+def _redact_bearer_tokens(value):
+    out = []
+    pos = 0
+    search = 0
+    lowered = value.translate(_REDACT_ASCII_LOWER)
+    length = len(value)
+    while True:
+        found = lowered.find('bearer', search)
+        if found < 0:
+            out.append(value[pos:])
+            break
+        after = found + 6
+        cursor = after
+        while cursor < length and _is_redact_space(value[cursor]):
+            cursor += 1
+        if cursor == after or cursor >= length or value[cursor] in ',;"\'':
+            out.append(value[pos:after])
+            pos = after
+            search = after
+            continue
+        end = cursor + 1
+        while end < length and not _is_redact_space(value[end]) and value[end] not in ',;"\'':
+            end += 1
+        out.append(value[pos:found])
+        out.append('Bearer [REDACTED]')
+        pos = end
+        search = end
+    return ''.join(out)
+
+
+def _redact_authorization_values(value):
+    out = []
+    pos = 0
+    search = 0
+    lowered = value.translate(_REDACT_ASCII_LOWER)
+    length = len(value)
+    while True:
+        found = lowered.find('authorization', search)
+        if found < 0:
+            out.append(value[pos:])
+            break
+        cursor = found + 13
+        while cursor < length and _is_redact_space(value[cursor]):
+            cursor += 1
+        if cursor >= length or value[cursor] not in '=:':
+            out.append(value[pos:found + 13])
+            pos = found + 13
+            search = found + 13
+            continue
+        cursor += 1
+        while cursor < length and _is_redact_space(value[cursor]):
+            cursor += 1
+        prefix_end = cursor
+        for scheme in ('basic', 'bearer', 'token'):
+            if lowered.startswith(scheme, cursor):
+                scheme_end = cursor + len(scheme)
+                if scheme_end < length and _is_redact_space(value[scheme_end]):
+                    while scheme_end < length and _is_redact_space(value[scheme_end]):
+                        scheme_end += 1
+                    cursor = scheme_end
+                break
+        if cursor >= length or value[cursor] in ',;"\'':
+            out.append(value[pos:found + 13])
+            pos = found + 13
+            search = found + 13
+            continue
+        end = cursor + 1
+        while end < length and not _is_redact_space(value[end]) and value[end] not in ',;"\'':
+            end += 1
+        out.append(value[pos:found])
+        out.append(value[found:prefix_end])
+        out.append('[REDACTED]')
+        pos = end
+        search = end
+    return ''.join(out)
+
+
+def _redact_sk_tokens(value):
+    out = []
+    pos = 0
+    search = 0
+    length = len(value)
+    while True:
+        found = value.find('sk-', search)
+        if found < 0:
+            out.append(value[pos:])
+            break
+        end = found + 3
+        while end < length and _is_redact_key_char(value[end]):
+            end += 1
+        if end == found + 3:
+            out.append(value[pos:found + 1])
+            pos = found + 1
+            search = found + 1
+            continue
+        out.append(value[pos:found])
+        out.append('[REDACTED]')
+        pos = end
+        search = end
+    return ''.join(out)
+
+
+def _redact_url_userinfo(value):
+    out = []
+    pos = 0
+    search = 0
+    length = len(value)
+    while True:
+        marker = value.find('://', search)
+        if marker < 0:
+            out.append(value[pos:])
+            break
+        start = marker
+        while start > 0 and _is_redact_scheme_char(value[start - 1]):
+            start -= 1
+        while start < marker and not (
+                'a' <= value[start] <= 'z' or 'A' <= value[start] <= 'Z'):
+            start += 1
+        if start >= marker:
+            search = marker + 3
+            continue
+        cursor = marker + 3
+        while cursor < length and value[cursor] != '@' and value[cursor] != '/':
+            if _is_redact_space(value[cursor]):
+                break
+            cursor += 1
+        if cursor < length and value[cursor] == '@' and cursor > marker + 3:
+            out.append(value[pos:start])
+            out.append(value[start:marker + 3])
+            out.append('[REDACTED]@')
+            pos = cursor + 1
+            search = pos
+            continue
+        search = marker + 3
+    return ''.join(out)
+
+
+def _redact_query_values(value):
+    out = []
+    pos = 0
+    cursor = 0
+    length = len(value)
+    lowered = value.translate(_REDACT_ASCII_LOWER)
+    while cursor < length:
+        char = value[cursor]
+        if char not in '?&#':
+            cursor += 1
+            continue
+        scan = cursor + 1
+        while scan < length and value[scan] not in '=&#':
+            if _is_redact_space(value[scan]):
+                break
+            scan += 1
+        if scan >= length or value[scan] != '=':
+            if scan >= length:
+                break
+            cursor = scan if value[scan] in '&#' else scan + 1
+            continue
+        key = lowered[cursor + 1:scan]
+        if not any(word in key for word in _REDACT_QUERY_WORDS):
+            cursor = scan + 1
+            continue
+        value_start = scan + 1
+        if (value_start >= length or value[value_start] in '&#'
+                or _is_redact_space(value[value_start])):
+            cursor = scan + 1
+            continue
+        end = value_start
+        while end < length and value[end] not in '&#' and not _is_redact_space(value[end]):
+            end += 1
+        out.append(value[pos:scan + 1])
+        out.append('[REDACTED]')
+        pos = end
+        cursor = end
+    out.append(value[pos:])
+    return ''.join(out)
+
+
+def _redact_key_values(value):
+    out = []
+    pos = 0
+    cursor = 0
+    length = len(value)
+    lowered = value.translate(_REDACT_ASCII_LOWER)
+    while cursor < length:
+        if lowered[cursor] not in 'akctps':
+            cursor += 1
+            continue
+        matched = False
+        for word in _REDACT_VALUE_WORDS:
+            if not lowered.startswith(word, cursor):
+                continue
+            end = cursor + len(word)
+            if end < length and value[end] in '"\'':
+                end += 1
+            while end < length and _is_redact_space(value[end]):
+                end += 1
+            if end >= length or value[end] not in '=:':
+                continue
+            end += 1
+            while end < length and _is_redact_space(value[end]):
+                end += 1
+            quote = None
+            if end < length and value[end] in '"\'':
+                quote = value[end]
+                end += 1
+            if end >= length:
+                continue
+            if quote is not None:
+                if value[end] == quote:
+                    continue
+                stop = end
+                while stop < length and value[stop] != quote:
+                    stop += 1
+                if stop == end:
+                    continue
+            else:
+                if _is_redact_space(value[end]) or value[end] in ',;"\'':
+                    continue
+                stop = end + 1
+                while (stop < length and not _is_redact_space(value[stop])
+                       and value[stop] not in ',;"\''):
+                    stop += 1
+            out.append(value[pos:end])
+            out.append('[REDACTED]')
+            pos = stop
+            cursor = stop
+            matched = True
+            break
+        if matched:
+            continue
+        cursor += 1
+    out.append(value[pos:])
+    return ''.join(out)
+
+
+def _redact_text(value):
+    value = _redact_bearer_tokens(value)
+    value = _redact_authorization_values(value)
+    value = _redact_sk_tokens(value)
+    value = _redact_url_userinfo(value)
+    value = _redact_query_values(value)
+    value = _redact_key_values(value)
+    return value
+
+
+def _redact_mapping_key(key):
+    if isinstance(key, str) and key.strip().lower() in _REDACT_PRESERVED_KEYS:
+        return False
+    return isinstance(key, str) and bool(_REDACT_KEY_RE.search(key))
+
+
 def redact(value):
     if isinstance(value, dict):
-        return {k: '[REDACTED]' if re.search(r'key|token|secret|authorization|password', k, re.I) else redact(v) for k, v in value.items()}
+        return {k: '[REDACTED]' if _redact_mapping_key(k) else redact(v) for k, v in value.items()}
     if isinstance(value, list):
         return [redact(v) for v in value]
     if isinstance(value, str):
-        value = re.sub(r'(?i)Bearer\s+[^\s,;"\']+', 'Bearer [REDACTED]', value)
-        value = re.sub(
-            r'(?i)(authorization\s*[:=]\s*)(?:(?:basic|bearer|token)\s+)?[^\s,;"\']+',
-            r'\1[REDACTED]', value)
-        value = re.sub(r'sk-[A-Za-z0-9_-]+', '[REDACTED]', value)
-        value = re.sub(r'(?i)([a-z][a-z0-9+.-]*://)[^/@\s]+@', r'\1[REDACTED]@', value)
-        value = re.sub(
-            r'(?i)([?&#][^=&#\s]*(?:key|token|secret|password|passwd|sig|signature|auth)[^=&#\s]*=)'
-            r'[^&#\s]+', r'\1[REDACTED]', value)
-        value = re.sub(
-            r'''(?i)((?:[a-z0-9_-]*(?:key|token|secret|password|passwd|sig|signature|authorization))[\"']?\s*[=:]\s*[\"']?)[^\s,;\"']+''',
-            r'\1[REDACTED]', value)
+        value = _redact_text(value)
     return value
 
 

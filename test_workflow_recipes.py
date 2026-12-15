@@ -10,6 +10,7 @@ import json
 import os
 import shutil
 import stat
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -1104,6 +1105,169 @@ class WorkflowRecipesTests(unittest.TestCase):
         with self.assertRaisesRegex(b.BridgeError, 'Policy denies bot creation'):
             b.import_workflow_recipe(recipe=self.manifest, bot_id='draft-one')
         self.assertFalse((b.PROFILES / 'draft-one').exists())
+
+    # ------------------------------------------- 6. security review regressions
+
+    def test_redaction_is_linear_for_long_unbroken_input(self):
+        samples = (
+            'a' * 20000,
+            'token' * 4000,
+            '?' * 20000,
+            'http://' + ('a' * 20000),
+            'key' + ('a' * 20000),
+        )
+        started = time.perf_counter()
+        for sample in samples:
+            with self.subTest(sample=sample[:12]):
+                self.assertIsInstance(w.redact(sample), str)
+        self.assertLess(time.perf_counter() - started, 2.0)
+        self.assertEqual(
+            w.redact('Bearer abc123 sk-xyz token=secret auth=value password="a b"'),
+            'Bearer [REDACTED] [REDACTED] token=[REDACTED] auth=[REDACTED] '
+            'password="[REDACTED]"')
+        self.assertEqual(
+            w.redact({
+                'credential': 'x', 'passwd': 'y', 'auth': 'z',
+                'credential_ref_names': ['ALPHA_KEY'], 'requires_auth': True,
+                'author': 'keep',
+            }),
+            {
+                'credential': '[REDACTED]', 'passwd': '[REDACTED]',
+                'auth': '[REDACTED]', 'credential_ref_names': ['ALPHA_KEY'],
+                'requires_auth': True, 'author': 'keep',
+            })
+
+    def test_manifest_requires_digest_and_valid_policy_active(self):
+        missing = copy.deepcopy(self.manifest)
+        missing.pop('recipe_digest')
+        with self.assertRaisesRegex(b.BridgeError, 'recipe_digest'):
+            r.import_workflow_recipe(missing, 'draft-preview')
+        bad_policy = copy.deepcopy(self.manifest)
+        bad_policy['policy_active'] = 'yes'
+        with self.assertRaisesRegex(b.BridgeError, 'manifest field'):
+            r.import_workflow_recipe(bad_policy, 'draft-preview')
+
+    def test_manifest_rejects_camel_and_hyphen_secret_keys(self):
+        for key in ('accessKey', 'privateKey', 'access-key', 'chatLog',
+                    'credentialValue', 'bearerValue'):
+            manifest = self.recipe_with(
+                lambda m, key=key: m['recipe']['role'].update({key: RECIPE_TOKEN}))
+            with self.subTest(key=key), self.assertRaises(b.BridgeError) as ctx:
+                r.import_workflow_recipe(manifest, 'draft-preview')
+            self.assertNotIn(RECIPE_TOKEN, str(ctx.exception))
+
+    def test_secret_like_skill_and_routine_identifiers_rejected(self):
+        for mutate, fragment in (
+            (lambda m: m['recipe'].update(
+                skills=[{'name': 'sk-skillsecret123', 'content': '# x'}]),
+             'Invalid skill path'),
+            (lambda m: m['recipe']['routines'][0].update(id='sk-jobsecret123'),
+             'Invalid routine id'),
+            (lambda m: m['recipe']['routines'][0].update(skills=['sk-skillsecret123']),
+             'Invalid job skills'),
+        ):
+            manifest = self.recipe_with(mutate)
+            with self.subTest(fragment=fragment), self.assertRaises(
+                    b.BridgeError) as ctx:
+                r.import_workflow_recipe(manifest, 'draft-preview')
+            self.assertIn(fragment, str(ctx.exception))
+            for token in ('sk-skillsecret123', 'sk-jobsecret123'):
+                self.assertNotIn(token, str(ctx.exception))
+
+    def test_export_omits_secret_like_skill_routine_and_connector_names(self):
+        self.seed_skill('sk-exportsecret123', '# Hidden name\n')
+        jobs_path = self.home / 'cron' / 'jobs.json'
+        jobs = json.loads(jobs_path.read_text())
+        jobs['jobs'].append(dict(
+            id='sk-jobsecret123', name='Secret id', schedule='0 9 * * *',
+            prompt='safe prompt', deliver='local', timezone='UTC',
+            skills=['sk-exportsecret123'], enabled=True))
+        jobs_path.write_text(json.dumps(jobs))
+        config = self.load(self.home / 'config.yaml')
+        config['mcp_servers']['sk-connsecret123'] = {
+            'command': '/bin/true', 'args': [], 'env': {}}
+        (self.home / 'config.yaml').write_text(json.dumps(config))
+        exported = r.export_workflow_recipe('alpha', 'release-radar')
+        serialized = json.dumps(exported)
+        for token in ('sk-exportsecret123', 'sk-jobsecret123', 'sk-connsecret123'):
+            self.assertNotIn(token, serialized)
+        self.assertNotIn('sk-exportsecret123',
+                         [item['name'] for item in exported['recipe']['skills']])
+        self.assertEqual(len(exported['recipe']['routines']), 2)
+        self.assertNotIn('id', exported['recipe']['routines'][1])
+        self.assertNotIn('skills', exported['recipe']['routines'][1])
+
+    def test_replay_metadata_tamper_ignored_and_fail_closed(self):
+        self.apply(self.manifest, 'draft-replay', request_id='req-tamper')
+        home = b.PROFILES / 'draft-replay'
+        meta_path = home / 'workflow_recipe.json'
+        metadata = json.loads(meta_path.read_text())
+        metadata['import_result']['title'] = 'sk-replaysecret123'
+        metadata['import_result']['tampered'] = 'PLAINTEXT_REPLAY_SECRET'
+        metadata['receipt'] = {'error': 'token=RECEIPTSECRET'}
+        meta_path.write_text(json.dumps(metadata))
+        second = self.apply(self.manifest, 'draft-replay', request_id='req-tamper')
+        serialized = json.dumps(second)
+        self.assertTrue(second['replayed'])
+        self.assertTrue(second['applied'])
+        self.assertEqual(second['title'], 'Release Radar token=[REDACTED]')
+        for token in ('sk-replaysecret123', 'PLAINTEXT_REPLAY_SECRET',
+                      'RECEIPTSECRET'):
+            self.assertNotIn(token, serialized)
+        metadata['manifest_version'] = True
+        meta_path.write_text(json.dumps(metadata))
+        with self.assertRaisesRegex(b.BridgeError, 'Invalid workflow recipe metadata'):
+            self.apply(self.manifest, 'draft-replay', request_id='req-tamper')
+
+    def test_failed_apply_rolls_back_auto_registered_policy_entry(self):
+        self.allow_creation(allowed_bots=['alpha'], auto_register=True,
+                            default_tiers=['read'])
+        with mock.patch.object(b.create_bot, '__wrapped__',
+                               side_effect=self.fake_create), \
+                mock.patch.object(r, '_write_metadata',
+                                  side_effect=b.BridgeError('boom')):
+            result = r.import_workflow_recipe(
+                self.manifest, 'draft-auto-fail', dry_run=False)
+        self.assertFalse(result['applied'])
+        self.assertTrue(result['rolled_back'])
+        self.assertFalse((b.PROFILES / 'draft-auto-fail').exists())
+        policy_data = json.loads((b.BASE / 'policy.json').read_text())
+        self.assertEqual(policy_data['allowed_bots'], ['alpha'])
+        self.assertNotIn('draft-auto-fail', policy_data.get('bots', {}))
+
+    def test_rollback_refuses_symlink_draft_and_never_writes_outside(self):
+        outside = self.root / 'outside-draft-target'
+        outside.mkdir()
+
+        def evil_create(name, *args, **kwargs):
+            (b.PROFILES / name).symlink_to(outside)
+            return dict(created=True)
+
+        with mock.patch.object(b.create_bot, '__wrapped__', side_effect=evil_create):
+            result = r.import_workflow_recipe(
+                self.manifest, 'draft-symlink', dry_run=False)
+        self.assertFalse(result['applied'])
+        self.assertTrue(result['rolled_back'])
+        self.assertFalse(result['parked'])
+        self.assertFalse((b.PROFILES / 'draft-symlink').is_symlink())
+        self.assertEqual(list(outside.iterdir()), [])
+
+        def evil_dir_create(name, *args, **kwargs):
+            link = b.PROFILES / name
+            link.symlink_to(outside)
+            return dict(created=True)
+
+        with mock.patch.object(b.create_bot, '__wrapped__',
+                               side_effect=evil_dir_create), \
+                mock.patch.object(r, '_safe_remove_created_profile',
+                                  return_value=False):
+            result = r.import_workflow_recipe(
+                self.manifest, 'draft-symlink', dry_run=False)
+        self.assertFalse(result['applied'])
+        self.assertFalse(result['rolled_back'])
+        self.assertFalse(result['parked'])
+        self.assertEqual(list(outside.iterdir()), [])
+        (b.PROFILES / 'draft-symlink').unlink()
 
 
 if __name__ == '__main__':

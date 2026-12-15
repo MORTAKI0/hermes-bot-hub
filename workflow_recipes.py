@@ -38,6 +38,8 @@ MAX_SKILL_CONTENT = 200000
 MAX_ROUTINE_PROMPT = 12000
 MAX_SKILL_FILE_BYTES = 1024 * 1024
 MAX_METADATA_BYTES = 1024 * 1024
+MAX_METADATA_NODES = 100000
+MAX_METADATA_DEPTH = 20
 MAX_RECIPE_BYTES = 4 * 1024 * 1024
 MAX_NODES = 12000
 MAX_DEPTH = 12
@@ -132,7 +134,14 @@ def _forbidden_key(key):
         return False
     if lowered in FORBIDDEN_EXACT:
         return True
-    if any(part in lowered for part in FORBIDDEN_PARTS):
+    normalized = lowered.replace('-', '_')
+    if any(part in normalized for part in FORBIDDEN_PARTS):
+        return True
+    compact = re.sub(r'[^a-z0-9]', '', normalized)
+    if any(part in compact for part in (
+            'secret', 'password', 'passwd', 'credential', 'token', 'apikey',
+            'privatekey', 'accesskey', 'authorization', 'bearer', 'memory',
+            'history', 'conversation', 'message', 'chathistory', 'chat', 'state')):
         return True
     if lowered.startswith('.env') or lowered.startswith('env_'):
         return True
@@ -141,13 +150,14 @@ def _forbidden_key(key):
     return False
 
 
-def _validate_json_tree(value, depth=0, counter=None):
+def _validate_json_tree(value, depth=0, counter=None, *,
+                        max_nodes=MAX_NODES, max_depth=MAX_DEPTH):
     if counter is None:
         counter = [0]
     counter[0] += 1
-    if counter[0] > MAX_NODES:
+    if counter[0] > max_nodes:
         raise b.BridgeError('Workflow recipe is too large')
-    if depth > MAX_DEPTH:
+    if depth > max_depth:
         raise b.BridgeError('Workflow recipe nesting is too deep')
     if isinstance(value, dict):
         if len(value) > 2000:
@@ -161,12 +171,14 @@ def _validate_json_tree(value, depth=0, counter=None):
                 raise b.BridgeError(
                     'Workflow recipe cannot include credential, secret, environment, '
                     'memory, history, or conversation fields')
-            _validate_json_tree(item, depth + 1, counter)
+            _validate_json_tree(item, depth + 1, counter,
+                                max_nodes=max_nodes, max_depth=max_depth)
     elif isinstance(value, list):
         if len(value) > 2000:
             raise b.BridgeError('Workflow recipe list is too large')
         for item in value:
-            _validate_json_tree(item, depth + 1, counter)
+            _validate_json_tree(item, depth + 1, counter,
+                                max_nodes=max_nodes, max_depth=max_depth)
     elif isinstance(value, str):
         if len(value) > MAX_STRING:
             raise b.BridgeError('Workflow recipe string is too large')
@@ -341,7 +353,7 @@ def _normalize_connector_requirements(value):
             if isinstance(surface, str):
                 if len(surface) > 64 or not _valid_utf8(surface) or _has_control(surface):
                     raise b.BridgeError('Invalid connector output_surface')
-                out['output_surface'] = w.redact(surface)
+                out['output_surface'] = w.redact(surface)[:64]
             elif isinstance(surface, dict):
                 if set(surface) - {'tool_surface', 'exposure'}:
                     raise b.BridgeError('Invalid connector output_surface')
@@ -353,7 +365,7 @@ def _normalize_connector_requirements(value):
                             raise b.BridgeError('Invalid connector output_surface')
                         if not _valid_utf8(item) or _has_control(item):
                             raise b.BridgeError('Invalid connector output_surface')
-                        clean_surface[key] = w.redact(item)
+                        clean_surface[key] = w.redact(item)[:64]
                 if not clean_surface:
                     raise b.BridgeError('Invalid connector output_surface')
                 out['output_surface'] = clean_surface
@@ -441,6 +453,11 @@ def _read_recipe_metadata(home):
         data = json.loads(raw)
     except (ValueError, TypeError, RecursionError, OverflowError):
         raise b.BridgeError('Invalid workflow recipe metadata') from None
+    try:
+        _validate_json_tree(
+            data, max_nodes=MAX_METADATA_NODES, max_depth=MAX_METADATA_DEPTH)
+    except b.BridgeError:
+        raise b.BridgeError('Invalid workflow recipe metadata') from None
     if not isinstance(data, dict):
         raise b.BridgeError('Invalid workflow recipe metadata')
     return data
@@ -472,7 +489,7 @@ def _export_skills(home):
     counter = [0]
 
     def add_skill(parent, name):
-        if name in seen:
+        if name in seen or w.redact(name) != name:
             return
         content = _read_skill_file(parent)
         if content is None:
@@ -495,6 +512,8 @@ def _export_skills(home):
                 counter[0] += 1
                 if not wave6.SKILL_PATH_RE.fullmatch(entry):
                     continue
+                if w.redact(entry) != entry:
+                    continue
                 if not _skill_entry_is_dir(root, entry):
                     continue
                 with wave6.directory(home, *wave6.skill_parts(entry)) as parent:
@@ -509,6 +528,8 @@ def _export_skills(home):
                         counter[0] += 1
                         skill = entry + '/' + child
                         if not wave6.SKILL_PATH_RE.fullmatch(skill):
+                            continue
+                        if w.redact(skill) != skill:
                             continue
                         if not _skill_entry_is_dir(parent, child):
                             continue
@@ -528,7 +549,8 @@ def _export_routine(job):
         return None
     out = {}
     job_id = job.get('id')
-    if isinstance(job_id, str) and JOB_ID_RE.fullmatch(job_id):
+    if (isinstance(job_id, str) and JOB_ID_RE.fullmatch(job_id)
+            and w.redact(job_id) == job_id):
         out['id'] = job_id
     try:
         out['name'] = _clean_single_line(job.get('name'), label='routine name', max_len=200)
@@ -595,6 +617,9 @@ def _export_routine(job):
             except b.BridgeError:
                 valid_skills = False
                 break
+            if w.redact(skill) != skill:
+                valid_skills = False
+                break
             if skill not in norm_skills:
                 norm_skills.append(skill)
         if valid_skills:
@@ -659,6 +684,9 @@ def _export_connectors_from_config(home):
             raise b.BridgeError('Invalid mcp_servers configuration')
         if not CONNECTOR_NAME_RE.fullmatch(server_name):
             continue
+        cleaned_name = w.redact(server_name)
+        if not CONNECTOR_NAME_RE.fullmatch(cleaned_name):
+            continue
         surface = mcp_connectors._connector_surface(server, config, server_name)
         summary = wave6.server_summary(server)
         refs = []
@@ -697,8 +725,30 @@ def _export_connectors_from_config(home):
             value = server.get(field)
             if isinstance(value, dict) and value:
                 has_auth_material = True
+        url_value = server.get('url')
+        if isinstance(url_value, str) and url_value:
+            if w.redact(url_value) != url_value:
+                has_auth_material = True
+            elif '?' in url_value or '#' in url_value:
+                has_auth_material = True
+            else:
+                try:
+                    from urllib.parse import urlsplit
+                    parsed = urlsplit(url_value)
+                    if parsed.username is not None or parsed.password is not None:
+                        has_auth_material = True
+                except ValueError:
+                    has_auth_material = True
+        args_value = server.get('args')
+        if isinstance(args_value, list):
+            for item in args_value[:200]:
+                if (isinstance(item, str)
+                        and (w.redact(item) != item
+                             or mcp_connectors._looks_like_secret(item))):
+                    has_auth_material = True
+                    break
         requirements.append(dict(
-            name=server_name,
+            name=cleaned_name,
             transport_type=summary['transport_type'],
             requires_auth=bool(has_auth_material),
             credential_ref_names=sorted(refs),
@@ -850,6 +900,8 @@ def _normalize_skills(skills):
         if not isinstance(skill_name, str):
             raise b.BridgeError('Invalid skill path')
         wave6.skill_parts(skill_name)
+        if w.redact(skill_name) != skill_name:
+            raise b.BridgeError('Invalid skill path')
         if skill_name in seen:
             raise b.BridgeError('Duplicate skill path')
         seen.add(skill_name)
@@ -889,7 +941,8 @@ def _normalize_routines(bot_id, routines, recipe_digest):
             raise b.BridgeError('Routine entries accept only supported job fields')
         raw_id = raw_job.get('id')
         if 'id' in raw_job:
-            if not isinstance(raw_id, str) or not JOB_ID_RE.fullmatch(raw_id):
+            if (not isinstance(raw_id, str) or not JOB_ID_RE.fullmatch(raw_id)
+                    or w.redact(raw_id) != raw_id):
                 raise b.BridgeError('Invalid routine id')
         job_without_id = {key: value for key, value in raw_job.items() if key != 'id'}
         normalized_job = config_bundles._normalize_job(job_without_id)
@@ -919,6 +972,9 @@ def _normalize_routines(bot_id, routines, recipe_digest):
                     normalized_job[field], label='routine ' + field, max_len=200,
                     required=False)
         if 'skills' in normalized_job:
+            for skill in normalized_job['skills']:
+                if w.redact(skill) != skill:
+                    raise b.BridgeError('Invalid job skills')
             clean_job['skills'] = list(normalized_job['skills'])
         if 'repeat' in normalized_job:
             clean_job['repeat'] = normalized_job['repeat']
@@ -986,6 +1042,8 @@ def _validate_manifest(manifest, bot_id):
     _validate_json_tree(manifest)
     if set(manifest) - TOP_KEYS:
         raise b.BridgeError('Workflow recipe manifest contains unsupported fields')
+    if 'policy_active' in manifest and type(manifest['policy_active']) is not bool:
+        raise b.BridgeError('Invalid workflow recipe manifest field')
     recipe = manifest.get('recipe')
     if not isinstance(recipe, dict):
         raise b.BridgeError('recipe must be an object')
@@ -993,12 +1051,13 @@ def _validate_manifest(manifest, bot_id):
         raise b.BridgeError('Workflow recipe contains unsupported fields')
     recipe_name = _validate_recipe_name(recipe.get('name'), required=True)
     raw_digest = _recipe_digest(recipe)
-    if 'recipe_digest' in manifest:
-        supplied_digest = manifest.get('recipe_digest')
-        if not isinstance(supplied_digest, str) or not HEX_DIGEST_RE.fullmatch(supplied_digest):
-            raise b.BridgeError('Invalid recipe_digest')
-        if supplied_digest != raw_digest:
-            raise b.BridgeError('Workflow recipe digest mismatch; recipe may be tampered')
+    if 'recipe_digest' not in manifest:
+        raise b.BridgeError('Invalid recipe_digest')
+    supplied_digest = manifest.get('recipe_digest')
+    if not isinstance(supplied_digest, str) or not HEX_DIGEST_RE.fullmatch(supplied_digest):
+        raise b.BridgeError('Invalid recipe_digest')
+    if supplied_digest != raw_digest:
+        raise b.BridgeError('Workflow recipe digest mismatch; recipe may be tampered')
     role = _normalize_role(recipe.get('role'))
     skills = _normalize_skills(recipe.get('skills', []))
     routines = _normalize_routines(bot_id, recipe.get('routines', []), raw_digest)
@@ -1097,6 +1156,17 @@ def _home_exists(home):
         raise b.BridgeError('Cannot inspect Hermes profile path') from None
 
 
+def _tombstone_present(home):
+    tombstone = b._tombstone(home)
+    try:
+        tombstone.lstat()
+        return True
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+
+
 def _safe_remove_created_profile(home):
     """Best-effort removal of a draft profile created by this apply attempt."""
     try:
@@ -1105,10 +1175,15 @@ def _safe_remove_created_profile(home):
         return True
     except OSError:
         return False
-    if (stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode)
-            or info.st_uid != os.getuid()):
-        return False
     if home.parent != b.PROFILES:
+        return False
+    if stat.S_ISLNK(info.st_mode):
+        try:
+            home.unlink()
+            return True
+        except OSError:
+            return False
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid():
         return False
     try:
         for current, dirs, files in os.walk(home, topdown=False, followlinks=False):
@@ -1134,15 +1209,82 @@ def _safe_remove_created_profile(home):
         return False
 
 
+def _validate_draft_home(home):
+    try:
+        info = home.lstat()
+    except FileNotFoundError:
+        raise b.BridgeError('Hermes profile draft path is missing') from None
+    except OSError:
+        raise b.BridgeError('Cannot inspect Hermes profile draft path') from None
+    if (stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode)
+            or info.st_uid != os.getuid() or home.parent != b.PROFILES):
+        raise b.BridgeError('Refusing untrusted Hermes profile draft path')
+
+
+def _home_exists_safe(home):
+    try:
+        return _home_exists(home)
+    except b.BridgeError:
+        return False
+
+
 def _ensure_parked(home):
+    try:
+        info = home.lstat()
+    except (FileNotFoundError, OSError):
+        return False
+    if (stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode)
+            or info.st_uid != os.getuid() or home.parent != b.PROFILES):
+        return False
     marker = home / 'gateway.parked'
     try:
         with b._profile_write_lock(home):
+            _validate_draft_home(home)
             b._atomic_write_text(
                 marker,
                 json.dumps(dict(reason='Imported workflow recipe draft', at=w.now())) + '\n',
                 0o600)
         return True
+    except Exception:
+        return False
+
+
+def _rollback_policy_registration(name, *, remove_allowed, remove_bot_entry):
+    """Best-effort removal of an auto-registered name after a failed draft apply."""
+    try:
+        policy_path = Path(
+            b.POLICY_PATH or os.environ.get('HERMES_BRIDGE_POLICY')
+            or b.BASE / 'policy.json')
+        if not policy_path.exists() or policy_path.is_symlink():
+            return False
+        lock_path = policy_path.parent / '.policy.lock'
+        fd = os.open(
+            lock_path, os.O_CREAT | os.O_RDWR | getattr(os, 'O_NOFOLLOW', 0),
+            0o600)
+        try:
+            b.fcntl.flock(fd, b.fcntl.LOCK_EX)
+            data = w.policy()
+            if not isinstance(data, dict):
+                return False
+            changed = False
+            allowed = data.get('allowed_bots')
+            if remove_allowed and isinstance(allowed, list) and name in allowed:
+                data['allowed_bots'] = [item for item in allowed if item != name]
+                changed = True
+            if remove_bot_entry:
+                bots = data.get('bots')
+                if isinstance(bots, dict) and name in bots:
+                    del bots[name]
+                    changed = True
+            if changed:
+                b._atomic_write_text(
+                    policy_path, json.dumps(data, indent=2) + '\n', 0o600)
+            return changed
+        finally:
+            try:
+                b.fcntl.flock(fd, b.fcntl.LOCK_UN)
+            finally:
+                os.close(fd)
     except Exception:
         return False
 
@@ -1246,21 +1388,109 @@ def _record_import_audit(bot_id, outcome, revision='', error=''):
     return receipt
 
 
+def _replay_bounded_names(value, *, pattern, limit):
+    if value is None:
+        return []
+    if not isinstance(value, list) or len(value) > limit:
+        raise b.BridgeError('Invalid workflow recipe metadata')
+    out = []
+    for item in value:
+        if (not isinstance(item, str) or not pattern.fullmatch(item)
+                or w.redact(item) != item):
+            raise b.BridgeError('Invalid workflow recipe metadata')
+        out.append(item)
+    return out
+
+
 def _replay_result(metadata, name, digest):
-    saved = metadata.get('import_result')
-    if isinstance(saved, dict) and saved:
-        result = w.redact(dict(saved))
-        result.update(
-            bot=name,
-            bot_id=name,
-            applied=True,
-            dry_run=False,
-            replayed=True,
-            recipe_digest=digest,
-            manifest_version=MANIFEST_VERSION,
-        )
-        return result
-    return w.redact(dict(
+    if (type(metadata.get('manifest_version')) is not int
+            or metadata.get('manifest_version') != MANIFEST_VERSION):
+        raise b.BridgeError('Invalid workflow recipe metadata')
+    if metadata.get('format') != FORMAT:
+        raise b.BridgeError('Invalid workflow recipe metadata')
+    request_id = metadata.get('request_id', '')
+    if (not isinstance(request_id, str) or len(request_id) > 255
+            or any(ord(char) < 33 or ord(char) > 126 for char in request_id)):
+        raise b.BridgeError('Invalid workflow recipe metadata')
+    skill_names = _replay_bounded_names(
+        metadata.get('skill_names', []), pattern=wave6.SKILL_PATH_RE,
+        limit=MAX_SKILLS)
+    routine_ids = _replay_bounded_names(
+        metadata.get('routine_ids', []), pattern=JOB_ID_RE,
+        limit=MAX_ROUTINES)
+    connectors = _normalize_connector_requirements(
+        metadata.get('connector_requirements', []))
+    missing = _missing_connector_requirements(connectors)
+    role_raw = metadata.get('role_summary', {})
+    if role_raw is None:
+        role_raw = {}
+    if not isinstance(role_raw, dict):
+        raise b.BridgeError('Invalid workflow recipe metadata')
+    title_raw = role_raw.get('title')
+    if title_raw is not None and not isinstance(title_raw, str):
+        raise b.BridgeError('Invalid workflow recipe metadata')
+    description_raw = role_raw.get('description')
+    if description_raw is not None and not isinstance(description_raw, str):
+        raise b.BridgeError('Invalid workflow recipe metadata')
+    title = _redact_bound(title_raw, 200) if isinstance(title_raw, str) else None
+    description = (
+        _redact_bound(description_raw, 500)
+        if isinstance(description_raw, str) else None)
+    soul_length = role_raw.get('soul_length', 0)
+    if type(soul_length) is not int or not 0 <= soul_length <= MAX_SOUL_CHARS:
+        soul_length = 0
+    revision = metadata.get('revision', '')
+    if (not isinstance(revision, str) or not revision
+            or not HEX_DIGEST_RE.fullmatch(revision)):
+        saved = metadata.get('import_result')
+        saved_revision = saved.get('revision') if isinstance(saved, dict) else ''
+        if (isinstance(saved_revision, str)
+                and HEX_DIGEST_RE.fullmatch(saved_revision)):
+            revision = saved_revision
+        else:
+            revision = ''
+    warnings = []
+    if routine_ids:
+        warnings.append(
+            'Routines are imported disabled and paused; no delivery, publication, or '
+            'gateway activation is performed.')
+    if connectors:
+        warnings.append(
+            'Connector requirements are metadata only; connectors and credentials are '
+            'not installed automatically.')
+    role_summary = dict(
+        title=title,
+        description=description,
+        soul_length=soul_length,
+    )
+    counts = dict(
+        role=1,
+        skills=len(skill_names),
+        routines=len(routine_ids),
+        connector_requirements=len(connectors),
+    )
+    receipt = _build_import_receipt(name, 'success', revision=revision)
+    policy_registered = bool(metadata.get('policy_registered'))
+    policy_auto_register = bool(metadata.get('policy_auto_register'))
+    return dict(
+        manifest_version=MANIFEST_VERSION,
+        recipe_digest=digest,
+        title=title,
+        description=description,
+        role=role_summary,
+        role_summary=role_summary,
+        role_count=1,
+        skills_count=len(skill_names),
+        routines_count=len(routine_ids),
+        connector_requirements_count=len(connectors),
+        counts=counts,
+        routines_disabled=True,
+        connector_requirements=connectors,
+        missing_connector_requirements=missing,
+        connectors_required=len(connectors),
+        connectors_missing=len(missing),
+        will_park=True,
+        warnings=warnings[:MAX_RECENT_WARNINGS],
         bot=name,
         bot_id=name,
         applied=True,
@@ -1269,19 +1499,25 @@ def _replay_result(metadata, name, digest):
         draft=True,
         parked=True,
         disabled=True,
-        routines_disabled=True,
         replayed=True,
-        manifest_version=MANIFEST_VERSION,
-        recipe_digest=digest,
-        connector_requirements=_normalize_connector_requirements(
-            metadata.get('connector_requirements', [])),
-        missing_connector_requirements=_missing_connector_requirements(
-            _normalize_connector_requirements(metadata.get('connector_requirements', []))),
-        policy_registered=bool(metadata.get('policy_registered')),
-        request_id=metadata.get('request_id', ''),
-        receipt=metadata.get('receipt'),
+        skills_imported=len(skill_names),
+        routines_imported=len(routine_ids),
+        skill_names=skill_names,
+        routine_ids=routine_ids,
+        policy_registered=policy_registered,
+        policy_auto_register=policy_auto_register,
+        request_id=request_id,
+        receipt=receipt,
+        audit=dict(
+            action='import_workflow_recipe',
+            tier='admin',
+            outcome='success',
+            recorded_at=receipt['ts'],
+        ),
+        gateway_reload_note=GATEWAY_RELOAD_NOTE,
+        revision=revision,
         observed_at=w.now(),
-    ))
+    )
 
 
 # --------------------------------------------------------------------------------------
@@ -1317,12 +1553,11 @@ def import_workflow_recipe(
     warnings = _preview_warnings(normalized)
     preview = _preview_summary(normalized, digest)
     home = b.PROFILES / name
-    tombstone = b._tombstone(home)
 
     if dry_run:
         if _home_exists(home) or home.is_symlink():
             raise b.BridgeError(f'Hermes profile already exists: {name}')
-        if tombstone.exists():
+        if _tombstone_present(home):
             raise b.BridgeError(f'Refusing {name}: the profile was deleted')
         return dict(
             preview,
@@ -1363,9 +1598,21 @@ def import_workflow_recipe(
                 )
             return _replay_result(metadata, name, digest)
         raise b.BridgeError(f'Hermes profile already exists: {name}')
-    if tombstone.exists():
+    if _tombstone_present(home):
         raise b.BridgeError(f'Refusing {name}: the profile was deleted')
 
+    pre_allowed = None
+    pre_bot_entry = None
+    if policy_auto_register:
+        try:
+            pre_policy = w.policy()
+        except b.BridgeError:
+            pre_policy = None
+        if isinstance(pre_policy, dict):
+            allowed_before = pre_policy.get('allowed_bots')
+            pre_allowed = isinstance(allowed_before, list) and name in allowed_before
+            bots_before = pre_policy.get('bots')
+            pre_bot_entry = isinstance(bots_before, dict) and name in bots_before
     created_profile = False
     parked = False
     try:
@@ -1376,6 +1623,7 @@ def import_workflow_recipe(
             code = 'creation_uncertain' if isinstance(created, dict) else 'creation_failed'
             raise _ImportFailure(code, 'Workflow recipe draft creation failed')
         created_profile = True
+        _validate_draft_home(home)
         # Immediately park before any further configuration; failures leave no live draft.
         with b._profile_write_lock(home):
             b._atomic_write_text(
@@ -1429,13 +1677,17 @@ def import_workflow_recipe(
                 role_summary=dict(
                     title=role['title'],
                     description=role.get('description'),
+                    soul_length=(
+                        len(role['soul']) if isinstance(role.get('soul'), str) else 0),
                 ),
                 skill_names=[item['name'] for item in normalized['skills']],
                 routine_ids=[item['id'] for item in normalized['routines']],
                 connector_requirements=normalized['connector_requirements'],
                 imported_at=w.now(),
                 request_id=request_id,
+                revision=revision,
                 policy_registered=bool(policy_registered),
+                policy_auto_register=policy_auto_register,
                 receipt=receipt,
                 import_result=w.redact(dict(result)),
             )
@@ -1456,11 +1708,17 @@ def import_workflow_recipe(
             raw_error = f'Workflow recipe import failed ({type(exc).__name__})'
         error_message = w.redact(str(raw_error or ''))[:1000]
         cleaned_up = True
-        if created_profile or _home_exists(home):
+        parked_after_rollback = False
+        if created_profile or _home_exists_safe(home):
             cleaned_up = _safe_remove_created_profile(home)
-            if not cleaned_up and _home_exists(home):
-                _ensure_parked(home)
+            if not cleaned_up and _home_exists_safe(home):
+                parked_after_rollback = _ensure_parked(home)
         rolled_back = bool(cleaned_up)
+        if (cleaned_up and policy_auto_register and pre_allowed is not None
+                and (pre_allowed is False or pre_bot_entry is False)):
+            _rollback_policy_registration(
+                name, remove_allowed=pre_allowed is False,
+                remove_bot_entry=not bool(pre_bot_entry))
         revision = ''
         if created_profile and not cleaned_up:
             try:
@@ -1483,7 +1741,7 @@ def import_workflow_recipe(
             dry_run=False,
             created=False,
             draft=False,
-            parked=bool(not cleaned_up and _home_exists(home)),
+            parked=parked_after_rollback,
             disabled=True,
             rolled_back=rolled_back,
             code=code,
