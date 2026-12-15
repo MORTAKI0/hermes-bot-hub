@@ -606,7 +606,8 @@ class FleetAuditTests(unittest.TestCase):
             with self.subTest(bot=value), self.assertRaisesRegex(
                     b.BridgeError, 'bot must be a string'):
                 fa.generate_fleet_audit_report(value)
-        for value in ('Bad Bot', 'a/b', '../alpha', 'x' * 65, 'bad!', 'a b'):
+        for value in ('Bad Bot', 'a/b', '../alpha', 'x' * 65, 'bad!', 'a b',
+                      '   ', '\t', '\n'):
             with self.subTest(bot=value), self.assertRaisesRegex(
                     b.BridgeError, 'Invalid bot name'):
                 fa.generate_fleet_audit_report(value)
@@ -1201,6 +1202,25 @@ class FleetAuditTests(unittest.TestCase):
         for finding in report['findings']:
             self.assert_finding_shape(finding)
 
+    def test_linked_receipts_bound_malformed_numbers_and_strict_json(self):
+        now = datetime.now(timezone.utc)
+        self.write_jobs(self.alpha, [dict(
+            id='numeric-stale', name='Numeric stale', enabled=True, state='scheduled',
+            next_run_at=(now - timedelta(hours=2)).isoformat())])
+        self.write_audit([self.receipt(
+            action='review_stale_job', revision=10 ** 30,
+            before_hash=float('nan'), after_hash=float('inf'),
+            error='Bearer RECEIPT_NUMERIC_SECRET')])
+        report = fa.generate_fleet_audit_report('alpha')
+        json.dumps(report, allow_nan=False)
+        stale = next(f for f in report['findings'] if f['category'] == 'stale_job')
+        receipt = stale['linked_receipts'][0]
+        self.assertEqual(receipt['revision'], '[TRUNCATED]')
+        self.assertIsNone(receipt['before_hash'])
+        self.assertIsNone(receipt['after_hash'])
+        self.assertIn('[REDACTED]', receipt['error'])
+        self.assertNotIn('RECEIPT_NUMERIC_SECRET', json.dumps(report))
+
     # ------------------------------------------------------------------
     # 8b. Extended secret-format redaction, dangling audit symlink, bounds
     # ------------------------------------------------------------------
@@ -1270,6 +1290,48 @@ class FleetAuditTests(unittest.TestCase):
             f for f in report['findings'] if f['category'] == 'missing_delivery_receipt'
         )['evidence']['last_delivery_error'])
         self.assert_consistent_counts(report)
+
+    def test_malformed_source_responses_connector_shapes_and_base_symlink(self):
+        with mock.patch.object(w, 'get_audit_log', return_value=[]), \
+             mock.patch.object(w, 'list_bot_jobs',
+                               return_value={'jobs': 'not-a-list'}), \
+             mock.patch.object(mcp_connectors, 'list_mcp_connectors',
+                               return_value={'connectors': 'not-a-list'}), \
+             mock.patch.object(usage_attribution, 'attribute_bot', return_value=[]):
+            report = fa.generate_fleet_audit_report('alpha')
+        record = report['bots'][0]
+        self.assertEqual(record['status'], 'unavailable')
+        self.assertEqual(record['findings'], [])
+        self.assertEqual(
+            {err['source'] for err in record['source_errors']},
+            {'audit.jsonl', 'cron/jobs.json', 'config.yaml:mcp_servers',
+             'usage_attribution'})
+
+        findings = fa._connector_findings('alpha', {'connectors': [{
+            'server_name': 'malformed', 'enabled': True,
+            'tools_filter': {'include': 'not-a-list', 'exclude': 42},
+            'platform_membership': 7, 'credential_ref_names': {'bad': 'shape'},
+            'declared_surface': {'platform_membership': 9,
+                                 'credential_ref_names': None},
+        }]}, 25, [])
+        self.assertEqual(len(findings), 1)
+        self.assert_finding_shape(findings[0])
+        self.assertEqual(findings[0]['evidence']['include_patterns'], [])
+        self.assertEqual(findings[0]['evidence']['platform_membership'], [])
+        self.assertEqual(findings[0]['evidence']['credential_ref_names'], [])
+
+        target = self.root / 'external-base'
+        target.mkdir()
+        b.BASE.symlink_to(target, target_is_directory=True)
+        before = self.snapshot_tree(self.root)
+        report = fa.generate_fleet_audit_report('beta')
+        self.assertEqual(before, self.snapshot_tree(self.root))
+        record = report['bots'][0]
+        self.assertEqual(record['status'], 'partial')
+        error = next(err for err in record['source_errors']
+                     if err['source'] == 'audit.jsonl')
+        self.assertIn('untrusted file', error['error'])
+        self.assertEqual(list(target.iterdir()), [])
 
     def test_dangling_audit_symlink_is_reported_as_safe_source_error(self):
         (b.BASE).mkdir(parents=True, exist_ok=True)

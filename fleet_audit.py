@@ -273,14 +273,7 @@ def _safe_receipt(row):
         if key not in redacted:
             continue
         value = redacted[key]
-        if key == 'error':
-            out[key] = _bounded(value, limit=300)
-        elif isinstance(value, str):
-            out[key] = _clean(value, 128)
-        elif value is None or isinstance(value, (bool, int, float)):
-            out[key] = value
-        else:
-            out[key] = _bounded(value, limit=128)
+        out[key] = _bounded(value, limit=300 if key == 'error' else 128)
     return out
 
 
@@ -563,6 +556,13 @@ def _enumerated_tools(include, exclude):
     return sorted(names)
 
 
+def _string_list(value, limit=None):
+    if not isinstance(value, list):
+        return []
+    items = value if limit is None else value[:limit]
+    return [item for item in items if isinstance(item, str)]
+
+
 def _connector_findings(bot, connector_result, max_connector_tools, raw_receipts):
     findings = []
     if not isinstance(connector_result, dict):
@@ -581,8 +581,8 @@ def _connector_findings(bot, connector_result, max_connector_tools, raw_receipts
         tools_filter = conn.get('tools_filter') if isinstance(conn.get('tools_filter'), dict) else None
         if tools_filter is None:
             tools_filter = declared.get('tools_filter') if isinstance(declared.get('tools_filter'), dict) else {}
-        include = [item for item in (tools_filter.get('include') or []) if isinstance(item, str)]
-        exclude = [item for item in (tools_filter.get('exclude') or []) if isinstance(item, str)]
+        include = _string_list(tools_filter.get('include'))
+        exclude = _string_list(tools_filter.get('exclude'))
         restricted = conn.get('restricted')
         if not isinstance(restricted, bool):
             restricted = declared.get('restricted')
@@ -632,16 +632,14 @@ def _connector_findings(bot, connector_result, max_connector_tools, raw_receipts
         server_name = _clean(conn.get('server_name') or f'connector_{index}', 64)
         config_revision = _clean(
             str(conn.get('config_revision') or revision_default), 128) or None
+        raw_platforms = conn.get('platform_membership') or declared.get('platform_membership') or []
         platform_membership = [
-            _clean(item, 64) for item in (conn.get('platform_membership')
-                                          or declared.get('platform_membership') or [])
-            if isinstance(item, str)
-        ][:50]
+            _clean(item, 64) for item in _string_list(raw_platforms, 50)
+        ]
+        raw_credentials = conn.get('credential_ref_names') or declared.get('credential_ref_names') or []
         credential_ref_names = [
-            _clean(item, 64) for item in (conn.get('credential_ref_names')
-                                          or declared.get('credential_ref_names') or [])
-            if isinstance(item, str)
-        ][:50]
+            _clean(item, 64) for item in _string_list(raw_credentials, 50)
+        ]
         include_safe = [_clean(item, 128) for item in include[:50]]
         exclude_safe = [_clean(item, 128) for item in exclude[:50]]
         evidence = {
@@ -963,11 +961,12 @@ def _audit_bot(name, home, *, days, stale_after_seconds, high_token_threshold,
     raw_receipts = []
 
     try:
-        if (b.BASE / 'audit.jsonl').is_symlink():
+        if b.BASE.is_symlink() or (b.BASE / 'audit.jsonl').is_symlink():
             raise b.BridgeError('Refusing audit.jsonl: untrusted file')
         audit_result = w.get_audit_log(name, limit=100)
-        if isinstance(audit_result, dict) and isinstance(audit_result.get('receipts'), list):
-            raw_receipts = audit_result.get('receipts') or []
+        if not isinstance(audit_result, dict) or not isinstance(audit_result.get('receipts'), list):
+            raise ValueError('Unexpected audit log response')
+        raw_receipts = audit_result.get('receipts') or []
         checks.append({
             'name': 'audit.jsonl', 'kind': 'hub-jsonl', 'path': 'audit.jsonl',
             'available': True,
@@ -987,7 +986,8 @@ def _audit_bot(name, home, *, days, stale_after_seconds, high_token_threshold,
         if not isinstance(jobs_result, dict):
             raise ValueError('Unexpected job listing response')
         jobs = jobs_result.get('jobs')
-        jobs = jobs if isinstance(jobs, list) else []
+        if not isinstance(jobs, list):
+            raise ValueError('Unexpected job listing response')
         checks.extend([
             {'name': 'cron/jobs.json', 'kind': 'profile-jsonl',
              'path': 'cron/jobs.json', 'available': True},
@@ -1016,6 +1016,9 @@ def _audit_bot(name, home, *, days, stale_after_seconds, high_token_threshold,
 
     try:
         connector_result = mcp_connectors.list_mcp_connectors(name)
+        if not isinstance(connector_result, dict) or not isinstance(
+                connector_result.get('connectors'), list):
+            raise ValueError('Unexpected connector listing response')
         checks.append({
             'name': 'config.yaml:mcp_servers', 'kind': 'profile-config',
             'path': 'config.yaml', 'table': 'mcp_servers', 'available': True,
@@ -1121,6 +1124,10 @@ def generate_fleet_audit_report(
                 "Invalid bot name. Use a Hermes profile id: lowercase letters, digits, "
                 "'-' or '_' (1-64 characters).")
         w.authorize(bot_name, 'read')
+    elif bot != '':
+        raise b.BridgeError(
+            "Invalid bot name. Use a Hermes profile id: lowercase letters, digits, "
+            "'-' or '_' (1-64 characters).")
     else:
         w.authorize('', 'read')
 
