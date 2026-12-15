@@ -1270,7 +1270,9 @@ class DeliveryCanaryTests(Wave1Tests):
 
     def test_mcp_catalog_and_canary_schemas(self):
         tools = {tool.name: tool for tool in asyncio.run(b.mcp.list_tools())}
-        self.assertEqual(len(tools), 103)
+        self.assertEqual(len(tools), 106)
+        for _goal_tool in ('create_bot_goal', 'get_bot_goal', 'list_bot_goals'):
+            self.assertIn(_goal_tool, tools)
         for _event_tool in ('configure_event_trigger', 'simulate_event_trigger',
                             'ingest_event_trigger', 'get_event_trigger'):
             self.assertIn(_event_tool, tools)
