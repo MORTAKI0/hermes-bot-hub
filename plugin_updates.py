@@ -21,7 +21,7 @@ b = None
 
 PROFILE_ID = re.compile(r'[a-z0-9][a-z0-9_-]{0,63}\Z')
 PLUGIN_ID_RE = re.compile(r'[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}\Z')
-PLUGIN_NAME_RE = re.compile(r'[A-Za-z0-9][A-Za-z0-9._:-]{0,127}\Z')
+PLUGIN_NAME_RE = re.compile(r'[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}\Z')
 NAME_RE = re.compile(r'[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}\Z')
 ENV_NAME_RE = re.compile(r'[A-Za-z_][A-Za-z0-9_]{0,127}\Z')
 KEY_RE = re.compile(r'[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}\Z')
@@ -254,6 +254,11 @@ def _compare_versions(current, candidate):
 def _update_available(current_version, current_revision, available_version, available_revision):
     if not available_version and not available_revision:
         return None
+    if current_version and available_version:
+        left = _version_parts(current_version)
+        right = _version_parts(available_version)
+        if left is not None and right is not None and right < left:
+            return False
     comparison = _compare_versions(current_version, available_version)
     if comparison is True:
         return True
@@ -436,6 +441,18 @@ def _parse_env_names(value):
     return out[:MAX_LIST_ITEMS]
 
 
+def _valid_config_key_path(item):
+    parts = item.split('.')
+    return (bool(CONFIG_KEY_RE.fullmatch(item)) and len(parts) >= 2
+            and all(part and KEY_RE.fullmatch(part) for part in parts))
+
+
+def _valid_schema_key(item):
+    parts = item.split('.')
+    return (bool(KEY_RE.fullmatch(item))
+            and all(part and KEY_RE.fullmatch(part) for part in parts))
+
+
 def _parse_config_keys(value):
     if not isinstance(value, list):
         return []
@@ -444,8 +461,7 @@ def _parse_config_keys(value):
         if not isinstance(item, str) or _has_bad_chars(item):
             continue
         item = item.strip()
-        if (CONFIG_KEY_RE.fullmatch(item) and '..' not in item
-                and '.' in item and item not in out):
+        if _valid_config_key_path(item) and item not in out:
             out.append(_redact_text(item)[:128])
     return out[:MAX_LIST_ITEMS]
 
@@ -456,7 +472,7 @@ def _parse_config_schema(value):
     keys = []
     types = {}
     for key, spec in list(value.items())[:MAX_LIST_ITEMS]:
-        if not isinstance(key, str) or not KEY_RE.fullmatch(key) or '..' in key:
+        if not isinstance(key, str) or not _valid_schema_key(key):
             continue
         if not isinstance(spec, dict):
             continue
@@ -610,7 +626,8 @@ def _read_sidecar(parent):
     return data, raw
 
 
-def _read_catalog_cache(home, warnings):
+def _read_catalog_cache(home):
+    warnings = []
     with wave6.directory(home, 'cache') as cache_dir:
         if cache_dir is None:
             return False, [], []
@@ -667,21 +684,20 @@ def _read_catalog_cache(home, warnings):
 def _find_catalog_match(entries, key, name, row):
     if not entries:
         return None
-    named = set()
+    named = []
     repos = []
     if isinstance(row, dict):
         catalog_block = row.get('catalog')
         if isinstance(catalog_block, dict):
             if isinstance(catalog_block.get('name'), str) and catalog_block['name']:
-                named.add(catalog_block['name'])
+                named.append(catalog_block['name'])
             if isinstance(catalog_block.get('repo'), str) and catalog_block['repo']:
                 repos.append(catalog_block['repo'])
         if isinstance(row.get('catalog_name'), str) and row['catalog_name']:
-            named.add(row['catalog_name'])
+            named.append(row['catalog_name'])
         if isinstance(row.get('source'), str) and row['source']:
             repos.append(row['source'])
-    named_list = list(named)
-    for wanted in named_list:
+    for wanted in dict.fromkeys(named):
         for entry in entries:
             if entry['name'] == wanted:
                 return entry
@@ -996,12 +1012,14 @@ def _list_bot_plugins_impl(bot: str) -> dict:
     warnings = []
     with wave6.directory(home, 'plugins') as plugins_dir:
         if plugins_dir is None:
+            catalog_present, _catalog_entries, catalog_warnings = _read_catalog_cache(home)
+            warnings.extend(catalog_warnings)
             return {
                 'bot': profile_name,
                 'plugins': [],
                 'count': 0,
                 'plugins_dir_present': False,
-                'catalog_cache_present': False,
+                'catalog_cache_present': catalog_present,
                 'policy_active': w.policy() is not None,
                 'warnings': warnings,
                 'observed_at': observed_at,
@@ -1009,7 +1027,7 @@ def _list_bot_plugins_impl(bot: str) -> dict:
         _require_pinned_dir(plugins_dir, 'plugin directory')
         config = wave6.load_config(home)
         rows, _sidecar_raw = _read_sidecar(plugins_dir)
-        catalog_present, catalog_entries, catalog_warnings = _read_catalog_cache(home, warnings)
+        catalog_present, catalog_entries, catalog_warnings = _read_catalog_cache(home)
         warnings.extend(catalog_warnings)
         dirnames = _scan_plugin_dirs(plugins_dir, warnings)
         plugins = []
@@ -1166,10 +1184,20 @@ def _validate_candidate(candidate):
         if not isinstance(value, str) or value.strip().lower() not in VALID_KINDS:
             raise b.BridgeError('Invalid candidate kind')
         out['kind'] = value.strip().lower()
-    for field in ('config_schema_keys', 'config_keys'):
-        if field in candidate:
-            out[field] = _validate_string_list(
-                candidate[field], field, KEY_RE, max_items=MAX_LIST_ITEMS, max_len=128)
+    if 'config_schema_keys' in candidate:
+        keys = _validate_string_list(
+            candidate['config_schema_keys'], 'config_schema_keys', KEY_RE,
+            max_items=MAX_LIST_ITEMS, max_len=128)
+        if any(not _valid_schema_key(item) for item in keys):
+            raise b.BridgeError('Invalid candidate config_schema_keys')
+        out['config_schema_keys'] = keys
+    if 'config_keys' in candidate:
+        keys = _validate_string_list(
+            candidate['config_keys'], 'config_keys', CONFIG_KEY_RE,
+            max_items=MAX_LIST_ITEMS, max_len=128)
+        if any(not _valid_config_key_path(item) for item in keys):
+            raise b.BridgeError('Invalid candidate config_keys')
+        out['config_keys'] = keys
     if 'requires_hermes' in candidate:
         value = candidate['requires_hermes']
         if not isinstance(value, str) or len(value) > 128 or _has_bad_chars(value):
@@ -1178,6 +1206,14 @@ def _validate_candidate(candidate):
     if 'update_url' in candidate:
         value = candidate['update_url']
         if not isinstance(value, str) or len(value) > 2048 or _has_bad_chars(value):
+            raise b.BridgeError('Invalid candidate update_url')
+        try:
+            parts = urlsplit(value.strip())
+            _port = parts.port
+        except (ValueError, TypeError):
+            raise b.BridgeError('Invalid candidate update_url') from None
+        if (parts.scheme.lower() not in ('http', 'https') or not parts.hostname
+                or '\\' in value):
             raise b.BridgeError('Invalid candidate update_url')
         out['update_url'] = value.strip()
     if 'mcp_servers' in candidate:
@@ -1347,7 +1383,7 @@ def _preview_plugin_update_impl(bot: str, plugin: str, candidate: dict | None = 
         if row is not None and not isinstance(row, dict):
             raise b.BridgeError('Invalid plugin install metadata')
         if cand is None:
-            catalog_present, catalog_entries, catalog_warnings = _read_catalog_cache(home, warnings)
+            catalog_present, catalog_entries, catalog_warnings = _read_catalog_cache(home)
             warnings.extend(catalog_warnings)
             catalog_entry = _find_catalog_match(catalog_entries, key, info['name'], row) if catalog_present else None
             available = _available_summary(catalog_entry)
@@ -1416,7 +1452,9 @@ def _preview_plugin_update_impl(bot: str, plugin: str, candidate: dict | None = 
             update_available = _update_available(
                 info['version'], pin_before['revision'],
                 effective['available_version'] or '', effective['available_revision'] or '')
-        config_changed = bool(schema_added or schema_removed or config_keys_added or config_keys_removed)
+        config_changed = bool(
+            schema_added or schema_removed or config_keys_added or config_keys_removed
+            or requires_env_added or requires_env_removed)
         candidate_features = {
             'kind': effective['kind'],
             'provides_tools': effective['provides_tools'],
@@ -1546,8 +1584,14 @@ def _planned_sidecar(rows, key, pinned):
     new_rows = copy.deepcopy(rows)
     row = new_rows[key]
     row['pinned'] = pinned
-    text = json.dumps(new_rows, indent=2, sort_keys=True) + '\n'
-    return new_rows, text, hashlib.sha256(text.encode('utf-8')).hexdigest()
+    try:
+        text = json.dumps(new_rows, indent=2, sort_keys=True) + '\n'
+        raw = text.encode('utf-8')
+    except (TypeError, ValueError, RecursionError, OverflowError, UnicodeError):
+        raise b.BridgeError('Cannot update plugin install metadata') from None
+    if len(raw) > MAX_SIDECAR_BYTES:
+        raise b.BridgeError('plugin install metadata is too large')
+    return new_rows, text, hashlib.sha256(raw).hexdigest()
 
 
 def _set_plugin_update_pin_impl(bot: str, plugin: str, pinned: bool = True, reason: str = '',
@@ -1786,6 +1830,8 @@ def _set_plugin_update_pin_impl(bot: str, plugin: str, pinned: bool = True, reas
         return conflict_result(key, before, preflight_row_revision, sidecar_rev)
     if before['pinned'] == pinned:
         return unchanged_result(key, before, preflight_row_revision, sidecar_rev)
+    # Validate serialization and the sidecar size bound before creating a lock file.
+    _planned_sidecar(rows, key, pinned)
 
     with b._profile_write_lock(home):
         with wave6.directory(home, 'plugins') as plugins_dir:

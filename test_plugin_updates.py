@@ -531,6 +531,49 @@ class PluginUpdateTests(unittest.TestCase):
             b.list_bot_plugins('alpha')
         self.assertEqual(snapshot_tree(self.root), before)
 
+    def test_list_missing_plugins_dir_reports_catalog_and_no_duplicate_warnings(self):
+        self.assertFalse((self.home / 'plugins').exists())
+        self.write_catalog({'entries': []})
+        before = snapshot_tree(self.root)
+        listed = b.list_bot_plugins('alpha')
+        self.assertEqual(snapshot_tree(self.root), before)
+        self.assertEqual(listed['plugins'], [])
+        self.assertIs(listed['plugins_dir_present'], False)
+        self.assertIs(listed['catalog_cache_present'], True)
+        self.assertEqual(listed['warnings'], [])
+
+        with mock.patch.object(pu, 'MAX_CATALOG_ENTRIES', 2):
+            self.write_catalog({'entries': [
+                {'name': 'one', 'version': '1.0.0'},
+                {'name': 'two', 'version': '1.0.0'},
+                {'name': 'three', 'version': '1.0.0'},
+            ]})
+            truncated = b.list_bot_plugins('alpha')
+        self.assertEqual(truncated['warnings'].count('catalog_cache_truncated'), 1)
+
+        self.write_catalog(None, raw='{"entries": [ broken-secret')
+        before = snapshot_tree(self.root)
+        with self.assertRaisesRegex(b.BridgeError, 'Invalid plugin catalog cache') as raised:
+            b.list_bot_plugins('alpha')
+        self.assertNotIn('broken-secret', str(raised.exception))
+        self.assertEqual(snapshot_tree(self.root), before)
+
+    def test_list_config_key_validation_rejects_empty_path_segments(self):
+        self.seed_plugin('alpha-plugin', {
+            'config_schema': {
+                'ok.key': {'type': 'string'},
+                'trailing.': {'type': 'string'},
+                'a..b': {'type': 'string'},
+            },
+            'config_keys': ['ok.key', 'trailing.', 'a..b', '.leading'],
+        })
+        self.seed_plugin('under_score', {'name': None})
+        rows = {row['key']: row for row in b.list_bot_plugins('alpha')['plugins']}
+        plugin = rows['alpha-plugin']
+        self.assertEqual(plugin['config_schema_keys'], ['ok.key'])
+        self.assertEqual(plugin['config_keys'], ['ok.key'])
+        self.assertEqual(rows['under_score']['name'], 'under_score')
+
     def test_list_manifest_validation_bounds_and_no_echo(self):
         child = self.seed_plugin('alpha-plugin', filename='plugin.yaml')
         (child / 'plugin.yaml').write_text('[1, 2]')
@@ -930,6 +973,27 @@ class PluginUpdateTests(unittest.TestCase):
         self.assertIs(held['would_block_update'], True)
         self.assertEqual(snapshot_tree(self.root), before)
 
+    def test_preview_older_candidate_version_is_not_reported_as_update(self):
+        self.seed_plugin('alpha-plugin', {'requires_hermes': ''})
+        self.write_sidecar({'alpha-plugin': self.row('alpha-plugin', revision='rev-0001')})
+        self.write_catalog({'entries': [{
+            'name': 'alpha-plugin', 'version': '0.9.0', 'sha': 'd' * 40,
+        }]})
+        before = snapshot_tree(self.root)
+        catalog = b.preview_plugin_update('alpha', 'alpha-plugin')
+        self.assertEqual(snapshot_tree(self.root), before)
+        self.assertEqual(catalog['available_version'], '0.9.0')
+        self.assertIs(catalog['update_available'], False)
+
+        candidate = b.preview_plugin_update('alpha', 'alpha-plugin', {
+            'version': '0.9.0', 'revision': 'e' * 40,
+        })
+        self.assertEqual(snapshot_tree(self.root), before)
+        self.assertEqual(candidate['available_version'], '0.9.0')
+        self.assertIs(candidate['update_available'], False)
+        self.assertIs(candidate['applied'], False)
+        self.assertIs(candidate['writes_performed'], False)
+
     def test_preview_candidate_removed_permissions_and_unknown_caps_warning(self):
         self.seed_plugin('alpha-plugin', {
             'capabilities': ['llm.session_fork', 'conversation.cards'],
@@ -988,6 +1052,25 @@ class PluginUpdateTests(unittest.TestCase):
         self.assertIs(result['writes_performed'], False)
         self.assertIs(result['applied'], False)
         self.assertIs(result['reload_requirements']['live_restart_performed'], False)
+
+    def test_preview_env_only_change_reports_config_reload_requirement(self):
+        self.seed_plugin('alpha-plugin', {
+            'kind': 'standalone', 'capabilities': [], 'requires_env': [],
+            'provides_tools': [], 'provides_hooks': [], 'config_schema': {},
+            'config_keys': [], 'requires_hermes': '',
+        })
+        self.write_sidecar({'alpha-plugin': self.row('alpha-plugin')})
+        before = snapshot_tree(self.root)
+        result = b.preview_plugin_update('alpha', 'alpha-plugin', {
+            'requires_env': ['NEW_ENV'],
+        })
+        self.assertEqual(snapshot_tree(self.root), before)
+        self.assertEqual(result['config_impact']['requires_env_added'], ['NEW_ENV'])
+        reload_req = result['reload_requirements']
+        self.assertIs(reload_req['gateway_reload_recommended'], True)
+        self.assertIs(reload_req['restart_required'], False)
+        self.assertTrue(any('configuration changes' in reason
+                            for reason in reload_req['reasons']))
 
     def test_preview_reload_requirements_kinds_tools_hooks_mcp_config(self):
         base = {
@@ -1096,7 +1179,14 @@ class PluginUpdateTests(unittest.TestCase):
             ('kind-bad', {'kind': 'bogus'}, 'Invalid candidate kind'),
             ('schema-bad', {'config_schema_keys': ['bad key']},
              'Invalid candidate config_schema_keys'),
+            ('schema-dotdot', {'config_schema_keys': ['a..b']},
+             'Invalid candidate config_schema_keys'),
+            ('schema-trailing-dot', {'config_schema_keys': ['a.']},
+             'Invalid candidate config_schema_keys'),
             ('keys-bad', {'config_keys': ['bad key']}, 'Invalid candidate config_keys'),
+            ('keys-dotdot', {'config_keys': ['a..b']}, 'Invalid candidate config_keys'),
+            ('keys-nodot', {'config_keys': ['nodot']}, 'Invalid candidate config_keys'),
+            ('keys-trailing-dot', {'config_keys': ['a.']}, 'Invalid candidate config_keys'),
             ('schema-many', {'config_schema_keys': ['k'] * 201},
              'Invalid candidate config_schema_keys'),
             ('hermes-long', {'requires_hermes': 'x' * 129},
@@ -1106,6 +1196,16 @@ class PluginUpdateTests(unittest.TestCase):
             ('url-long', {'update_url': 'https://x.test/' + 'a' * 2050},
              'Invalid candidate update_url'),
             ('url-control', {'update_url': 'https://x.test/\x00'},
+             'Invalid candidate update_url'),
+            ('url-scheme', {'update_url': 'ftp://example.test/feed'},
+             'Invalid candidate update_url'),
+            ('url-relative', {'update_url': 'example.test/feed'},
+             'Invalid candidate update_url'),
+            ('url-no-host', {'update_url': 'https:///feed'},
+             'Invalid candidate update_url'),
+            ('url-backslash', {'update_url': 'https://example.test\\evil/feed'},
+             'Invalid candidate update_url'),
+            ('url-bad-port', {'update_url': 'https://example.test:bad/feed'},
              'Invalid candidate update_url'),
             ('mcp-type', {'mcp_servers': 'x'}, 'Invalid candidate mcp_servers'),
             ('mcp-bad', {'mcp_servers': ['bad name']}, 'Invalid candidate mcp_servers'),
@@ -1887,6 +1987,23 @@ class PluginUpdateTests(unittest.TestCase):
         leftovers = [p.name for p in self.plugins_dir().iterdir()
                      if p.name.startswith('.install-metadata.json.bridge-')]
         self.assertEqual(leftovers, [])
+        self.assertFalse((b.BASE / 'audit.jsonl').exists())
+
+    def test_set_pin_sidecar_growth_over_bound_fails_before_lock_or_write(self):
+        self.seed_plugin('alpha-plugin')
+        sidecar = self.write_sidecar({
+            'alpha-plugin': self.row('alpha-plugin', pinned=True, pad='x' * 200),
+        })
+        before = snapshot_tree(self.root)
+        with mock.patch.object(pu, 'MAX_SIDECAR_BYTES', len(sidecar)):
+            for dry_run in (True, False):
+                with self.subTest(dry_run=dry_run):
+                    with self.assertRaisesRegex(
+                            b.BridgeError, 'plugin install metadata is too large'):
+                        pu.set_plugin_update_pin(
+                            'alpha', 'alpha-plugin', pinned=False, dry_run=dry_run)
+        self.assertEqual(snapshot_tree(self.root), before)
+        self.assertFalse((self.home / '.bridge.lock').exists())
         self.assertFalse((b.BASE / 'audit.jsonl').exists())
 
     def test_end_to_end_pinned_plugin_remains_pinned_widened_permission_shown(self):
