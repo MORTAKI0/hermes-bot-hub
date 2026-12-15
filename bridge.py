@@ -60,6 +60,8 @@ import job_preview
 job_preview.b = sys.modules[__name__]
 import delivery_canary
 delivery_canary.b = sys.modules[__name__]
+import external_heartbeat
+external_heartbeat.b = sys.modules[__name__]
 wave4.b = sys.modules[__name__]
 wave3.b = sys.modules[__name__]
 wave2.b = sys.modules[__name__]
@@ -1812,6 +1814,10 @@ globals()['preview_bot_job_schedule'] = mcp.tool()(_govern('read')(getattr(job_p
 globals()['send_delivery_canary'] = mcp.tool()(_govern('operate')(getattr(delivery_canary, 'send_delivery_canary')))
 globals()['retry_delivery_canary'] = mcp.tool()(_govern('operate')(getattr(delivery_canary, 'retry_delivery_canary')))
 globals()['get_delivery_canary'] = mcp.tool()(_govern('read')(getattr(delivery_canary, 'get_delivery_canary')))
+globals()['ingest_gateway_heartbeat_observation'] = mcp.tool()(
+    _govern('operate')(getattr(external_heartbeat, 'ingest_gateway_heartbeat_observation')))
+globals()['get_external_heartbeat_status'] = mcp.tool()(
+    _govern('read')(getattr(external_heartbeat, 'get_external_heartbeat_status')))
 
 if __name__ == "__main__":
     if len(sys.argv) == 2 and sys.argv[1] == "--check":
