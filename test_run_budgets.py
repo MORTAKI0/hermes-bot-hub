@@ -2231,7 +2231,7 @@ class RunBudgetTests(unittest.TestCase):
     # ------------------------------------------------------------------
     def test_mcp_catalog_and_budget_tool_schemas(self):
         tools = {tool.name: tool for tool in self.call(b.mcp.list_tools())}
-        self.assertEqual(len(tools), 112)
+        self.assertEqual(len(tools), 114)
         for _goal_tool in ('create_bot_goal', 'get_bot_goal', 'list_bot_goals'):
             self.assertIn(_goal_tool, tools)
         for _event_tool in ('configure_event_trigger', 'simulate_event_trigger',

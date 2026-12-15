@@ -69,6 +69,16 @@ AWS_ACCESS_KEY_RE = re.compile(
 PRIVATE_KEY_RE = re.compile(
     r'-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|\Z)',
     re.S | re.I)
+GITHUB_TOKEN_RE = re.compile(r'\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]+\b')
+SLACK_TOKEN_RE = re.compile(r'\b(?:xox[baprs]|xapp)-[A-Za-z0-9-]+\b')
+DISCORD_WEBHOOK_RE = re.compile(
+    r'(?i)(https?://(?:[a-z0-9-]+\.)?discord(?:app)?\.com/api/webhooks/\d+/)[^\s]+')
+SLACK_WEBHOOK_RE = re.compile(
+    r'(?i)(https?://hooks\.slack\.com/services/)[^\s]+')
+TELEGRAM_BOT_RE = re.compile(
+    r'(?i)(https?://api\.telegram\.org/bot)[A-Za-z0-9:_-]+')
+WEBHOOK_PATH_RE = re.compile(
+    r'(?i)(https?://[^\s?/#@]+/(?:[^\s?#]*/)?webhooks?/)[^\s?#]+')
 
 STORE_COLUMNS = frozenset({
     'bot', 'session_id', 'allowed_tools', 'max_turns', 'token_budget',
@@ -138,6 +148,12 @@ def _redact_text(value):
     value = PRIVATE_KEY_RE.sub('[REDACTED]', value)
     value = JWT_RE.sub('[REDACTED]', value)
     value = AWS_ACCESS_KEY_RE.sub('[REDACTED]', value)
+    value = GITHUB_TOKEN_RE.sub('[REDACTED]', value)
+    value = SLACK_TOKEN_RE.sub('[REDACTED]', value)
+    value = DISCORD_WEBHOOK_RE.sub(r'\1[REDACTED]', value)
+    value = SLACK_WEBHOOK_RE.sub(r'\1[REDACTED]', value)
+    value = TELEGRAM_BOT_RE.sub(r'\1[REDACTED]', value)
+    value = WEBHOOK_PATH_RE.sub(r'\1[REDACTED]', value)
     return value
 
 
