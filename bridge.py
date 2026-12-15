@@ -58,6 +58,8 @@ import run_budgets
 run_budgets.b = sys.modules[__name__]
 import job_preview
 job_preview.b = sys.modules[__name__]
+import delivery_canary
+delivery_canary.b = sys.modules[__name__]
 wave4.b = sys.modules[__name__]
 wave3.b = sys.modules[__name__]
 wave2.b = sys.modules[__name__]
@@ -1807,6 +1809,9 @@ globals()['get_bot_run_budget'] = mcp.tool()(_govern('read')(getattr(run_budgets
 globals()['set_bot_run_budget'] = mcp.tool()(_govern('operate')(getattr(run_budgets, 'set_bot_run_budget')))
 globals()['get_bot_run_budget_state'] = mcp.tool()(_govern('read')(getattr(run_budgets, 'get_bot_run_budget_state')))
 globals()['preview_bot_job_schedule'] = mcp.tool()(_govern('read')(getattr(job_preview, 'preview_bot_job_schedule')))
+globals()['send_delivery_canary'] = mcp.tool()(_govern('operate')(getattr(delivery_canary, 'send_delivery_canary')))
+globals()['retry_delivery_canary'] = mcp.tool()(_govern('operate')(getattr(delivery_canary, 'retry_delivery_canary')))
+globals()['get_delivery_canary'] = mcp.tool()(_govern('read')(getattr(delivery_canary, 'get_delivery_canary')))
 
 if __name__ == "__main__":
     if len(sys.argv) == 2 and sys.argv[1] == "--check":
