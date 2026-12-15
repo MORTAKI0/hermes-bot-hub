@@ -242,7 +242,15 @@ def record_audit(bot='', action='', tier='read', revision='', before_hash='', af
             or base_info.st_uid != os.getuid()):
         raise b.BridgeError('Refusing private audit directory: untrusted directory')
     if stat.S_IMODE(base_info.st_mode) & 0o022:
-        raise b.BridgeError('Refusing private audit directory: insecure permissions')
+        try:
+            os.chmod(base, 0o700)
+            base_info = base.lstat()
+        except OSError:
+            raise b.BridgeError('Cannot secure private audit directory') from None
+        if (stat.S_ISLNK(base_info.st_mode) or not stat.S_ISDIR(base_info.st_mode)
+                or base_info.st_uid != os.getuid()
+                or stat.S_IMODE(base_info.st_mode) & 0o022):
+            raise b.BridgeError('Refusing private audit directory: untrusted directory')
     try:
         dir_fd = os.open(base, os.O_RDONLY | getattr(os, 'O_DIRECTORY', 0)
                          | getattr(os, 'O_NOFOLLOW', 0))

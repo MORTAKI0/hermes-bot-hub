@@ -974,6 +974,59 @@ class ConfigBundleTests(unittest.TestCase):
         self.assertEqual(len(snapshots), 1)
         self.assert_private(snapshots[0])
 
+    def test_rollback_restores_original_modes_and_snapshot_records_them(self):
+        bundle = self._seed_rollback_fixture()
+        expected_modes = {
+            'profile.yaml': 0o644,
+            'config.yaml': 0o640,
+            'SOUL.md': 0o640,
+            'cron/jobs.json': 0o640,
+            'skills/old-skill/SKILL.md': 0o644,
+            'skills/update-me/SKILL.md': 0o640,
+        }
+        for rel, mode in expected_modes.items():
+            os.chmod(self.home / rel, mode)
+        preview = b.apply_bot_config_bundle('alpha', bundle)
+        real_write = b._atomic_write_text
+
+        def fail_on_jobs(path, content, mode=None, **kwargs):
+            if Path(path).name == 'jobs.json':
+                raise OSError('injected jobs write failure')
+            return real_write(path, content, mode, **kwargs)
+
+        with mock.patch.object(b, '_atomic_write_text', side_effect=fail_on_jobs):
+            result = b.apply_bot_config_bundle(
+                'alpha', bundle, expected_revision=preview['expected_revision'],
+                dry_run=False)
+        self.assertFalse(result['applied'])
+        self.assertTrue(result['rolled_back'])
+        for rel, mode in expected_modes.items():
+            self.assertEqual(stat.S_IMODE((self.home / rel).stat().st_mode), mode, rel)
+        self.assertFalse((self.home / 'skills' / 'new-skill').exists())
+        snapshot = (b.BASE / config_bundles.SNAPSHOT_GROUP / 'alpha' /
+                    (preview['expected_revision'] + '.json'))
+        saved = json.loads(snapshot.read_text())
+        self.assertEqual(saved['modes']['files']['config.yaml'], 0o640)
+        self.assertEqual(saved['modes']['files']['SOUL.md'], 0o640)
+        self.assertEqual(saved['modes']['jobs'], 0o640)
+        self.assertEqual(saved['modes']['skills']['old-skill'], 0o644)
+        self.assertEqual(saved['modes']['skills']['update-me'], 0o640)
+
+    def test_top_level_skills_symlink_fails_closed(self):
+        outside = self.root / 'outside-top-skills'
+        outside.mkdir()
+        (self.home / 'skills').symlink_to(outside, target_is_directory=True)
+        for call in (
+            lambda: b.apply_bot_config_bundle('alpha', {'soul': 'x'}),
+            lambda: b.apply_bot_config_bundle('alpha', {'soul': 'x'}, dry_run=False),
+            lambda: b.get_bot_config_bundle_state('alpha'),
+        ):
+            with self.assertRaises(b.BridgeError):
+                call()
+        self.assertEqual(list(outside.iterdir()), [])
+        self.assertFalse((b.BASE / config_bundles.STORE_NAME).exists())
+        self.assertFalse((b.BASE / config_bundles.SNAPSHOT_GROUP).exists())
+
     def test_readback_mismatch_failure_rolls_back(self):
         bundle = self._seed_rollback_fixture()
         preview = b.apply_bot_config_bundle('alpha', bundle)
@@ -1409,6 +1462,10 @@ class ConfigBundleTests(unittest.TestCase):
         os.chmod(b.BASE, 0o777)
         state = b.get_bot_config_bundle_state('alpha')
         self.assertEqual(state['store_status'], 'unavailable')
+        w.record_audit('alpha', 'tighten-audit', 'operate')
+        self.assert_private(b.BASE, 0o700)
+        self.assert_private(b.BASE / 'audit.jsonl')
+        os.chmod(b.BASE, 0o777)
         applied2 = b.apply_bot_config_bundle('alpha', {'soul': 'Secured'}, dry_run=False)
         self.assertTrue(applied2['applied'])
         self.assert_private(b.BASE, 0o700)

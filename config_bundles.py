@@ -714,10 +714,52 @@ def _read_skills(home):
             except (ValueError, OSError):
                 raise b.BridgeError('Cannot inspect profile skill') from None
 
-    with wave6.directory(home, 'skills') as root:
-        if root is not None:
-            visit(root)
+    try:
+        with wave6.directory(home, 'skills') as root:
+            if root is not None:
+                visit(root)
+    except b.BridgeError:
+        raise
+    except (ValueError, OSError):
+        raise b.BridgeError('Cannot inspect profile skills') from None
     return rows
+
+
+def _safe_file_mode(value, default=0o600):
+    if type(value) is not int or value < 0 or value > 0o777:
+        return default
+    return value
+
+
+def _managed_modes(home, state):
+    modes = {'files': {}, 'skills': {}}
+    for filename in ('profile.yaml', 'config.yaml', 'SOUL.md'):
+        if state['files'].get(filename) is None:
+            continue
+        try:
+            info = (home / filename).lstat()
+        except OSError:
+            continue
+        if (stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid()
+                and info.st_nlink == 1):
+            modes['files'][filename] = _safe_file_mode(stat.S_IMODE(info.st_mode) & 0o777)
+    if state['jobs'] is not None:
+        try:
+            info = (w.cron_home(home) / 'jobs.json').lstat()
+        except (OSError, b.BridgeError):
+            info = None
+        if (info is not None and stat.S_ISREG(info.st_mode)
+                and info.st_uid == os.getuid() and info.st_nlink == 1):
+            modes['jobs'] = _safe_file_mode(stat.S_IMODE(info.st_mode) & 0o777)
+    for skill in state['skills']:
+        try:
+            info = home.joinpath('skills', *skill.split('/'), 'SKILL.md').lstat()
+        except OSError:
+            continue
+        if (stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid()
+                and info.st_nlink == 1):
+            modes['skills'][skill] = _safe_file_mode(stat.S_IMODE(info.st_mode) & 0o777)
+    return modes
 
 
 def _read_managed_state(home):
@@ -1257,6 +1299,7 @@ def _build_plan(name, home, normalized, before_state=None):
         'skills_existed': (home / 'skills').exists(),
         'cron_existed': (home / 'cron').exists(),
     }
+    modes = _managed_modes(home, before_state)
     info = _validate_bundle_for_bot(name, home, normalized)
     config_before = _parse_config_text(before_state['files']['config.yaml'])
     try:
@@ -1464,6 +1507,7 @@ def _build_plan(name, home, normalized, before_state=None):
         'before_revision': before_rev,
         'target_revision': target_revision,
         'flags': flags,
+        'modes': modes,
         'changes': changes,
         'components': components,
         'changed_components': changed_components,
@@ -1687,7 +1731,7 @@ def _write_db(base):
         db.close()
 
 
-def _save_private_snapshot(base, name, before_rev, bundle_digest, before_state, flags):
+def _save_private_snapshot(base, name, before_rev, bundle_digest, before_state, flags, modes=None):
     if not isinstance(name, str) or not b.PROFILE_ID.fullmatch(name):
         raise b.BridgeError('Invalid snapshot bot')
     if not isinstance(before_rev, str) or not re.fullmatch(r'[a-f0-9]{64}\Z', before_rev):
@@ -1704,6 +1748,7 @@ def _save_private_snapshot(base, name, before_rev, bundle_digest, before_state, 
         'files': before_state['files'],
         'skills': before_state['skills'],
         'jobs': before_state['jobs'],
+        'modes': modes if isinstance(modes, dict) else {},
         'cron_existed': bool(flags.get('cron_existed')),
         'skills_existed': bool(flags.get('skills_existed')),
     }, ensure_ascii=True, sort_keys=True)
@@ -1961,11 +2006,11 @@ def _write_jobs_component(home, content):
         _component_write(parent / 'jobs.json', content)
 
 
-def _restore_skill_file_independent(home, skill, content):
+def _restore_skill_file_independent(home, skill, content, mode=0o600):
     parts = wave6.skill_parts(skill)
     _ensure_home_dir_chain(home, parts)
     path = home.joinpath('skills', *skill.split('/')) / 'SKILL.md'
-    _atomic_replace_trusted(path, content, 0o600)
+    _atomic_replace_trusted(path, content, _safe_file_mode(mode))
 
 
 def _remove_skill_independent(home, skill, cleanup_root=False):
@@ -1999,8 +2044,11 @@ def _remove_skill_independent(home, skill, cleanup_root=False):
     return removed
 
 
-def _restore_before_state(home, before_state, target_state, flags):
+def _restore_before_state(home, before_state, target_state, flags, modes=None):
     errors = []
+    modes = modes if isinstance(modes, dict) else {}
+    file_modes = modes.get('files') if isinstance(modes.get('files'), dict) else {}
+    skill_modes = modes.get('skills') if isinstance(modes.get('skills'), dict) else {}
     for filename in ('profile.yaml', 'config.yaml', 'SOUL.md'):
         try:
             content = before_state['files'].get(filename)
@@ -2008,7 +2056,8 @@ def _restore_before_state(home, before_state, target_state, flags):
             if content is None:
                 _unlink_trusted_file(path)
             else:
-                _atomic_replace_trusted(path, content, 0o600)
+                _atomic_replace_trusted(
+                    path, content, _safe_file_mode(file_modes.get(filename, 0o600)))
         except BaseException as exc:
             errors.append(type(exc).__name__)
     before_skills = before_state['skills']
@@ -2028,7 +2077,8 @@ def _restore_before_state(home, before_state, target_state, flags):
             errors.append(type(exc).__name__)
     for skill, content in sorted(before_skills.items()):
         try:
-            _restore_skill_file_independent(home, skill, content)
+            _restore_skill_file_independent(
+                home, skill, content, _safe_file_mode(skill_modes.get(skill, 0o600)))
         except BaseException as exc:
             errors.append(type(exc).__name__)
     try:
@@ -2046,7 +2096,9 @@ def _restore_before_state(home, before_state, target_state, flags):
                 os.chmod(cron, 0o700)
             except OSError:
                 pass
-            _atomic_replace_trusted(home / 'cron' / 'jobs.json', before_jobs, 0o600)
+            _atomic_replace_trusted(
+                home / 'cron' / 'jobs.json', before_jobs,
+                _safe_file_mode(modes.get('jobs', 0o600)))
     except BaseException as exc:
         errors.append(type(exc).__name__)
     return errors
@@ -2412,7 +2464,7 @@ def apply_bot_config_bundle(bot: str, bundle: dict, expected_revision: str = '',
                 try:
                     snapshot_path = _save_private_snapshot(
                         base, name, before_rev, bundle_digest, plan['before_state'],
-                        plan['flags'])
+                        plan['flags'], plan.get('modes'))
                     db.execute(
                         'INSERT OR REPLACE INTO bundle_snapshots '
                         '(bot,revision,bundle_digest,path,created_at) VALUES (?,?,?,?,?)',
@@ -2495,7 +2547,8 @@ def apply_bot_config_bundle(bot: str, bundle: dict, expected_revision: str = '',
                 except BaseException as exc:
                     error_type = type(exc).__name__
                     rollback_errors = _restore_before_state(
-                        home, plan['before_state'], plan['target_state'], plan['flags'])
+                        home, plan['before_state'], plan['target_state'], plan['flags'],
+                        plan.get('modes'))
                     rollback_rev, verified = _verify_rollback_revision(home, before_rev)
                     rolled_back = not rollback_errors and verified
                     if rolled_back:
