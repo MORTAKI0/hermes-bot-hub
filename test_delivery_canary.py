@@ -757,6 +757,46 @@ class DeliveryCanaryTests(Wave1Tests):
                 (result['canary_id'],)).fetchone()[0]
         self.assertNotIn('urlpass', error_row)
 
+    def test_error_redacts_destination_with_userinfo_and_query_tokens(self):
+        destination = (
+            'https://user:urlpass@example.com/hook?token=urltoken&api_key=urlkey')
+        error = f'failed POST {destination} Authorization: Bearer abc123 token=errtok'
+        self.policy(allowed_destinations=[destination])
+        with self.send_mock(return_value=dict(status='failed', error=error)) as send, self.no_live():
+            result = self.call(b.send_delivery_canary('alpha', destination, dry_run=False))
+        self.assertEqual(send.call_count, 1)
+        secrets = ('urlpass', 'urltoken', 'urlkey', 'abc123', 'errtok', 'user')
+        for secret in secrets:
+            self.assertNotIn(secret, json.dumps(result))
+            self.assertNotIn(secret, (b.BASE / 'audit.jsonl').read_text())
+        got = b.get_delivery_canary('alpha', result['canary_id'])
+        for blob in (json.dumps(got), got['attempts'][0]['error'], got['receipts'][0]['error']):
+            for secret in secrets:
+                self.assertNotIn(secret, blob)
+        with sqlite3.connect(b.BASE / dc.STORE_NAME) as db:
+            for table in ('canary_delivery_attempts', 'canary_delivery_receipts'):
+                stored = db.execute(
+                    f'SELECT error FROM {table} WHERE canary_id=?',
+                    (result['canary_id'],)).fetchone()[0]
+                for secret in secrets:
+                    self.assertNotIn(secret, stored)
+
+        # Stored/legacy error rows are redacted again on read.
+        raw_error = f'legacy failure {destination} Bearer rawerrsecret'
+        with sqlite3.connect(b.BASE / dc.STORE_NAME) as db:
+            db.execute(
+                'UPDATE canary_delivery_attempts SET error=? WHERE canary_id=?',
+                (raw_error, result['canary_id']))
+            db.execute(
+                'UPDATE canary_delivery_receipts SET error=? WHERE canary_id=?',
+                (raw_error, result['canary_id']))
+        reread = b.get_delivery_canary('alpha', result['canary_id'])
+        for blob in (
+                json.dumps(reread), reread['attempts'][0]['error'],
+                reread['receipts'][0]['error']):
+            for secret in secrets + ('rawerrsecret',):
+                self.assertNotIn(secret, blob)
+
     def test_webhook_destination_display_redaction(self):
         for destination, secret in (
             ('https://hooks.slack.com/services/T000/B000/slacktoken-secret', 'slacktoken-secret'),
@@ -923,6 +963,212 @@ class DeliveryCanaryTests(Wave1Tests):
                 dc.get_delivery_canary('alpha')
             send3.assert_not_called()
         b.BASE.unlink()
+
+    def test_store_permissions_sidecar_and_fchmod_fail_closed(self):
+        self.policy(allowed_destinations=['local'])
+        with self.send_mock(return_value=dict(status='failed', error='failed')) as send, self.no_live():
+            made = self.call(b.send_delivery_canary('alpha', 'local', dry_run=False))
+        self.assertEqual(send.call_count, 1)
+        canary_id = made['canary_id']
+        store = b.BASE / dc.STORE_NAME
+        original = store.read_bytes()
+
+        os.chmod(b.BASE, 0o755)
+        try:
+            with self.send_mock(side_effect=AssertionError('send called')) as send2, self.no_live():
+                with self.assertRaisesRegex(b.BridgeError, 'untrusted directory'):
+                    dc.get_delivery_canary('alpha')
+                with self.assertRaisesRegex(b.BridgeError, 'untrusted directory'):
+                    self.call(dc.send_delivery_canary('alpha', 'local', dry_run=False))
+                with self.assertRaisesRegex(b.BridgeError, 'untrusted directory'):
+                    self.call(dc.retry_delivery_canary('alpha', canary_id, dry_run=False))
+                send2.assert_not_called()
+        finally:
+            os.chmod(b.BASE, 0o700)
+
+        os.chmod(store, 0o640)
+        try:
+            with self.send_mock(side_effect=AssertionError('send called')) as send3, self.no_live():
+                with self.assertRaisesRegex(b.BridgeError, 'untrusted file'):
+                    dc.get_delivery_canary('alpha')
+                with self.assertRaisesRegex(b.BridgeError, 'untrusted file'):
+                    self.call(dc.send_delivery_canary('alpha', 'local', dry_run=False))
+                with self.assertRaisesRegex(b.BridgeError, 'untrusted file'):
+                    self.call(dc.retry_delivery_canary('alpha', canary_id, dry_run=False))
+                send3.assert_not_called()
+        finally:
+            os.chmod(store, 0o600)
+
+        store.unlink()
+        sidecar = Path(str(store) + '-wal')
+        sidecar.symlink_to(self.root / 'missing-wal')
+        try:
+            with self.send_mock(side_effect=AssertionError('send called')) as send4, self.no_live():
+                with self.assertRaisesRegex(b.BridgeError, 'untrusted file'):
+                    self.call(dc.send_delivery_canary('alpha', 'local', dry_run=False))
+                send4.assert_not_called()
+        finally:
+            sidecar.unlink()
+            store.write_bytes(original)
+            os.chmod(store, 0o600)
+
+        with mock.patch.object(dc.os, 'fchmod', side_effect=OSError('denied')):
+            with self.send_mock(side_effect=AssertionError('send called')) as send5, self.no_live():
+                with self.assertRaisesRegex(b.BridgeError, 'untrusted file'):
+                    self.call(dc.send_delivery_canary('alpha', 'local', dry_run=False))
+                send5.assert_not_called()
+        self.assertEqual(store.read_bytes(), original)
+
+    def test_retry_tampered_payload_bounded_and_redacted(self):
+        self.policy(allowed_destinations=['local'])
+        with self.send_mock(return_value=dict(status='failed', error='failed')) as send, self.no_live():
+            one = self.call(b.send_delivery_canary('alpha', 'local', message='one', dry_run=False))
+            two = self.call(b.send_delivery_canary('alpha', 'local', message='two', dry_run=False))
+        self.assertEqual(send.call_count, 2)
+        store = b.BASE / dc.STORE_NAME
+        tampered = 'tampered Bearer storetok sk-storesecret token=storetoken'
+        huge_error = 'Bearer ' + 'B' * 10000
+        with sqlite3.connect(store) as db:
+            db.execute(
+                'UPDATE canary_executions SET content=? WHERE canary_id=?',
+                (tampered, one['canary_id']))
+            db.execute(
+                'UPDATE canary_delivery_attempts SET error=? WHERE canary_id=?',
+                (huge_error, one['canary_id']))
+            db.execute(
+                'UPDATE canary_delivery_receipts SET error=? WHERE canary_id=?',
+                (huge_error, one['canary_id']))
+            db.execute(
+                'UPDATE canary_executions SET destination=?, content=? WHERE canary_id=?',
+                ('x' * 10000, 'y' * 10000, two['canary_id']))
+            db.execute(
+                'UPDATE canary_delivery_receipts SET destination=? WHERE canary_id=?',
+                ('x' * 10000, two['canary_id']))
+        got_one = b.get_delivery_canary('alpha', one['canary_id'])
+        self.assertLessEqual(len(got_one['attempts'][0]['error']), 300)
+        self.assertLessEqual(len(got_one['receipts'][0]['error']), 300)
+        self.assertNotIn('BBBBBBBB', json.dumps(got_one))
+        self.assertNotIn('storetok', json.dumps(got_one))
+
+        with self.send_mock(return_value=dict(status='delivered')) as send2, self.no_live():
+            retried = self.call(b.retry_delivery_canary(
+                'alpha', one['canary_id'], dry_run=False))
+            self.assertEqual(send2.call_count, 1)
+            sent_content = send2.call_args.args[2]
+            for secret in ('storetok', 'sk-storesecret', 'storetoken'):
+                self.assertNotIn(secret, sent_content)
+                self.assertNotIn(secret, json.dumps(retried))
+            self.assertIn('[REDACTED]', sent_content)
+        self.assertTrue(retried['delivery_verified'])
+
+        got_two = b.get_delivery_canary('alpha', two['canary_id'])
+        self.assertLessEqual(len(json.dumps(got_two)), 4000)
+        self.assertLessEqual(len(got_two['receipts'][0]['destination']), 200)
+        with self.send_mock(side_effect=AssertionError('send called')) as send3, self.no_live():
+            for dry_run in (True, False):
+                with self.assertRaisesRegex(b.BridgeError, 'Canary destination is unavailable'):
+                    self.call(dc.retry_delivery_canary(
+                        'alpha', two['canary_id'], dry_run=dry_run))
+            with sqlite3.connect(store) as db:
+                db.execute(
+                    'UPDATE canary_executions SET destination=? WHERE canary_id=?',
+                    ('local', two['canary_id']))
+                db.execute(
+                    'UPDATE canary_executions SET content=? WHERE canary_id=?',
+                    ('z' * 1001, two['canary_id']))
+            for dry_run in (True, False):
+                with self.assertRaisesRegex(b.BridgeError, 'Canary content is unavailable'):
+                    self.call(dc.retry_delivery_canary(
+                        'alpha', two['canary_id'], dry_run=dry_run))
+            send3.assert_not_called()
+
+    def test_event_history_bounded_and_reconciled_receipt_preserved(self):
+        with self.send_mock(return_value=dict(status='delivered')) as send, self.no_live():
+            made = self.call(b.send_delivery_canary('alpha', 'local', dry_run=False))
+        self.assertEqual(send.call_count, 1)
+        canary_id = made['canary_id']
+        with sqlite3.connect(b.BASE / dc.STORE_NAME) as db:
+            for index in range(dc.MAX_EVENTS + 5):
+                db.execute(
+                    'INSERT INTO canary_delivery_attempts '
+                    '(attempt_id, canary_id, bot, kind, status, error, created_at, finished_at) '
+                    'VALUES (?,?,?,?,?,?,?,?)',
+                    (f'extra-attempt-{index}', canary_id, 'alpha', 'retry', 'failed', '',
+                     '2026-01-01T00:00:00Z', ''))
+                db.execute(
+                    'INSERT INTO canary_delivery_receipts '
+                    '(receipt_id, canary_id, attempt_id, bot, destination, status, error, '
+                    'reconciled, created_at, finished_at) VALUES (?,?,?,?,?,?,?,?,?,?)',
+                    (f'extra-receipt-{index}', canary_id, f'extra-attempt-{index}', 'alpha',
+                     'local', 'failed', '', 0, '2026-01-01T00:00:00Z', ''))
+        got = b.get_delivery_canary('alpha', canary_id)
+        self.assertLessEqual(len(got['attempts']), dc.MAX_EVENTS)
+        self.assertLessEqual(len(got['receipts']), dc.MAX_EVENTS)
+        self.assertTrue(got['delivery_verified'])
+        self.assertEqual(got['reconciled_receipt_count'], 1)
+        self.assertIsNotNone(got['reconciled_receipt'])
+        with self.send_mock(side_effect=AssertionError('send called')) as send2, self.no_live():
+            blocked = self.call(dc.retry_delivery_canary('alpha', canary_id, dry_run=False))
+            self.assertEqual(blocked['code'], 'already_delivered')
+            send2.assert_not_called()
+
+    def test_concurrent_retry_and_idempotency_send_once(self):
+        with self.send_mock(return_value=dict(status='failed', error='failed')) as send, self.no_live():
+            made = self.call(b.send_delivery_canary('alpha', 'local', dry_run=False))
+        self.assertEqual(send.call_count, 1)
+        calls = []
+
+        async def slow_deliver(home, job, content, attempt_id):
+            calls.append((job, content, attempt_id))
+            await asyncio.sleep(0.05)
+            return dict(status='delivered')
+
+        async def retry_both():
+            return await asyncio.gather(
+                b.retry_delivery_canary('alpha', made['canary_id'], dry_run=False),
+                b.retry_delivery_canary('alpha', made['canary_id'], dry_run=False),
+            )
+        with mock.patch.object(wave3, '_deliver_saved_output', new=slow_deliver), self.no_live():
+            results = self.call(retry_both())
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(
+            sorted([bool(r.get('applied')) for r in results]), [False, True])
+        self.assertIn(
+            'delivery_in_flight', [r.get('code') for r in results])
+        with sqlite3.connect(b.BASE / dc.STORE_NAME) as db:
+            self.assertEqual(db.execute(
+                'SELECT COUNT(*) FROM canary_delivery_receipts WHERE canary_id=?',
+                (made['canary_id'],)).fetchone()[0], 2)
+            self.assertEqual(db.execute(
+                "SELECT COUNT(*) FROM canary_delivery_receipts "
+                "WHERE canary_id=? AND status='delivered' AND reconciled=1",
+                (made['canary_id'],)).fetchone()[0], 1)
+
+        send_calls = []
+
+        async def slow_send(home, job, content, attempt_id):
+            send_calls.append((job, content, attempt_id))
+            await asyncio.sleep(0.05)
+            return dict(status='delivered')
+
+        async def send_both():
+            return await asyncio.gather(
+                b.send_delivery_canary(
+                    'alpha', 'local', message='same', request_id='concurrent-req',
+                    dry_run=False),
+                b.send_delivery_canary(
+                    'alpha', 'local', message='same', request_id='concurrent-req',
+                    dry_run=False),
+            )
+        with mock.patch.object(wave3, '_deliver_saved_output', new=slow_send), self.no_live():
+            sent = self.call(send_both())
+        self.assertEqual(len(send_calls), 1)
+        self.assertEqual(sent[0]['canary_id'], sent[1]['canary_id'])
+        self.assertEqual(sorted([bool(r.get('replayed')) for r in sent]), [False, True])
+        with sqlite3.connect(b.BASE / dc.STORE_NAME) as db:
+            self.assertEqual(db.execute(
+                'SELECT COUNT(*) FROM canary_executions WHERE bot=? AND request_id=?',
+                ('alpha', 'concurrent-req')).fetchone()[0], 1)
 
     # ------------------------------------------------------------------
     # 6. Read-only invariants, bounded list and MCP catalog

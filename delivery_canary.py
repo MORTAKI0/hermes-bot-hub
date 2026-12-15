@@ -27,6 +27,8 @@ MAX_DESTINATION_DISPLAY = 200
 MAX_REQUEST_ID = 255
 MAX_CANARY_ID = 255
 MAX_LIST = 50
+MAX_EVENTS = 200
+MAX_ERROR_STORE_CHARS = 4096
 CANARY_ID_RE = re.compile(r'[A-Za-z0-9][A-Za-z0-9._:-]{0,254}\Z')
 
 SCHEMA = '''
@@ -77,29 +79,39 @@ CREATE INDEX IF NOT EXISTS canary_receipts_canary
 '''
 
 
-def _safe_text(value, limit):
+def _bounded_text(value, cap):
     if value is None:
         return ''
     try:
-        text = value if isinstance(value, str) else str(value)
+        if isinstance(value, str):
+            return value[:cap]
+        if isinstance(value, (bytes, bytearray, memoryview)):
+            raw = value[:cap]
+            if not isinstance(raw, bytes):
+                raw = bytes(raw)
+            return raw.decode('utf-8', 'replace')
+        if isinstance(value, bool):
+            return 'true' if value else 'false'
+        if isinstance(value, (int, float)):
+            return str(value)[:cap]
+    except Exception:
+        return ''
+    return ''
+
+
+def _safe_text(value, limit):
+    try:
         cap = max(limit * 4, 1024)
-        if len(text) > cap:
-            text = text[:cap]
+        text = _bounded_text(value, cap)
         return w.redact(text).strip()[:limit]
     except Exception:
         return ''
 
 
-def _safe_url(value):
-    if not isinstance(value, str):
-        return ''
-    text = value.strip()
-    cap = max(MAX_DESTINATION_DISPLAY * 4, 1024)
-    if len(text) > cap:
-        text = text[:cap]
-    text = re.sub(r'(?i)([a-z][a-z0-9+.-]*://)[^/@\s]+@', r'\1[REDACTED]@', text)
+def _redact_url_text(text):
+    text = re.sub(r'(?i)([a-z][a-z0-9+.-]*://)[^/\s]*@', r'\1[REDACTED]@', text)
     text = re.sub(
-        r'(?i)([?&](?:api[_-]?key|key|token|secret|password|access[_-]?token|auth[_-]?token|sig|signature)=)[^&\s]+',
+        r'(?i)([?&#][^=&#\s]*(?:key|token|secret|password|passwd|sig|signature|auth)[^=&#\s]*=)[^&#\s]+',
         r'\1[REDACTED]', text)
     text = re.sub(
         r'(?i)(https?://[^/\s]*hooks\.slack\.com/services/)[^\s]+', r'\1[REDACTED]', text)
@@ -109,15 +121,21 @@ def _safe_url(value):
     return text
 
 
+def _safe_url(value):
+    if not isinstance(value, str):
+        return ''
+    cap = max(MAX_DESTINATION_DISPLAY * 4, 1024)
+    text = value[:cap].strip()
+    return _redact_url_text(text)
+
+
 def _display_destination(value):
     if not isinstance(value, str):
         return ''
-    text = value.strip()
+    cap = max(MAX_DESTINATION_DISPLAY * 4, 1024)
+    text = value[:cap].strip()
     if not text:
         return ''
-    cap = max(MAX_DESTINATION_DISPLAY * 4, 1024)
-    if len(text) > cap:
-        text = text[:cap]
     safe = _safe_text(_safe_url(text), MAX_DESTINATION_DISPLAY)
     if not safe:
         return ''
@@ -135,11 +153,24 @@ def _display_destination(value):
 
 
 def _redact_error(error, destination=''):
-    text = v.short(error)
-    if destination and isinstance(destination, str) and destination in text:
-        text = text.replace(destination, _display_destination(destination))
-        text = v.short(text)
-    return text[:300]
+    cap = MAX_ERROR_STORE_CHARS
+    try:
+        text = _bounded_text(error, cap)
+    except Exception:
+        text = ''
+    if destination and isinstance(destination, str):
+        try:
+            dest = destination[:cap]
+            if dest and dest in text:
+                text = text.replace(dest, _display_destination(dest))
+        except Exception:
+            pass
+    try:
+        text = _redact_url_text(text)
+        text = w.redact(text)
+    except Exception:
+        text = _redact_url_text(text)
+    return text.strip()[:300]
 
 
 def _status(value):
@@ -170,7 +201,7 @@ def _trusted_base(create=False):
     if (stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode)
             or info.st_uid != os.getuid()):
         raise b.BridgeError('Refusing private delivery canary directory: untrusted directory')
-    if stat.S_IMODE(info.st_mode) & 0o022:
+    if stat.S_IMODE(info.st_mode) & 0o077:
         raise b.BridgeError('Refusing private delivery canary directory: untrusted directory')
     return base
 
@@ -185,7 +216,8 @@ def _check_sidecars(path):
         except OSError:
             raise b.BridgeError('Refusing delivery canary store: untrusted file') from None
         if (stat.S_ISLNK(side_info.st_mode) or not stat.S_ISREG(side_info.st_mode)
-                or side_info.st_uid != os.getuid() or side_info.st_nlink != 1):
+                or side_info.st_uid != os.getuid() or side_info.st_nlink != 1
+                or stat.S_IMODE(side_info.st_mode) & 0o077):
             raise b.BridgeError('Refusing delivery canary store: untrusted file')
 
 
@@ -194,13 +226,21 @@ def _trusted_store_path(base, create=False):
     try:
         info = path.lstat()
     except FileNotFoundError:
-        if create:
-            return path, None
+        for suffix in ('-wal', '-shm', '-journal'):
+            try:
+                os.lstat(str(path) + suffix)
+            except FileNotFoundError:
+                continue
+            except OSError:
+                raise b.BridgeError(
+                    'Refusing delivery canary store: untrusted file') from None
+            raise b.BridgeError('Refusing delivery canary store: untrusted file')
         return path, None
     except OSError:
         raise b.BridgeError('Cannot inspect delivery canary store') from None
     if (stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode)
-            or info.st_uid != os.getuid() or info.st_nlink != 1):
+            or info.st_uid != os.getuid() or info.st_nlink != 1
+            or stat.S_IMODE(info.st_mode) & 0o077):
         raise b.BridgeError('Refusing delivery canary store: untrusted file')
     _check_sidecars(path)
     return path, info
@@ -222,7 +262,10 @@ def _write_db():
         try:
             os.fchmod(fd, 0o600)
         except OSError:
-            pass
+            raise b.BridgeError('Refusing delivery canary store: untrusted file') from None
+        info = os.fstat(fd)
+        if stat.S_IMODE(info.st_mode) & 0o077:
+            raise b.BridgeError('Refusing delivery canary store: untrusted file')
     finally:
         os.close(fd)
     try:
@@ -256,6 +299,11 @@ def _write_db():
         db.close()
 
 
+def _col(name, cap, alias=None):
+    alias = alias or name
+    return f'substr({name},1,{cap}) AS {alias}'
+
+
 def _read_canaries_raw(bot, canary_id='', request_id='', limit=MAX_LIST):
     base = _trusted_base(False)
     if base is None:
@@ -265,14 +313,35 @@ def _read_canaries_raw(bot, canary_id='', request_id='', limit=MAX_LIST):
         return []
     try:
         with b._read_sqlite(path, allow_closed_wal=True) as db:
-            cols = {str(row[1]) for row in db.execute('PRAGMA table_info(canary_executions)').fetchall()}
-            required = {
-                'canary_id', 'bot', 'request_id', 'destination', 'content',
-                'execution_status', 'created_at', 'updated_at', 'payload_digest',
+            required_schema = {
+                'canary_executions': {
+                    'canary_id', 'bot', 'request_id', 'destination', 'content',
+                    'execution_status', 'created_at', 'updated_at', 'payload_digest',
+                },
+                'canary_delivery_attempts': {
+                    'attempt_id', 'canary_id', 'bot', 'kind', 'status', 'error',
+                    'created_at', 'finished_at',
+                },
+                'canary_delivery_receipts': {
+                    'receipt_id', 'canary_id', 'attempt_id', 'bot', 'destination',
+                    'status', 'error', 'reconciled', 'created_at', 'finished_at',
+                },
             }
-            if not required <= cols:
-                raise b.BridgeError('Delivery canary store schema is unavailable')
-            sql = 'SELECT * FROM canary_executions WHERE bot=?'
+            for table, required in required_schema.items():
+                cols = {
+                    str(row[1]) for row in
+                    db.execute(f'PRAGMA table_info({table})').fetchall()
+                }
+                if not required <= cols:
+                    raise b.BridgeError('Delivery canary store schema is unavailable')
+            exec_fields = ', '.join((
+                _col('canary_id', 256), _col('bot', 65), _col('request_id', 256),
+                _col('destination', MAX_DESTINATION_CHARS + 1),
+                _col('content', MAX_MESSAGE_CHARS + 1),
+                _col('execution_status', 65), _col('created_at', 65),
+                _col('updated_at', 65), _col('payload_digest', 129),
+            ))
+            sql = f'SELECT {exec_fields} FROM canary_executions WHERE bot=?'
             params = [bot]
             if canary_id:
                 sql += ' AND canary_id=?'
@@ -281,43 +350,93 @@ def _read_canaries_raw(bot, canary_id='', request_id='', limit=MAX_LIST):
                 sql += ' AND request_id=?'
                 params.append(request_id)
             sql += ' ORDER BY created_at DESC, rowid DESC LIMIT ?'
-            params.append(1 if (canary_id or request_id) else limit)
+            params.append(
+                1 if (canary_id or request_id) else max(1, min(int(limit), MAX_LIST)))
             executions = [dict(r) for r in db.execute(sql, params).fetchall()]
+            attempt_fields = ', '.join((
+                _col('attempt_id', 256), _col('canary_id', 256), _col('bot', 65),
+                _col('kind', 33), _col('status', 65),
+                _col('error', MAX_ERROR_STORE_CHARS), _col('created_at', 65),
+                _col('finished_at', 65),
+            ))
+            receipt_fields = ', '.join((
+                _col('receipt_id', 256), _col('canary_id', 256),
+                _col('attempt_id', 256), _col('bot', 65),
+                _col('destination', MAX_DESTINATION_CHARS + 1),
+                _col('status', 65), _col('error', MAX_ERROR_STORE_CHARS),
+                'substr(CAST(reconciled AS TEXT),1,16) AS reconciled',
+                _col('created_at', 65), _col('finished_at', 65),
+            ))
             rows = []
             for execution in executions:
-                attempts = [dict(r) for r in db.execute(
-                    'SELECT attempt_id, canary_id, bot, kind, status, error, created_at, finished_at '
-                    'FROM canary_delivery_attempts WHERE canary_id=? AND bot=? ORDER BY rowid',
-                    (execution['canary_id'], bot),
-                ).fetchall()]
-                receipts = [dict(r) for r in db.execute(
-                    'SELECT receipt_id, canary_id, attempt_id, bot, destination, status, error, '
-                    'reconciled, created_at, finished_at FROM canary_delivery_receipts '
-                    'WHERE canary_id=? AND bot=? ORDER BY rowid',
-                    (execution['canary_id'], bot),
-                ).fetchall()]
+                attempt_rows = db.execute(
+                    f'SELECT rowid AS _rowid, {attempt_fields} '
+                    'FROM canary_delivery_attempts WHERE canary_id=? AND bot=? '
+                    'ORDER BY rowid DESC LIMIT ?',
+                    (execution['canary_id'], bot, MAX_EVENTS),
+                ).fetchall()
+                attempts = []
+                for row in reversed(attempt_rows):
+                    item = dict(row)
+                    item.pop('_rowid', None)
+                    attempts.append(item)
+                receipt_rows = db.execute(
+                    f'SELECT rowid AS _rowid, {receipt_fields} '
+                    'FROM canary_delivery_receipts WHERE canary_id=? AND bot=? '
+                    'ORDER BY rowid DESC LIMIT ?',
+                    (execution['canary_id'], bot, max(1, MAX_EVENTS - 2)),
+                ).fetchall()
+                by_rowid = {row['_rowid']: dict(row) for row in receipt_rows}
+                has_delivered = any(
+                    item.get('status') == 'delivered' for item in by_rowid.values())
+                has_reconciled = any(
+                    item.get('status') == 'delivered'
+                    and _reconciled(item.get('reconciled'))
+                    for item in by_rowid.values())
+                extra_queries = []
+                if not has_reconciled:
+                    extra_queries.append(
+                        f'SELECT rowid AS _rowid, {receipt_fields} '
+                        'FROM canary_delivery_receipts WHERE canary_id=? AND bot=? '
+                        'AND status=? AND reconciled=1 ORDER BY rowid DESC LIMIT 1')
+                if not has_delivered:
+                    extra_queries.append(
+                        f'SELECT rowid AS _rowid, {receipt_fields} '
+                        'FROM canary_delivery_receipts WHERE canary_id=? AND bot=? '
+                        'AND status=? ORDER BY rowid DESC LIMIT 1')
+                for query in extra_queries:
+                    status = 'delivered'
+                    extra = db.execute(
+                        query, (execution['canary_id'], bot, status)).fetchone()
+                    if extra is not None:
+                        by_rowid[extra['_rowid']] = dict(extra)
+                receipts = []
+                for key in sorted(by_rowid):
+                    item = by_rowid[key]
+                    item.pop('_rowid', None)
+                    receipts.append(item)
                 rows.append((execution, attempts, receipts))
             return rows
     except b.BridgeError:
         raise
-    except (sqlite3.Error, OSError, ValueError, TypeError):
+    except (sqlite3.Error, OSError, ValueError, TypeError, OverflowError):
         raise b.BridgeError('Delivery canary store is unavailable or has an unsupported schema') from None
 
 
-def _attempt_view(attempt):
+def _attempt_view(attempt, destination=''):
     return dict(
         attempt_id=_safe_text(attempt.get('attempt_id'), 255),
         canary_id=_safe_text(attempt.get('canary_id'), 255),
         bot=_safe_text(attempt.get('bot'), 64),
         kind=_safe_text(attempt.get('kind'), 32),
         status=_status(attempt.get('status')),
-        error=_redact_error(attempt.get('error')),
+        error=_redact_error(attempt.get('error'), destination),
         created_at=_safe_text(attempt.get('created_at'), 64),
         finished_at=_safe_text(attempt.get('finished_at'), 64),
     )
 
 
-def _receipt_view(receipt):
+def _receipt_view(receipt, destination=''):
     return dict(
         receipt_id=_safe_text(receipt.get('receipt_id'), 255),
         canary_id=_safe_text(receipt.get('canary_id'), 255),
@@ -325,7 +444,7 @@ def _receipt_view(receipt):
         bot=_safe_text(receipt.get('bot'), 64),
         destination=_display_destination(receipt.get('destination')),
         status=_status(receipt.get('status')),
-        error=_redact_error(receipt.get('error')),
+        error=_redact_error(receipt.get('error'), destination or receipt.get('destination')),
         reconciled=_reconciled(receipt.get('reconciled')),
         created_at=_safe_text(receipt.get('created_at'), 64),
         finished_at=_safe_text(receipt.get('finished_at'), 64),
@@ -343,8 +462,11 @@ def _execution_view(execution):
 
 def _canary_view(execution, attempts, receipts):
     execution_status = _safe_text(execution.get('execution_status'), 64) or 'unknown'
-    attempt_views = [_attempt_view(a) for a in attempts]
-    receipt_views = [_receipt_view(r) for r in receipts]
+    destination = execution.get('destination')
+    attempt_views = [_attempt_view(a, destination) for a in attempts]
+    receipt_views = [
+        _receipt_view(r, r.get('destination') or destination) for r in receipts
+    ]
     reconciled_delivered = [
         r for r in receipt_views if r['status'] == 'delivered' and r['reconciled']
     ]
@@ -438,11 +560,16 @@ def _send_view(bot, execution, attempts, receipts, *, applied, replayed, audit=N
     return result
 
 
+def _destination_has_controls(destination):
+    return any(ord(c) < 32 or ord(c) == 127 for c in destination)
+
+
 def _validate_bot_and_destination(bot, destination):
     name, home = b._profile_home(bot)
     if not isinstance(destination, str):
         raise b.BridgeError('destination must be a nonempty string')
-    if not destination.strip() or len(destination) > MAX_DESTINATION_CHARS:
+    if (not destination.strip() or len(destination) > MAX_DESTINATION_CHARS
+            or _destination_has_controls(destination)):
         raise b.BridgeError(
             f'destination must be a nonempty string up to {MAX_DESTINATION_CHARS} characters')
     wave3.destination_allowed(name, destination)
@@ -486,6 +613,20 @@ def _prepare_content(message):
     return content[:MAX_MESSAGE_CHARS]
 
 
+def _stored_payload(destination, content):
+    if (not isinstance(destination, str) or not destination.strip()
+            or len(destination) > MAX_DESTINATION_CHARS
+            or _destination_has_controls(destination)):
+        raise b.BridgeError('Canary destination is unavailable')
+    if (not isinstance(content, str) or not content.strip()
+            or len(content) > MAX_MESSAGE_CHARS):
+        raise b.BridgeError('Canary content is unavailable')
+    prepared = w.redact(content).strip()[:MAX_MESSAGE_CHARS]
+    if not prepared:
+        raise b.BridgeError('Canary content is unavailable')
+    return destination, prepared
+
+
 def _digest(destination, content):
     raw = json.dumps(
         {'destination': destination, 'content': content},
@@ -497,7 +638,7 @@ def _digest(destination, content):
 def _refusal(bot, canary_id, code, error, *, hint='', applied=False, rows=None):
     result = dict(
         bot=bot,
-        canary_id=canary_id,
+        canary_id=_safe_text(canary_id, MAX_CANARY_ID),
         code=code,
         error=error,
         applied=applied,
@@ -540,7 +681,8 @@ async def send_delivery_canary(bot: str, destination: str, message: str = '', re
             execution, attempts, receipts = existing[0]
             if execution.get('payload_digest') != digest:
                 return dict(
-                    bot=name, request_id=request_id, status='conflict',
+                    bot=name, request_id=_safe_text(request_id, MAX_REQUEST_ID),
+                    status='conflict',
                     code='idempotency_key_conflict', http_status=409,
                     error='request_id already used with a different payload',
                     applied=False, replayed=False, will_rerun_task=False,
@@ -556,7 +698,7 @@ async def send_delivery_canary(bot: str, destination: str, message: str = '', re
         return dict(
             bot=name,
             canary_id=canary_id,
-            request_id=request_id,
+            request_id=_safe_text(request_id, MAX_REQUEST_ID),
             destination=displayed,
             content_length=len(content),
             would_send=True,
@@ -626,7 +768,8 @@ async def send_delivery_canary(bot: str, destination: str, message: str = '', re
             db.rollback()
     if conflict:
         return dict(
-            bot=name, request_id=request_id, status='conflict',
+            bot=name, request_id=_safe_text(request_id, MAX_REQUEST_ID),
+            status='conflict',
             code='idempotency_key_conflict', http_status=409,
             error='request_id already used with a different payload',
             applied=False, replayed=False, will_rerun_task=False,
@@ -701,13 +844,9 @@ async def retry_delivery_canary(bot: str, canary_id: str, dry_run: bool = True) 
     if not rows:
         return _refusal(name, canary_id, 'canary_not_found', 'Canary not found')
     execution, attempts, receipts = rows[0]
-    destination = execution.get('destination')
-    if not isinstance(destination, str) or not destination.strip():
-        raise b.BridgeError('Canary destination is unavailable')
+    destination, content = _stored_payload(
+        execution.get('destination'), execution.get('content'))
     wave3.destination_allowed(name, destination)
-    content = execution.get('content')
-    if not isinstance(content, str) or not content:
-        raise b.BridgeError('Canary content is unavailable')
 
     view = _canary_view(execution, attempts, receipts)
     if view['reconciled_receipt_count'] >= 1 or any(
@@ -772,16 +911,22 @@ async def retry_delivery_canary(bot: str, canary_id: str, dry_run: bool = True) 
     receipt_id = 'receipt-' + uuid.uuid4().hex
     stamp = w.now()
     refusal = None
+    locked_destination, locked_content = destination, content
     with _write_db() as db:
         db.execute('BEGIN IMMEDIATE')
         current = db.execute(
-            'SELECT canary_id, destination, content, execution_status FROM canary_executions '
-            'WHERE bot=? AND canary_id=? LIMIT 1', (name, canary_id),
+            'SELECT substr(destination,1,?) AS destination, '
+            'substr(content,1,?) AS content FROM canary_executions '
+            'WHERE bot=? AND canary_id=? LIMIT 1',
+            (MAX_DESTINATION_CHARS + 1, MAX_MESSAGE_CHARS + 1, name, canary_id),
         ).fetchone()
         if current is None:
             refusal = 'canary_not_found'
             db.rollback()
         else:
+            locked_destination, locked_content = _stored_payload(
+                current['destination'], current['content'])
+            wave3.destination_allowed(name, locked_destination)
             delivered_receipt = db.execute(
                 "SELECT receipt_id FROM canary_delivery_receipts "
                 "WHERE bot=? AND canary_id=? AND status='delivered' AND reconciled=1 LIMIT 1",
@@ -793,12 +938,14 @@ async def retry_delivery_canary(bot: str, canary_id: str, dry_run: bool = True) 
                 (name, canary_id),
             ).fetchone()
             last_attempt = db.execute(
-                'SELECT status FROM canary_delivery_attempts WHERE bot=? AND canary_id=? '
-                'ORDER BY rowid DESC LIMIT 1', (name, canary_id),
+                'SELECT substr(status,1,65) AS status FROM canary_delivery_attempts '
+                'WHERE bot=? AND canary_id=? ORDER BY rowid DESC LIMIT 1',
+                (name, canary_id),
             ).fetchone()
             last_receipt = db.execute(
-                'SELECT status FROM canary_delivery_receipts WHERE bot=? AND canary_id=? '
-                'ORDER BY rowid DESC LIMIT 1', (name, canary_id),
+                'SELECT substr(status,1,65) AS status FROM canary_delivery_receipts '
+                'WHERE bot=? AND canary_id=? ORDER BY rowid DESC LIMIT 1',
+                (name, canary_id),
             ).fetchone()
             current_status = _status(last_attempt[0]) if last_attempt else 'unknown'
             current_receipt_status = _status(last_receipt[0]) if last_receipt else current_status
@@ -820,7 +967,7 @@ async def retry_delivery_canary(bot: str, canary_id: str, dry_run: bool = True) 
                     'INSERT INTO canary_delivery_receipts '
                     '(receipt_id, canary_id, attempt_id, bot, destination, status, error, '
                     'reconciled, created_at, finished_at) VALUES (?,?,?,?,?,?,?,?,?,?)',
-                    (receipt_id, canary_id, attempt_id, name, current['destination'], 'pending',
+                    (receipt_id, canary_id, attempt_id, name, locked_destination, 'pending',
                      '', 0, stamp, ''),
                 )
                 db.execute(
@@ -842,6 +989,7 @@ async def retry_delivery_canary(bot: str, canary_id: str, dry_run: bool = True) 
             hint='Reconcile the prior delivery attempt first', rows=latest_rows,
         )
 
+    destination, content = locked_destination, locked_content
     job_payload = dict(id=canary_id, deliver=destination, execution_id=attempt_id)
     try:
         sent = await wave3._deliver_saved_output(home, job_payload, content, attempt_id)
@@ -931,7 +1079,7 @@ def get_delivery_canary(bot: str, canary_id: str = '') -> dict:
     if canary_id:
         if not rows:
             return dict(
-                bot=name, canary_id=canary_id, found=False,
+                bot=name, canary_id=_safe_text(canary_id, MAX_CANARY_ID), found=False,
                 code='canary_not_found', error='Canary not found',
             )
         view = _canary_view(*rows[0])
