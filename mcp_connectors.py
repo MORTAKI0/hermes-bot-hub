@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import fnmatch
+import ipaddress
 import json
 import math
 import os
@@ -10,6 +11,7 @@ import select
 import signal
 import subprocess
 import time
+from urllib.parse import urlsplit
 
 import httpx
 
@@ -29,10 +31,13 @@ REFERENCE_RE = re.compile(
 LEFTOVER_REF_RE = re.compile(r'\$\{[^}]*\}|\$env:[A-Za-z_][A-Za-z0-9_]*')
 STRICT_REF_TOKEN = (
     r'(?:\$\{env:[A-Z][A-Z0-9_]{0,63}\}|\$\{[A-Z][A-Z0-9_]{0,63}\}|\$env:[A-Z][A-Z0-9_]{0,63})')
-SINGLE_REF_RE = re.compile(rf'^({STRICT_REF_TOKEN})$')
+SINGLE_REF_RE = re.compile(rf'^({STRICT_REF_TOKEN})\Z')
 HEADER_REF_VALUE_RE = re.compile(
     rf'^(?:(?:[A-Za-z][A-Za-z0-9._-]{{0,31}})[ \t]+)?'
-    rf'{STRICT_REF_TOKEN}(?:(?:[ \t]+|:[ \t]*){STRICT_REF_TOKEN})*$')
+    rf'{STRICT_REF_TOKEN}(?:(?:[ \t]+|:[ \t]*){STRICT_REF_TOKEN})*\Z')
+ARG_FLAG_RE = re.compile(r'--?[A-Za-z0-9][A-Za-z0-9._-]*\Z')
+ARG_FLAG_ASSIGN_RE = re.compile(r'(--?[A-Za-z0-9][A-Za-z0-9._-]*)=(.*)\Z', re.S)
+ARG_SCHEME_PREFIX_RE = re.compile(r'(?i)(?:bearer|basic|token)\s*\Z')
 
 MAX_ARGS = 100
 MAX_ARG_LEN = 1000
@@ -55,6 +60,15 @@ MAX_LISTED_NAMES = 200
 BASE_ENV_KEYS = ('PATH', 'HOME', 'USER', 'LANG', 'LC_ALL', 'TERM', 'SHELL', 'TMPDIR')
 SAFE_LITERAL_RE = re.compile(r'[A-Za-z0-9._/:-]{1,256}\Z')
 SECRET_ENV_RE = re.compile(r'(?i)(key|token|secret|password|auth|credential)')
+FORBIDDEN_HEADER_NAMES = frozenset({
+    'host', 'content-length', 'transfer-encoding', 'connection', 'keep-alive',
+    'proxy-authenticate', 'proxy-authorization', 'te', 'trailer', 'upgrade',
+    'expect',
+})
+BLOCKED_HOSTNAMES = frozenset({
+    'localhost', 'localhost.localdomain', 'metadata', 'metadata.google.internal',
+    'instance-data', 'instance-data.ec2.internal',
+})
 
 
 def _has_control(value):
@@ -77,17 +91,29 @@ def _validate_edit_inputs(expected_revision, dry_run):
 
 def _reference_names(value):
     names = set()
-    if isinstance(value, str):
-        for match in REFERENCE_RE.finditer(value):
-            name = match.group(1) or match.group(2) or match.group(3)
-            if name:
-                names.add(name)
-    elif isinstance(value, dict):
-        for item in value.values():
-            names.update(_reference_names(item))
-    elif isinstance(value, list):
-        for item in value:
-            names.update(_reference_names(item))
+    budget = [500]
+
+    def walk(item, depth):
+        if depth > 16 or budget[0] <= 0 or len(names) >= MAX_LISTED_NAMES:
+            return
+        budget[0] -= 1
+        if isinstance(item, str):
+            for match in REFERENCE_RE.finditer(item):
+                name = match.group(1) or match.group(2) or match.group(3)
+                if name:
+                    names.add(name)
+        elif isinstance(item, dict):
+            for child in item.values():
+                walk(child, depth + 1)
+                if budget[0] <= 0 or len(names) >= MAX_LISTED_NAMES:
+                    return
+        elif isinstance(item, list):
+            for child in item:
+                walk(child, depth + 1)
+                if budget[0] <= 0 or len(names) >= MAX_LISTED_NAMES:
+                    return
+
+    walk(value, 0)
     return names
 
 
@@ -174,6 +200,8 @@ def _validate_header_refs(header_refs, transport):
             raise b.BridgeError('Invalid HTTP header name in header_refs')
         if key.lower() in seen:
             raise b.BridgeError('Duplicate HTTP header name in header_refs')
+        if key.lower() in FORBIDDEN_HEADER_NAMES:
+            raise b.BridgeError('Unsupported HTTP header name in header_refs')
         seen.add(key.lower())
         if (not isinstance(value, str) or not value or len(value) > MAX_HEADER_VALUE_LEN
                 or _has_control(value) or value != value.strip()):
@@ -208,6 +236,28 @@ def _validate_transport(transport, command, url):
     return chosen
 
 
+def _unsafe_url_host(hostname):
+    host = hostname.rstrip('.').lower()
+    if not host or '%' in host:
+        return True
+    if host in BLOCKED_HOSTNAMES:
+        return True
+    if host.endswith(('.localhost', '.local', '.internal', '.localdomain')):
+        return True
+    try:
+        address = ipaddress.ip_address(host)
+    except ValueError:
+        labels = host.split('.')
+        if labels and all(re.fullmatch(r'(?:0x[0-9a-f]+|[0-9]+)', label) for label in labels):
+            return True
+        return False
+    if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped:
+        address = address.ipv4_mapped
+    return not address.is_global or bool(
+        address.is_private or address.is_loopback or address.is_link_local
+        or address.is_multicast or address.is_reserved or address.is_unspecified)
+
+
 def _validate_url(url):
     if not isinstance(url, str) or not url or len(url) > MAX_URL_LEN:
         raise b.BridgeError('Invalid MCP URL')
@@ -218,8 +268,13 @@ def _validate_url(url):
         raise b.BridgeError('Invalid MCP URL: use http(s) without credentials, query, or fragment')
     try:
         url.encode('utf-8')
-    except UnicodeEncodeError:
+        parsed = urlsplit(url)
+        hostname = parsed.hostname
+        port = parsed.port
+    except (UnicodeEncodeError, ValueError):
         raise b.BridgeError('Invalid MCP URL') from None
+    if not hostname or (port is not None and not 1 <= port <= 65535) or _unsafe_url_host(hostname):
+        raise b.BridgeError('Invalid MCP URL: host is not allowed')
     return url
 
 
@@ -237,7 +292,23 @@ def _validate_command(command):
     return command
 
 
-def _validate_args(args):
+def _looks_like_secret_arg(value):
+    if ARG_FLAG_RE.fullmatch(value):
+        return False
+    match = ARG_FLAG_ASSIGN_RE.fullmatch(value)
+    if match:
+        rhs = match.group(2)
+        remainder = REFERENCE_RE.sub('', rhs)
+        if not remainder:
+            return False
+        return _looks_like_secret(value)
+    remainder = REFERENCE_RE.sub('', value)
+    if not remainder or ARG_SCHEME_PREFIX_RE.fullmatch(remainder):
+        return False
+    return _looks_like_secret(remainder)
+
+
+def _validate_args(args, *, reject_raw_secrets=True):
     if args is None:
         return []
     if not isinstance(args, list) or len(args) > MAX_ARGS:
@@ -250,6 +321,8 @@ def _validate_args(args):
             value.encode('utf-8')
         except UnicodeEncodeError:
             raise b.BridgeError('Invalid stdio argument') from None
+        if reject_raw_secrets and _looks_like_secret_arg(value):
+            raise b.BridgeError('Raw secret values are not allowed in args; use ${VAR} references')
         out.append(value)
     return out
 
@@ -267,7 +340,7 @@ def _validate_patterns(values, field):
     out = []
     seen = set()
     for pattern in values:
-        if not isinstance(pattern, str) or not pattern:
+        if not isinstance(pattern, str) or not pattern or len(pattern) > MAX_PATTERN_LEN:
             raise b.BridgeError(f'Invalid tool pattern in {field}')
         universal = _is_universal_pattern(pattern)
         if not PATTERN_RE.fullmatch(pattern) and not universal:
@@ -283,8 +356,8 @@ def _validate_patterns(values, field):
 def _validate_platforms(platforms):
     if platforms is None:
         return None
-    if not isinstance(platforms, list):
-        raise b.BridgeError('platforms must be a list')
+    if not isinstance(platforms, list) or len(platforms) > MAX_PATTERNS:
+        raise b.BridgeError('platforms must be a list with at most 200 entries')
     out = []
     for platform in platforms:
         if not isinstance(platform, str) or platform not in wave6.TOOLSET_PLATFORMS:
@@ -305,9 +378,15 @@ def _safe_name(value, limit=64):
 def _bounded_names(mapping, limit=MAX_LISTED_NAMES):
     if not isinstance(mapping, dict):
         return []
-    names = sorted({_safe_name(key, 64) for key in mapping if isinstance(key, str) and key})
-    names = [name for name in names if name]
-    return names[:limit]
+    names = set()
+    for index, key in enumerate(mapping):
+        if index >= limit * 20:
+            break
+        if isinstance(key, str) and key:
+            cleaned = _safe_name(key, 64)
+            if cleaned:
+                names.add(cleaned)
+    return sorted(names)[:limit]
 
 
 def _raw_filter_values(raw):
@@ -360,14 +439,16 @@ def _credential_ref_names(server):
     for field in ('env', 'headers'):
         value = server.get(field)
         if isinstance(value, dict):
-            for item in value.values():
+            for index, item in enumerate(value.values()):
+                if index >= MAX_REFS * 4 or len(refs) >= MAX_LISTED_NAMES:
+                    break
                 refs.update(_reference_names(item))
     if isinstance(server.get('url'), str):
         refs.update(_reference_names(server['url']))
     args = server.get('args')
     if isinstance(args, list):
-        for item in args:
-            if isinstance(item, str):
+        for item in args[:MAX_ARGS]:
+            if isinstance(item, str) and len(refs) < MAX_LISTED_NAMES:
                 refs.update(_reference_names(item))
     return sorted(refs)[:MAX_LISTED_NAMES]
 
@@ -378,12 +459,14 @@ def _platform_membership(config, server_name):
         return []
     names = {server_name, f'mcp-{server_name}'}
     platforms = set()
-    for platform, items in plat_map.items():
+    for index, (platform, items) in enumerate(plat_map.items()):
+        if index >= MAX_LISTED_NAMES * 10:
+            break
         if not isinstance(platform, str) or not isinstance(items, list):
             continue
-        if any(isinstance(item, str) and item in names for item in items):
+        if any(isinstance(item, str) and item in names for item in items[:MAX_LISTED_NAMES]):
             platforms.add(w.redact(platform))
-    return sorted(platforms)
+    return sorted(platforms)[:MAX_LISTED_NAMES]
 
 
 def _declared_surface(enabled, transport_type, tools_filter, restricted,
@@ -742,14 +825,24 @@ def _sanitize_text(value, secrets=(), limit=200):
     return cleaned[:limit]
 
 
-def _collect_secret_values(env_values, header_values):
+def _collect_secret_values(env_values, header_values, extra_values=()):
     secrets = set()
-    for value in list(env_values.values()) + list(header_values.values()):
-        if isinstance(value, str) and value:
-            secrets.add(value)
-            parts = value.split(' ', 1)
-            if len(parts) == 2 and parts[1]:
-                secrets.add(parts[1])
+
+    def add(value):
+        if not isinstance(value, str) or not value:
+            return
+        secrets.add(value)
+        pieces = [value]
+        parts = value.split(' ', 1)
+        if len(parts) == 2 and parts[1]:
+            pieces.append(parts[1])
+        for piece in pieces:
+            for part in re.split(r'[/\\:=,;?#&\s]+', piece):
+                if len(part) >= 4:
+                    secrets.add(part)
+
+    for value in list(env_values.values()) + list(header_values.values()) + list(extra_values):
+        add(value)
     return secrets
 
 
@@ -757,6 +850,7 @@ def _extract_tool_names(raw_tools):
     names = []
     if not isinstance(raw_tools, list):
         return None
+    limit = MAX_TOOLS * 4 + 1
     for item in raw_tools:
         if not isinstance(item, dict):
             continue
@@ -766,6 +860,8 @@ def _extract_tool_names(raw_tools):
         cleaned = _safe_name(name.strip(), MAX_TOOL_NAME_LEN)
         if cleaned:
             names.append(cleaned)
+            if len(names) >= limit:
+                break
     return names
 
 
@@ -795,6 +891,13 @@ def _apply_tools_filter(tools, include, exclude):
     return sorted(effective)
 
 
+def _rpc_id_matches(obj, expected_id):
+    if not isinstance(obj, dict):
+        return False
+    value = obj.get('id')
+    return type(value) is type(expected_id) and value == expected_id
+
+
 def _parse_sse_rpc(text, expected_id):
     data_lines = []
     events = []
@@ -814,9 +917,9 @@ def _parse_sse_rpc(text, expected_id):
             continue
         try:
             obj = json.loads(event)
-        except (ValueError, TypeError):
+        except (ValueError, TypeError, RecursionError):
             continue
-        if isinstance(obj, dict) and (obj.get('id') == expected_id or 'result' in obj or 'error' in obj):
+        if _rpc_id_matches(obj, expected_id):
             return obj
     return None
 
@@ -830,21 +933,20 @@ def _parse_http_rpc_response(body, content_type, expected_id):
         if obj is None:
             try:
                 obj = json.loads(text)
-            except (ValueError, TypeError):
+            except (ValueError, TypeError, RecursionError):
                 obj = None
     else:
         try:
             obj = json.loads(text)
-        except (ValueError, TypeError):
+        except (ValueError, TypeError, RecursionError):
             return None
     if isinstance(obj, list):
         for item in obj:
-            if isinstance(item, dict) and item.get('id') == expected_id:
+            if _rpc_id_matches(item, expected_id):
                 return item
         return None
-    if isinstance(obj, dict):
-        if obj.get('id') == expected_id or 'result' in obj or 'error' in obj:
-            return obj
+    if isinstance(obj, dict) and _rpc_id_matches(obj, expected_id):
+        return obj
     return None
 
 
@@ -948,7 +1050,7 @@ def _run_http_discovery(url, configured_headers, timeout, secrets):
                 return _http_error('unreachable', 'Connector is unreachable', status='unreachable')
             except OSError:
                 return _http_error('unreachable', 'Connector is unreachable', status='unreachable')
-            if status >= 400:
+            if not 200 <= status < 300:
                 code = 'auth_failed' if status in (401, 403) else 'http_error'
                 return _http_error(code, f'Connector returned HTTP {status}')
 
@@ -1006,9 +1108,9 @@ def _http_error(code, message, status='error'):
     return dict(ok=False, status=status, code=code, error=message)
 
 
-def _kill_process_group(proc):
+def _kill_process_group(proc, pgid=None):
     try:
-        os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+        os.killpg(pgid or proc.pid, signal.SIGKILL)
     except (OSError, ProcessLookupError):
         try:
             proc.kill()
@@ -1051,9 +1153,9 @@ def _stdio_read_response(proc, expected_id, deadline, state, secrets):
                 return dict(ok=False, code='protocol_error', error='Connector returned too many response lines')
             try:
                 obj = json.loads(line.decode('utf-8', 'replace'))
-            except (ValueError, TypeError):
+            except (ValueError, TypeError, RecursionError):
                 continue
-            if isinstance(obj, dict) and obj.get('id') == expected_id:
+            if _rpc_id_matches(obj, expected_id):
                 return dict(ok=True, response=obj)
         if state['stdout_eof']:
             trailing = state['buffer'].strip()
@@ -1061,9 +1163,9 @@ def _stdio_read_response(proc, expected_id, deadline, state, secrets):
                 state['buffer'] = b''
                 try:
                     obj = json.loads(trailing.decode('utf-8', 'replace'))
-                except (ValueError, TypeError):
+                except (ValueError, TypeError, RecursionError):
                     obj = None
-                if isinstance(obj, dict) and obj.get('id') == expected_id:
+                if _rpc_id_matches(obj, expected_id):
                     return dict(ok=True, response=obj)
             return dict(ok=False, code='protocol_error', error='Connector closed stdout before responding')
         remaining = deadline - time.monotonic()
@@ -1118,7 +1220,7 @@ def _stdio_read_response(proc, expected_id, deadline, state, secrets):
 
 def _parse_rpc_error(response, secrets):
     if isinstance(response.get('error'), dict):
-        return dict(ok=False, code='jsonrpc_error', error='Connector returned a JSON-RPC error')
+        return dict(code='jsonrpc_error', error='Connector returned a JSON-RPC error')
     return None
 
 
@@ -1139,6 +1241,7 @@ def _run_stdio_discovery(command, args, child_env, cwd, timeout, secrets):
     except (OSError, ValueError, subprocess.SubprocessError):
         return dict(ok=False, status='unreachable', code='spawn_failed', error='Connector process could not start')
     deadline = time.monotonic() + timeout
+    pgid = proc.pid
     state = dict(buffer=b'', stderr=b'', total_out=0, total_err=0, lines=0,
                  stdout_eof=False, stderr_eof=False)
     try:
@@ -1241,15 +1344,9 @@ def _run_stdio_discovery(command, args, child_env, cwd, timeout, secrets):
             proc.wait(timeout=0.05)
         except (subprocess.SubprocessError, OSError):
             pass
-        if proc.poll() is None:
-            _kill_process_group(proc)
-        else:
-            for stream in (proc.stdout, proc.stderr):
-                try:
-                    if stream is not None:
-                        stream.close()
-                except OSError:
-                    pass
+        # Always terminate the connector's process group, including any
+        # descendants that outlived a leader which exited on its own.
+        _kill_process_group(proc, pgid)
 
 
 def _validate_existing_entry(entry):
@@ -1268,27 +1365,34 @@ def _validate_existing_entry(entry):
         if not isinstance(command, str):
             return None, 'Connector configuration is invalid'
     env = entry.get('env')
-    if env is not None and not isinstance(env, dict):
+    if env is not None and (not isinstance(env, dict) or len(env) > MAX_REFS):
         return None, 'Connector configuration is invalid'
     env = env or {}
     for key, value in env.items():
         if not isinstance(key, str) or not re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]{0,63}', key):
             return None, 'Connector configuration is invalid'
-        if not isinstance(value, str):
+        if (not isinstance(value, str) or len(value) > MAX_HEADER_VALUE_LEN
+                or _has_control(value)):
             return None, 'Connector configuration is invalid'
     headers = entry.get('headers')
-    if headers is not None and not isinstance(headers, dict):
+    if headers is not None and (not isinstance(headers, dict) or len(headers) > MAX_REFS):
         return None, 'Connector configuration is invalid'
     headers = headers or {}
+    seen_headers = set()
     for key, value in headers.items():
-        if not isinstance(key, str) or not HEADER_NAME_RE.fullmatch(key) or not isinstance(value, str):
+        if (not isinstance(key, str) or not HEADER_NAME_RE.fullmatch(key)
+                or not isinstance(value, str) or len(value) > MAX_HEADER_VALUE_LEN
+                or _has_control(value)
+                or key.lower() in FORBIDDEN_HEADER_NAMES
+                or key.lower() in seen_headers):
             return None, 'Connector configuration is invalid'
+        seen_headers.add(key.lower())
     args = entry.get('args')
-    if args is not None and not isinstance(args, list):
+    if args is not None and (not isinstance(args, list) or len(args) > MAX_ARGS):
         return None, 'Connector configuration is invalid'
     args = args or []
     for value in args:
-        if not isinstance(value, str):
+        if not isinstance(value, str) or len(value) > MAX_ARG_LEN:
             return None, 'Connector configuration is invalid'
     tools = entry.get('tools')
     if tools is not None and not isinstance(tools, dict):
@@ -1412,7 +1516,14 @@ def discover_mcp_connector(bot: str, server_name: str, timeout_seconds: float = 
             out.update(code='invalid_connector_config', error='Connector configuration is invalid',
                        message='Connector configuration is invalid')
             return out
-    secrets = _collect_secret_values(resolved_env, resolved_headers)
+    extra_secrets = list(resolved_args)
+    if resolved_url:
+        extra_secrets.append(resolved_url)
+    for ref_name in _reference_names(validated):
+        ref_value = runtime_env.get(ref_name)
+        if isinstance(ref_value, str) and ref_value:
+            extra_secrets.append(ref_value)
+    secrets = _collect_secret_values(resolved_env, resolved_headers, extra_secrets)
     start = time.monotonic()
 
     if validated['transport'] == 'http':
@@ -1427,7 +1538,7 @@ def discover_mcp_connector(bot: str, server_name: str, timeout_seconds: float = 
     else:
         try:
             command = _validate_command(validated['command'])
-            args = _validate_args(resolved_args)
+            args = _validate_args(resolved_args, reject_raw_secrets=False)
         except b.BridgeError:
             out = base_result()
             out.update(code='invalid_connector_config', error='Connector configuration is invalid',

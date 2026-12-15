@@ -11,6 +11,7 @@ import os
 from pathlib import Path
 import stat
 import sys
+import time
 import unittest
 from unittest import mock
 
@@ -66,6 +67,29 @@ init = recv()
 if init is None:
     sys.exit(0)
 
+if mode == "orphan":
+    import subprocess
+    pid_path = os.environ.get("ORPHAN_PID_FILE", "")
+    child = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(30)"],
+        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    )
+    if pid_path:
+        try:
+            with open(pid_path, "w") as handle:
+                handle.write(str(child.pid))
+        except OSError:
+            pass
+    sys.exit(0)
+
+if mode in ("wrong_id", "bool_id"):
+    bad_id = 99 if mode == "wrong_id" else True
+    send({"jsonrpc": "2.0", "id": bad_id, "result": {
+        "protocolVersion": "2025-03-26",
+        "serverInfo": {"name": "bad-id", "version": "1"},
+    }})
+    sys.exit(0)
+
 if mode == "exit_nonzero":
     sys.stderr.write("stderr-raw " + secret + " " + argsecret + " PLANTED_STDERR_SENTINEL\\n")
     sys.stderr.flush()
@@ -102,6 +126,9 @@ version = env_proof + "." + arg_proof + "." + host_marker
 if mode == "leaky":
     name = "server-" + secret
     version = "version-" + secret
+elif mode == "leaky_arg":
+    name = "server-" + secret
+    version = "version-" + argsecret
 
 try:
     sys.stderr.write("stub stderr " + secret + " " + argsecret + " PLANTED_STDERR_SENTINEL\\n")
@@ -121,6 +148,9 @@ while True:
     if mode == "tools_error":
         send({"jsonrpc": "2.0", "id": rid, "error": {"code": -32001, "message": "tools boom " + secret}})
         break
+    if mode == "tools_wrong_id":
+        send({"jsonrpc": "2.0", "id": rid + 100, "result": {"tools": [{"name": "ignored"}]}})
+        break
     if mode == "invalid_tools":
         send({"jsonrpc": "2.0", "id": rid, "result": {"tools": "not-a-list"}})
         break
@@ -136,6 +166,12 @@ while True:
         tools = [
             {"name": "tool-" + secret, "description": "prompt " + secret, "inputSchema": {"type": "object", "properties": {"arg": {"default": secret}}}},
             {"name": "plain_tool", "description": "args " + argsecret},
+        ]
+    elif mode == "leaky_arg":
+        tools = [
+            {"name": "arg-" + argsecret, "description": "arg " + argsecret},
+            {"name": "tool-" + secret, "description": "env " + secret},
+            {"name": "plain_tool"},
         ]
     else:
         tools = [
@@ -903,9 +939,24 @@ class McpConnectorTests(unittest.TestCase):
             )
         self.assertNotIn(planted[2], str(raw_url.exception))
 
+        config_before = (self.home / 'config.yaml').read_bytes()
+        with self.assertRaises(b.BridgeError) as raw_arg:
+            b.configure_mcp_connector(
+                'alpha', 'args_only', command=sys.executable,
+                args=['--token', planted[3]],
+                env_refs={'API_TOKEN': '${env:PLANTED_REF_NAME}'},
+                enabled=False,
+                tools_include=['safe'],
+                expected_revision=b.list_mcp_connectors('alpha')['revision'],
+                dry_run=False,
+            )
+        self.assertIn('Raw secret values are not allowed in args', str(raw_arg.exception))
+        self.assertNotIn(planted[3], str(raw_arg.exception))
+        self.assertEqual((self.home / 'config.yaml').read_bytes(), config_before)
+
         preview = b.configure_mcp_connector(
             'alpha', 'args_only', command=sys.executable,
-            args=['--token', planted[3]],
+            args=['--token', '${env:PLANTED_REF_NAME}'],
             env_refs={'API_TOKEN': '${env:PLANTED_REF_NAME}'},
             enabled=False,
             tools_include=['safe'],
@@ -970,6 +1021,19 @@ class McpConnectorTests(unittest.TestCase):
             'https://example.test/' + 'a' * 2100,
             'https://${env:VAR}@example.test/mcp',
             'https://example.test\\mcp',
+            'http://localhost/mcp',
+            'http://127.0.0.1/mcp',
+            'https://[::1]/mcp',
+            'http://10.0.0.5/mcp',
+            'http://172.16.0.5/mcp',
+            'http://192.168.1.5/mcp',
+            'http://169.254.169.254/latest/meta-data',
+            'http://metadata.google.internal/computeMetadata',
+            'http://2130706433/mcp',
+            'http://0x7f000001/mcp',
+            'http://127.1/mcp',
+            'https://[::ffff:127.0.0.1]/mcp',
+            'http://service.internal/mcp',
         ]
         for url in invalid_urls:
             with self.subTest(url=url):
@@ -1087,7 +1151,10 @@ class McpConnectorTests(unittest.TestCase):
             header_refs={'Authorization': 'Bearer ${TOKEN}'},
         )
 
-        invalid_header_names = ('', 'Bad Header', 'X:Bad', 'X\nBad', 1)
+        invalid_header_names = (
+            '', 'Bad Header', 'X:Bad', 'X\nBad', 1,
+            'Host', 'Content-Length', 'Transfer-Encoding', 'Connection', 'Upgrade',
+        )
         for name in invalid_header_names:
             with self.subTest(header_name=name):
                 self.assert_invalid_configure(
@@ -1131,8 +1198,8 @@ class McpConnectorTests(unittest.TestCase):
         invalid_pattern_values = [
             'not-a-list', 5, {}, [''] * 1, [1], [None],
             ['ok', ''], ['bad pattern'], ['bad/pattern'], ['tool[abc]'],
-            ['tool?'], ['tool\n'], ['tool\x01'], ['a' * 129], ['tool$'],
-            ['${VAR}'], ['x'] * 201,
+            ['tool?'], ['tool\n'], ['tool\x01'], ['a' * 129], ['*' * 129],
+            ['tool$'], ['${VAR}'], ['x'] * 201,
         ]
         for field in ('tools_include', 'tools_exclude'):
             for value in invalid_pattern_values:
@@ -1158,7 +1225,8 @@ class McpConnectorTests(unittest.TestCase):
                 self.assertIs(preview['would_enable'], False)
                 self.assertNotIn('code', preview)
 
-        for platforms in ('telegram', 5, ['web'], [42], ['telegram', 'bad']):
+        for platforms in ('telegram', 5, ['web'], [42], ['telegram', 'bad'],
+                          ['telegram'] * 201):
             with self.subTest(platforms=platforms):
                 self.assert_invalid_configure(
                     'alpha', 'valid', command='/bin/worker', platforms=platforms,
@@ -1383,15 +1451,16 @@ class McpConnectorTests(unittest.TestCase):
 
     def test_discover_stdio_failure_modes_bounded_and_redacted(self):
         self.write_env({'API_TOKEN': ENV_TOKEN, 'ARG_TOKEN': ARG_TOKEN})
-        # The stdio JSON-RPC error path currently collapses to generic code 'error'
-        # instead of 'jsonrpc_error'; both are safe bounded error outcomes here.
         cases = [
             ('exit_nonzero', 'error', ('protocol_error',)),
             ('malformed', 'error', ('protocol_error',)),
-            ('init_error', 'error', ('error', 'jsonrpc_error')),
-            ('tools_error', 'error', ('error', 'jsonrpc_error')),
+            ('init_error', 'error', ('jsonrpc_error',)),
+            ('tools_error', 'error', ('jsonrpc_error',)),
             ('invalid_init', 'error', ('protocol_error',)),
             ('invalid_tools', 'error', ('protocol_error',)),
+            ('wrong_id', 'error', ('protocol_error',)),
+            ('bool_id', 'error', ('protocol_error',)),
+            ('tools_wrong_id', 'error', ('protocol_error',)),
             ('oversize_stdout', 'error', ('response_too_large',)),
             ('oversize_stderr', 'error', ('response_too_large',)),
         ]
@@ -1718,6 +1787,17 @@ class McpConnectorTests(unittest.TestCase):
                         return OSError(os_secret)
                     if scenario == 'init_oversize':
                         return FakeHttpResponse(200, b'x' * (mcp_connectors.MAX_OUTPUT_BYTES + 16))
+                    if scenario == 'init_wrong_id':
+                        return wrong_id_response(99, 'init')
+                    if scenario == 'init_bool_id':
+                        return wrong_id_response(True, 'bool')
+                    if scenario == 'init_sse_wrong_id':
+                        event = json.dumps({
+                            'jsonrpc': '2.0', 'id': 99,
+                            'result': {'protocolVersion': '2025-06-18',
+                                       'serverInfo': {'name': 'wrong-id-sse', 'version': '1'}},
+                        })
+                        return FakeHttpResponse(200, 'data: ' + event + '\n\n', 'text/event-stream')
                     raise AssertionError('unknown init scenario')
                 if name == 'initialize':
                     return ok_init()
@@ -1748,6 +1828,8 @@ class McpConnectorTests(unittest.TestCase):
                         return mcp_connectors.httpx.ReadTimeout(timeout_secret)
                     if scenario == 'tools_oversize':
                         return FakeHttpResponse(200, b'x' * (mcp_connectors.MAX_OUTPUT_BYTES + 16))
+                    if scenario == 'tools_wrong_id':
+                        return wrong_id_response(rid + 100, 'tools')
                     raise AssertionError('unknown tools scenario')
                 raise AssertionError('unexpected method')
             return handler
@@ -1759,6 +1841,9 @@ class McpConnectorTests(unittest.TestCase):
             ('init_302', 'error', 'http_error'),
             ('init_malformed', 'error', 'protocol_error'),
             ('init_sse_bad', 'error', 'protocol_error'),
+            ('init_wrong_id', 'error', 'protocol_error'),
+            ('init_bool_id', 'error', 'protocol_error'),
+            ('init_sse_wrong_id', 'error', 'protocol_error'),
             ('init_jsonrpc', 'error', 'jsonrpc_error'),
             ('init_invalid_result', 'error', 'protocol_error'),
             ('init_timeout', 'unreachable', 'timeout'),
@@ -1772,9 +1857,19 @@ class McpConnectorTests(unittest.TestCase):
             ('tools_malformed', 'error', 'protocol_error'),
             ('tools_jsonrpc', 'error', 'jsonrpc_error'),
             ('tools_invalid', 'error', 'protocol_error'),
+            ('tools_wrong_id', 'error', 'protocol_error'),
             ('tools_timeout', 'unreachable', 'timeout'),
             ('tools_oversize', 'error', 'response_too_large'),
         ]
+        def wrong_id_response(rid, label):
+            return FakeHttpResponse(200, json.dumps({
+                'jsonrpc': '2.0', 'id': rid, 'result': {
+                    'protocolVersion': '2025-06-18',
+                    'serverInfo': {'name': 'wrong-id-' + label, 'version': '1'},
+                    'tools': [{'name': 'wrong-id-tool'}],
+                },
+            }))
+
         forbidden = (
             body_secret, timeout_secret, connect_secret, os_secret,
             HTTP_TOKEN, HTTP_API_KEY, 'evil.test',
@@ -1890,6 +1985,182 @@ class McpConnectorTests(unittest.TestCase):
         self.assertEqual(invalid_url['code'], 'invalid_url')
         self.assertEqual(invalid_url['error'], 'Connector URL is invalid')
         self.assertNotIn('PLANTED_URL_SECRET', json.dumps(invalid_url))
+
+    def test_discover_http_rejects_ssrf_urls_before_network(self):
+        self.write_env({'TARGET_URL': 'http://127.0.0.1:9/mcp'})
+        urls = (
+            'http://127.0.0.1/mcp',
+            'http://localhost/mcp',
+            'http://[::1]/mcp',
+            'http://169.254.169.254/latest/meta-data',
+            'http://metadata.google.internal/computeMetadata',
+            'http://10.0.0.5/mcp',
+            '${env:TARGET_URL}',
+        )
+        for url in urls:
+            with self.subTest(url=url):
+                self.seed(mcp_servers={
+                    'remote': {
+                        'url': url,
+                        'tools': {'include': ['remote_*'], 'exclude': []},
+                        'enabled': True,
+                    },
+                })
+                with (
+                    mock.patch.object(mcp_connectors.httpx, 'Client',
+                                      side_effect=AssertionError('network')),
+                    mock.patch.object(mcp_connectors, '_run_stdio_discovery',
+                                      side_effect=AssertionError('subprocess')),
+                ):
+                    result = b.discover_mcp_connector('alpha', 'remote', timeout_seconds=2)
+                self.assertEqual(result['status'], 'error')
+                self.assertEqual(result['code'], 'invalid_url')
+                self.assertIs(result['healthy'], False)
+                self.assertEqual(result['error'], 'Connector URL is invalid')
+                self.assertNotIn('127.0.0.1', json.dumps(result))
+
+    def test_discover_secret_redaction_covers_args_url_and_composite_headers(self):
+        self.write_env({'API_TOKEN': ENV_TOKEN, 'ARG_TOKEN': ARG_TOKEN})
+        configured = self.configure_stub(
+            'leaky_arg', include=['arg-*', 'tool-*', 'plain_tool'], exclude=[],
+            enabled=True,
+        )
+        self.assertIs(configured['applied'], True)
+        result = b.discover_mcp_connector('alpha', 'stub', timeout_seconds=5)
+        self.assertEqual(result['status'], 'healthy')
+        self.assertEqual(result['server_info']['name'], 'server-[REDACTED]')
+        self.assertEqual(result['server_info']['version'], 'version-[REDACTED]')
+        self.assertEqual(result['tools'],
+                         ['arg-[REDACTED]', 'plain_tool', 'tool-[REDACTED]'])
+        blob = json.dumps(result)
+        self.assertNotIn(ENV_TOKEN, blob)
+        self.assertNotIn(ARG_TOKEN, blob)
+
+        url_token = 'PLANTED_URL_PATH_TOKEN_777'
+        self.write_env({'HTTP_TOKEN': HTTP_TOKEN, 'API_KEY': HTTP_API_KEY,
+                        'URL_TOKEN': url_token})
+        self.seed(mcp_servers={
+            'remote': {
+                'url': 'https://mcp.example.test/${env:URL_TOKEN}',
+                'headers': {'X-Combined': 'Bearer ${env:HTTP_TOKEN}:${API_KEY}'},
+                'tools': {'include': ['tool-*'], 'exclude': []},
+                'enabled': True,
+            },
+        })
+
+        def handler(method, url, payload, headers):
+            self.assertEqual(url, 'https://mcp.example.test/' + url_token)
+            self.assertEqual(headers.get('X-Combined'),
+                             'Bearer ' + HTTP_TOKEN + ':' + HTTP_API_KEY)
+            name = payload.get('method')
+            if name == 'initialize':
+                return FakeHttpResponse(200, json.dumps({
+                    'jsonrpc': '2.0', 'id': 1,
+                    'result': {
+                        'protocolVersion': '2025-06-18',
+                        'serverInfo': {'name': 'server-' + HTTP_API_KEY,
+                                       'version': 'version-' + url_token},
+                    },
+                }))
+            if name == 'notifications/initialized':
+                return FakeHttpResponse(204, b'', 'application/json')
+            if name == 'tools/list':
+                self.assertEqual(payload['id'], 2)
+                return FakeHttpResponse(200, json.dumps({
+                    'jsonrpc': '2.0', 'id': 2,
+                    'result': {'tools': [
+                        {'name': 'tool-' + HTTP_TOKEN},
+                        {'name': 'plain_tool'},
+                    ]},
+                }))
+            raise AssertionError('unexpected method')
+
+        with self.http_mock(handler):
+            result = b.discover_mcp_connector('alpha', 'remote', timeout_seconds=3)
+        self.assertEqual(result['status'], 'healthy')
+        self.assertEqual(result['server_info'], {
+            'name': 'server-[REDACTED]', 'version': 'version-[REDACTED]',
+        })
+        self.assertEqual(result['tools'], ['plain_tool', 'tool-[REDACTED]'])
+        self.assertEqual(result['effective_tools'], ['tool-[REDACTED]'])
+        blob = json.dumps(result)
+        for token in (HTTP_TOKEN, HTTP_API_KEY, url_token):
+            self.assertNotIn(token, blob)
+
+    def test_security_existing_config_bounds_and_recursive_reference_names(self):
+        invalid_entries = {
+            'too_many_env': {'command': '/bin/x',
+                             'env': {f'K{i}': '${env:V}' for i in range(51)}},
+            'long_env': {'command': '/bin/x', 'env': {'OK': 'x' * 513}},
+            'dup_headers': {
+                'url': 'https://example.test/mcp',
+                'headers': {'Authorization': 'Bearer ${A}', 'authorization': 'Bearer ${B}'},
+            },
+            'forbidden_header': {
+                'url': 'https://example.test/mcp',
+                'headers': {'Host': '${H}'},
+            },
+            'too_many_args': {'command': '/bin/x', 'args': ['a'] * 101},
+            'long_arg': {'command': '/bin/x', 'args': ['a' * 1001]},
+        }
+        self.seed(mcp_servers=invalid_entries)
+        with (
+            mock.patch.object(mcp_connectors.httpx, 'Client',
+                              side_effect=AssertionError('network')),
+            mock.patch.object(mcp_connectors, '_run_stdio_discovery',
+                              side_effect=AssertionError('subprocess')),
+        ):
+            for name in invalid_entries:
+                with self.subTest(name=name):
+                    result = b.discover_mcp_connector('alpha', name, timeout_seconds=3)
+                    self.assertEqual(result['status'], 'error')
+                    self.assertEqual(result['code'], 'invalid_connector_config')
+                    self.assertEqual(result['error'], 'Connector configuration is invalid')
+
+        deep = 'x'
+        for _ in range(500):
+            deep = [deep]
+        refs = mcp_connectors._reference_names({'deep': deep, 'ref': '${TOKEN}'})
+        self.assertEqual(refs, {'TOKEN'})
+
+    def test_discover_stdio_terminates_orphaned_process_group(self):
+        self.write_env({'ARG_TOKEN': ARG_TOKEN})
+        pidfile = self.root / 'orphan.pid'
+        configured = self.configure_stub(
+            'orphan', include=['alpha_*'], exclude=[], enabled=True,
+            env_refs={'ORPHAN_PID_FILE': str(pidfile)},
+        )
+        self.assertIs(configured['applied'], True)
+        result = b.discover_mcp_connector('alpha', 'stub', timeout_seconds=3)
+        self.assertEqual(result['status'], 'error')
+        self.assertEqual(result['code'], 'protocol_error')
+        pid = int(pidfile.read_text().strip())
+        self.assertGreater(pid, 0)
+        alive = True
+        try:
+            deadline = time.monotonic() + 2
+            while time.monotonic() < deadline:
+                try:
+                    os.kill(pid, 0)
+                except ProcessLookupError:
+                    alive = False
+                    break
+                try:
+                    state = Path(f'/proc/{pid}/stat').read_text().split()[2]
+                    if state == 'Z':
+                        alive = False
+                        break
+                except OSError:
+                    alive = False
+                    break
+                time.sleep(0.02)
+        finally:
+            if alive:
+                try:
+                    os.kill(pid, 9)
+                except OSError:
+                    pass
+        self.assertFalse(alive, 'orphaned connector child process was not terminated')
 
     # ------------------------------------------------------------------
     # 5. MCP catalog
