@@ -548,6 +548,9 @@ def _prepare_variants(bot_name, home, raw_variants):
                 content = _read_bounded_text(parent, 'SKILL.md', MAX_SKILL_CONTENT)
             if content is None:
                 raise b.BridgeError('Skill not found')
+            content = _redact(content)
+            if len(content) > MAX_SKILL_CONTENT:
+                raise b.BridgeError('Skill content is too large')
             skill_content[skill] = content
             skill_digests[skill] = wave6.skill_revision(content)
 
@@ -825,13 +828,14 @@ def _usage_metrics(raw_result):
     if type(value) is int and 0 <= value <= MAX_COUNTER:
         total_metric = dict(value=value, status='measured', source=RUNNER_SOURCE)
     elif (input_metric['status'] == 'measured'
-          and output_metric['status'] == 'measured'
-          and input_metric['value'] + output_metric['value'] <= MAX_COUNTER):
-        total_metric = dict(
-            value=input_metric['value'] + output_metric['value'],
-            status='measured',
-            source=RUNNER_SOURCE,
-        )
+          and output_metric['status'] == 'measured'):
+        combined = input_metric['value'] + output_metric['value']
+        if combined <= MAX_COUNTER:
+            total_metric = dict(value=combined, status='measured',
+                                source=RUNNER_SOURCE)
+        else:
+            total_metric = _metric_unavailable(
+                RUNNER_SOURCE, 'total_tokens exceeds the supported bound')
     elif present:
         total_metric = _metric_unavailable(
             RUNNER_SOURCE, 'total_tokens is not a measured non-negative integer')
@@ -943,9 +947,10 @@ def _normalize_result(prepared, raw_result, timeout_seconds):
             error_text = _safe_error(
                 raw_result.get('error'), 'Replay variant produced no output')
     if status in ('failed', 'error'):
-        error_text = _safe_error(
-            raw_result.get('error'),
-            error_text or ('Replay variant failed' if status == 'failed' else 'Replay variant errored'))
+        if code != 'timeout':
+            error_text = _safe_error(
+                raw_result.get('error'),
+                error_text or ('Replay variant failed' if status == 'failed' else 'Replay variant errored'))
         if code is None:
             code = _safe_code(raw_result.get('code'), 'runner_failed' if status == 'failed' else 'runner_error')
     if status == 'completed':

@@ -354,7 +354,13 @@ class ReplayLabTests(unittest.TestCase):
         self.assertEqual(result_two['comparison']['rubric_digest'], rubric_second)
         self.assertEqual(mocked_one.call_count, 2)
         self.assertEqual(mocked_two.call_count, 2)
-        self.assertEqual(self.tree(self.alpha), self.tree(self.alpha))
+        before = self.tree(self.alpha)
+        with mock.patch.object(rl, '_run_isolated_variant',
+                              side_effect=lambda bot, variant, fixture, skills, timeout: {
+                                  'status': 'completed', 'output': 'alpha'}):
+            b.run_replay_experiment('alpha', fixture_a, [
+                {'name': 'one', 'prompt': 'p1'}, {'name': 'two', 'prompt': 'p2'}])
+        self.assertEqual(self.tree(self.alpha), before)
 
     def test_string_rubric_criterion_is_unverified_and_terms_are_measured(self):
         string_fixture = self.fixture(
@@ -784,6 +790,31 @@ class ReplayLabTests(unittest.TestCase):
         with self.assertRaisesRegex(b.BridgeError, 'Skill content is too large'):
             b.run_replay_experiment(
                 'alpha', self.fixture(), variants_for('large'))
+        # Skill secrets are redacted before the runner boundary and digest matches
+        # the sanitized content actually used by the variant.
+        secret_dir, secret_content = self.seed_skill(
+            'secretive', '# Skill\ntoken=synthetic-skill-content-secret widget\n')
+        seen_skills = {}
+
+        def capture_runner(bot, variant, fixture, skills, timeout):
+            seen_skills.update(copy.deepcopy(skills))
+            return {'status': 'completed', 'output': 'widget'}
+
+        result, _ = self.run_with_runner(
+            capture_runner, variants=[
+                {'name': 'baseline', 'prompt': 'baseline'},
+                {'name': 'candidate', 'prompt': 'candidate', 'skills': ['secretive']},
+            ])
+        redacted_skill = w.redact(secret_content)
+        self.assertEqual(seen_skills, {'secretive': redacted_skill})
+        self.assertNotIn('synthetic-skill-content-secret', seen_skills['secretive'])
+        self.assertIn('[REDACTED]', seen_skills['secretive'])
+        self.assertEqual(result['variants'][1]['skill_digests'], {
+            'secretive': hashlib.sha256(redacted_skill.encode()).hexdigest()})
+        self.assertEqual(secret_dir.name, 'secretive')
+        self.assertNotIn('synthetic-skill-content-secret',
+                         json.dumps(result, ensure_ascii=True))
+
         # Malformed UTF-8 bytes never leak or crash the default boundary.
         malformed_dir = self.alpha / 'skills' / 'malformed'
         malformed_dir.mkdir()
@@ -1315,6 +1346,19 @@ class ReplayLabTests(unittest.TestCase):
         self.assertIn('"outcome": "error"', audit)
         self.assertNotIn('too late', audit)
 
+        # A runner-reported timeout keeps the fixed timeout error even if the
+        # raw result supplies another error string.
+        raw_timeout = lambda bot, variant, fixture, skills, timeout: {
+            'timed_out': True, 'status': 'completed', 'output': 'late widget',
+            'error': 'token=synthetic-timeout-raw-secret',
+        }
+        timeout_result, _ = self.run_with_runner(raw_timeout, timeout_seconds=7)
+        for item in timeout_result['variants']:
+            self.assertEqual((item['status'], item['code']), ('error', 'timeout'))
+            self.assertEqual(item['error'], 'Replay variant timed out after 7 seconds')
+        self.assertNotIn('synthetic-timeout-raw-secret',
+                         json.dumps(timeout_result, ensure_ascii=True))
+
     def test_runner_failure_and_error_output_redacted_bounded(self):
         variants = [
             {'name': 'v1', 'prompt': 'prompt one'},
@@ -1446,6 +1490,20 @@ class ReplayLabTests(unittest.TestCase):
         encoded = json.dumps(result, ensure_ascii=True)
         self.assertNotIn('synthetic-huge-output-secret', encoded)
         self.assertNotIn('HUGE_OUTPUT_TAIL_MARKER', encoded)
+
+        # Both components at the counter bound overflow the supported total.
+        overflow = self.run_with_runner(
+            lambda bot, variant, fixture, skills, timeout: {
+                'status': 'completed', 'output': 'ok',
+                'usage': {'input_tokens': rl.MAX_COUNTER,
+                          'output_tokens': rl.MAX_COUNTER}},
+            variants=[
+                {'name': 'baseline', 'prompt': 'baseline'},
+                {'name': 'candidate', 'prompt': 'candidate'},
+            ])[0]['variants'][0]['usage']['total_tokens']
+        self.assertEqual(overflow['status'], 'unavailable')
+        self.assertIsNone(overflow['value'])
+        self.assertIn('supported bound', overflow['reason'])
 
     def test_rubric_term_matching_is_bounded_for_huge_outputs(self):
         terms = ['term' + str(i) + '_' + 'a' * 80 for i in range(20)]
