@@ -645,7 +645,7 @@ def _apply_platform_membership(config, server_name, platforms):
     desired = set(platforms)
     names = {server_name, f'mcp-{server_name}'}
     keys = list(plat_map.keys())
-    for platform in desired:
+    for platform in platforms:
         if platform not in keys:
             keys.append(platform)
     for platform in keys:
@@ -813,11 +813,12 @@ def _resolve_runtime_value(value, env_map):
     return resolved_value, missing
 
 
-def _sanitize_text(value, secrets=(), limit=200):
+def _sanitize_text(value, secrets=(), limit=200, strict_secrets=()):
     if not isinstance(value, str):
         value = '' if value is None else str(value)
-    for secret in sorted((item for item in secrets if isinstance(item, str) and len(item) >= 4),
-                         key=len, reverse=True):
+    candidates = {item for item in secrets if isinstance(item, str) and len(item) >= 4}
+    candidates.update(item for item in strict_secrets if isinstance(item, str) and item)
+    for secret in sorted(candidates, key=len, reverse=True):
         if secret in value:
             value = value.replace(secret, '[REDACTED]')
     cleaned = w.redact(value)
@@ -865,11 +866,11 @@ def _extract_tool_names(raw_tools):
     return names
 
 
-def _finalize_tool_names(names, secrets):
+def _finalize_tool_names(names, secrets, strict_secrets=()):
     cleaned = []
     seen = set()
     for name in names:
-        safe = _sanitize_text(name, secrets, MAX_TOOL_NAME_LEN)
+        safe = _sanitize_text(name, secrets, MAX_TOOL_NAME_LEN, strict_secrets)
         if safe and safe not in seen:
             seen.add(safe)
             cleaned.append(safe)
@@ -980,7 +981,7 @@ def _http_post_rpc(client, url, payload, headers):
     return response.status_code, bytes(body), content_type
 
 
-def _run_http_discovery(url, configured_headers, timeout, secrets):
+def _run_http_discovery(url, configured_headers, timeout, secrets, strict_secrets=()):
     result = dict(protocol_version='', server_info={'name': '', 'version': ''}, tools=[])
     headers = {}
     for key, value in configured_headers.items():
@@ -1029,13 +1030,16 @@ def _run_http_discovery(url, configured_headers, timeout, secrets):
                 return _http_error('protocol_error', 'Connector returned an invalid initialize result')
             protocol_version = init_result.get('protocolVersion')
             if isinstance(protocol_version, str):
-                result['protocol_version'] = _sanitize_text(protocol_version, secrets, 64)
+                result['protocol_version'] = _sanitize_text(
+                    protocol_version, secrets, 64, strict_secrets)
             server_info = init_result.get('serverInfo')
             if isinstance(server_info, dict):
                 result['server_info'] = {
-                    'name': _sanitize_text(server_info.get('name', ''), secrets, 128)
+                    'name': _sanitize_text(server_info.get('name', ''), secrets, 128,
+                                           strict_secrets)
                     if isinstance(server_info.get('name'), str) else '',
-                    'version': _sanitize_text(server_info.get('version', ''), secrets, 128)
+                    'version': _sanitize_text(server_info.get('version', ''), secrets, 128,
+                                              strict_secrets)
                     if isinstance(server_info.get('version'), str) else '',
                 }
 
@@ -1057,7 +1061,8 @@ def _run_http_discovery(url, configured_headers, timeout, secrets):
             all_names = []
             request_id = 2
             cursor = None
-            for _page in range(5):
+            pagination_truncated = False
+            for page_index in range(5):
                 params = {}
                 if cursor:
                     params['cursor'] = cursor
@@ -1088,14 +1093,18 @@ def _run_http_discovery(url, configured_headers, timeout, secrets):
                     return _http_error('protocol_error', 'Connector returned an invalid tools list')
                 all_names.extend(names)
                 if len(all_names) > MAX_TOOLS * 4:
+                    pagination_truncated = True
                     break
                 next_cursor = tools_result.get('nextCursor')
                 if not isinstance(next_cursor, str) or not next_cursor:
                     break
+                if page_index == 4:
+                    pagination_truncated = True
+                    break
                 cursor = next_cursor[:512]
                 request_id += 1
             result['tools'] = all_names
-            return dict(ok=True, **result)
+            return dict(ok=True, pagination_truncated=pagination_truncated, **result)
     except httpx.TimeoutException:
         return _http_error('timeout', 'Connector discovery timed out', status='unreachable')
     except httpx.HTTPError:
@@ -1224,7 +1233,7 @@ def _parse_rpc_error(response, secrets):
     return None
 
 
-def _run_stdio_discovery(command, args, child_env, cwd, timeout, secrets):
+def _run_stdio_discovery(command, args, child_env, cwd, timeout, secrets, strict_secrets=()):
     result = dict(protocol_version='', server_info={'name': '', 'version': ''}, tools=[])
     try:
         proc = subprocess.Popen(
@@ -1278,13 +1287,16 @@ def _run_stdio_discovery(command, args, child_env, cwd, timeout, secrets):
                         error='Connector returned an invalid initialize result')
         protocol_version = init_result.get('protocolVersion')
         if isinstance(protocol_version, str):
-            result['protocol_version'] = _sanitize_text(protocol_version, secrets, 64)
+            result['protocol_version'] = _sanitize_text(
+                protocol_version, secrets, 64, strict_secrets)
         server_info = init_result.get('serverInfo')
         if isinstance(server_info, dict):
             result['server_info'] = {
-                'name': _sanitize_text(server_info.get('name', ''), secrets, 128)
+                'name': _sanitize_text(server_info.get('name', ''), secrets, 128,
+                                       strict_secrets)
                 if isinstance(server_info.get('name'), str) else '',
-                'version': _sanitize_text(server_info.get('version', ''), secrets, 128)
+                'version': _sanitize_text(server_info.get('version', ''), secrets, 128,
+                                          strict_secrets)
                 if isinstance(server_info.get('version'), str) else '',
             }
         try:
@@ -1296,7 +1308,8 @@ def _run_stdio_discovery(command, args, child_env, cwd, timeout, secrets):
         all_names = []
         request_id = 2
         cursor = None
-        for _page in range(5):
+        pagination_truncated = False
+        for page_index in range(5):
             params = {}
             if cursor:
                 params['cursor'] = cursor
@@ -1324,14 +1337,18 @@ def _run_stdio_discovery(command, args, child_env, cwd, timeout, secrets):
                             error='Connector returned an invalid tools list')
             all_names.extend(names)
             if len(all_names) > MAX_TOOLS * 4:
+                pagination_truncated = True
                 break
             next_cursor = tools_result.get('nextCursor')
             if not isinstance(next_cursor, str) or not next_cursor:
                 break
+            if page_index == 4:
+                pagination_truncated = True
+                break
             cursor = next_cursor[:512]
             request_id += 1
         result['tools'] = all_names
-        return dict(ok=True, **result)
+        return dict(ok=True, pagination_truncated=pagination_truncated, **result)
     except Exception:
         return dict(ok=False, status='error', code='error', error='Connector discovery failed')
     finally:
@@ -1519,10 +1536,24 @@ def discover_mcp_connector(bot: str, server_name: str, timeout_seconds: float = 
     extra_secrets = list(resolved_args)
     if resolved_url:
         extra_secrets.append(resolved_url)
+    strict_secrets = set()
     for ref_name in _reference_names(validated):
         ref_value = runtime_env.get(ref_name)
         if isinstance(ref_value, str) and ref_value:
             extra_secrets.append(ref_value)
+            strict_secrets.add(ref_value)
+    for value in resolved_headers.values():
+        if isinstance(value, str) and value:
+            strict_secrets.add(value)
+            parts = value.split(' ', 1)
+            if len(parts) == 2 and parts[1]:
+                strict_secrets.add(parts[1])
+    for key, raw_value in validated['env'].items():
+        resolved_value = resolved_env.get(key)
+        if not isinstance(resolved_value, str) or not resolved_value:
+            continue
+        if (isinstance(raw_value, str) and REFERENCE_RE.search(raw_value)) or SECRET_ENV_RE.search(key):
+            strict_secrets.add(resolved_value)
     secrets = _collect_secret_values(resolved_env, resolved_headers, extra_secrets)
     start = time.monotonic()
 
@@ -1534,7 +1565,7 @@ def discover_mcp_connector(bot: str, server_name: str, timeout_seconds: float = 
             out.update(code='invalid_url', error='Connector URL is invalid',
                        message='Connector URL is invalid')
             return out
-        outcome = _run_http_discovery(safe_url, resolved_headers, timeout, secrets)
+        outcome = _run_http_discovery(safe_url, resolved_headers, timeout, secrets, strict_secrets)
     else:
         try:
             command = _validate_command(validated['command'])
@@ -1547,7 +1578,8 @@ def discover_mcp_connector(bot: str, server_name: str, timeout_seconds: float = 
         child_env = {key: value for key, value in os.environ.items()
                      if key in BASE_ENV_KEYS or key.startswith('XDG_')}
         child_env.update(resolved_env)
-        outcome = _run_stdio_discovery(command, args, child_env, str(home), timeout, secrets)
+        outcome = _run_stdio_discovery(command, args, child_env, str(home), timeout, secrets,
+                                       strict_secrets)
 
     latency_ms = int(round((time.monotonic() - start) * 1000))
     out = base_result()
@@ -1557,13 +1589,15 @@ def discover_mcp_connector(bot: str, server_name: str, timeout_seconds: float = 
             status=outcome.get('status', 'error'),
             healthy=False,
             code=outcome.get('code', 'error'),
-            error=_sanitize_text(outcome.get('error', 'Connector discovery failed'), secrets, 200),
+            error=_sanitize_text(outcome.get('error', 'Connector discovery failed'), secrets, 200,
+                                 strict_secrets),
         )
         out['message'] = out['error']
         return out
 
-    tools, truncated = _finalize_tool_names(outcome.get('tools', []), secrets)
+    tools, truncated = _finalize_tool_names(outcome.get('tools', []), secrets, strict_secrets)
     effective = _apply_tools_filter(tools, tools_filter['include'], tools_filter['exclude'])
+    pagination_truncated = bool(outcome.get('pagination_truncated'))
     out.update(
         status='healthy',
         healthy=True,
@@ -1573,6 +1607,7 @@ def discover_mcp_connector(bot: str, server_name: str, timeout_seconds: float = 
         effective_tools=effective,
         tool_count=len(tools),
         effective_count=len(effective),
-        truncated=bool(truncated),
+        truncated=bool(truncated or pagination_truncated),
+        pagination_truncated=pagination_truncated,
     )
     return out

@@ -636,7 +636,7 @@ class McpConnectorTests(unittest.TestCase):
     def test_configure_overbroad_enable_blocked_without_write_or_audit(self):
         revision = b.list_mcp_connectors('alpha')['revision']
         before_disk = self.disk_files()
-        for include in (None, ['*'], ['**'], ['*/*']):
+        for include in (None, [], ['*'], ['**'], ['*/*'], ['/*'], ['safe', '*']):
             with self.subTest(include=include):
                 kwargs = dict(
                     bot='alpha', server_name='too_broad', command=sys.executable,
@@ -667,6 +667,28 @@ class McpConnectorTests(unittest.TestCase):
         self.assertIs(result['applied'], False)
         self.assertEqual((self.home / 'config.yaml').read_bytes(), config_before)
         self.assertEqual(self.audit_lines(), audit_before)
+        self.assertEqual(self.snapshot_paths(), [])
+
+    def test_configure_existing_enabled_broad_update_blocked_without_write(self):
+        self.seed(mcp_servers={
+            'broad': {
+                'command': '/bin/broad',
+                'enabled': True,
+                'tools': {'include': ['*'], 'exclude': []},
+            },
+        })
+        revision = b.list_mcp_connectors('alpha')['revision']
+        config_before = (self.home / 'config.yaml').read_bytes()
+        result = b.configure_mcp_connector(
+            'alpha', 'broad', command='/bin/broad2', enabled=None,
+            tools_include=['*'], expected_revision=revision, dry_run=False,
+        )
+        self.assertEqual(result['code'], 'connector_scope_too_broad')
+        self.assertIs(result['applied'], False)
+        self.assertIs(result['before']['enabled'], True)
+        self.assertIs(result['after']['enabled'], True)
+        self.assertEqual((self.home / 'config.yaml').read_bytes(), config_before)
+        self.assertFalse((b.BASE / 'audit.jsonl').exists())
         self.assertEqual(self.snapshot_paths(), [])
 
     def test_configure_apply_writes_private_config_snapshot_audit_and_reload_note(self):
@@ -1449,6 +1471,25 @@ class McpConnectorTests(unittest.TestCase):
         self.assertEqual(result['tools'], ['plain_tool', 'tool-[REDACTED]'])
         self.assertEqual(result['effective_tools'], ['plain_tool', 'tool-[REDACTED]'])
 
+    def test_discover_redacts_short_referenced_credentials(self):
+        short_env = 'q7'
+        short_arg = 'z9'
+        self.write_env({'API_TOKEN': short_env, 'ARG_TOKEN': short_arg})
+        configured = self.configure_stub(
+            'leaky_arg', include=['arg-*', 'tool-*'], exclude=[], enabled=True,
+        )
+        self.assertIs(configured['applied'], True)
+        result = b.discover_mcp_connector('alpha', 'stub', timeout_seconds=5)
+        self.assertEqual(result['status'], 'healthy')
+        self.assertEqual(result['server_info'], {
+            'name': 'server-[REDACTED]', 'version': 'version-[REDACTED]',
+        })
+        self.assertEqual(result['tools'], ['arg-[REDACTED]', 'plain_tool', 'tool-[REDACTED]'])
+        self.assertEqual(result['effective_tools'], ['arg-[REDACTED]', 'tool-[REDACTED]'])
+        blob = json.dumps(result)
+        self.assertNotIn(short_env, blob)
+        self.assertNotIn(short_arg, blob)
+
     def test_discover_stdio_failure_modes_bounded_and_redacted(self):
         self.write_env({'API_TOKEN': ENV_TOKEN, 'ARG_TOKEN': ARG_TOKEN})
         cases = [
@@ -1521,7 +1562,8 @@ class McpConnectorTests(unittest.TestCase):
             request_ids.add(int(parts[1]))
         self.assertEqual(request_ids, {2, 3, 4, 5, 6})
         self.assertEqual(pages['effective_count'], 10)
-        self.assertIs(pages['truncated'], False)
+        self.assertIs(pages['truncated'], True)
+        self.assertIs(pages['pagination_truncated'], True)
         self.assertNotIn(ENV_TOKEN, json.dumps(pages))
 
         configured = self.configure_stub(
@@ -1721,9 +1763,55 @@ class McpConnectorTests(unittest.TestCase):
         self.assertEqual(result['status'], 'healthy')
         self.assertEqual(result['tools'], ['tool_a', 'tool_b'])
         self.assertEqual(result['effective_tools'], ['tool_a', 'tool_b'])
+        self.assertIs(result['truncated'], False)
+        self.assertIs(result['pagination_truncated'], False)
         self.assertEqual(len(calls), 4)
         self.assertEqual([call['json']['method'] for call in calls],
                          ['initialize', 'notifications/initialized', 'tools/list', 'tools/list'])
+        self.assertNotIn(HTTP_TOKEN, json.dumps(result))
+        self.assertIs(inits[0]['kwargs']['follow_redirects'], False)
+        self.assertIs(inits[0]['kwargs']['trust_env'], False)
+
+    def test_discover_http_pagination_cap_marks_truncated(self):
+        self.write_env({'HTTP_TOKEN': HTTP_TOKEN})
+        self.seed(mcp_servers={
+            'remote': {
+                'url': 'https://mcp.example.test/rpc',
+                'headers': {'Authorization': 'Bearer ${env:HTTP_TOKEN}'},
+                'tools': {'include': ['tool_*'], 'exclude': []},
+                'enabled': True,
+            },
+        })
+
+        def handler(method, url, payload, headers):
+            name = payload.get('method')
+            if name == 'initialize':
+                return FakeHttpResponse(200, json.dumps({
+                    'jsonrpc': '2.0', 'id': 1,
+                    'result': {'protocolVersion': '2025-06-18',
+                               'serverInfo': {'name': 'pager', 'version': '1'}},
+                }))
+            if name == 'notifications/initialized':
+                return FakeHttpResponse(204, b'', 'application/json')
+            if name == 'tools/list':
+                rid = payload.get('id')
+                self.assertLessEqual(rid, 6)
+                return FakeHttpResponse(200, json.dumps({
+                    'jsonrpc': '2.0', 'id': rid,
+                    'result': {'tools': [{'name': 'tool_%d' % rid}],
+                               'nextCursor': 'next-%d' % rid},
+                }))
+            raise AssertionError('unexpected method')
+
+        with self.http_mock(handler) as (calls, inits):
+            result = b.discover_mcp_connector('alpha', 'remote', timeout_seconds=4)
+        self.assertEqual(result['status'], 'healthy')
+        self.assertEqual(result['tools'], ['tool_2', 'tool_3', 'tool_4', 'tool_5', 'tool_6'])
+        self.assertIs(result['truncated'], True)
+        self.assertIs(result['pagination_truncated'], True)
+        self.assertEqual(len(calls), 7)
+        self.assertEqual([call['json'].get('id') for call in calls[2:]],
+                         [2, 3, 4, 5, 6])
         self.assertNotIn(HTTP_TOKEN, json.dumps(result))
         self.assertIs(inits[0]['kwargs']['follow_redirects'], False)
         self.assertIs(inits[0]['kwargs']['trust_env'], False)
