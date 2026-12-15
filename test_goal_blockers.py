@@ -538,6 +538,64 @@ class GoalBlockerGetTests(GoalBlockerTests):
         self.assert_bounded(result)
         self.assertEqual(self.audit_bytes(), audit_before)
 
+    def test_extended_secret_formats_and_plain_gate_commands_redacted(self):
+        github_secret = 'ghp_abcdefgh12345678'
+        slack_secret = 'xoxb-123456-abcdef'
+        discord_webhook = (
+            'https://discord.com/api/webhooks/123456/discord-hook-secret')
+        slack_webhook = (
+            'https://hooks.slack.com/services/T000/B000/slack-hook-secret')
+        generic_webhook = (
+            'https://hooks.example.test/api/webhooks/42/generic-hook-secret')
+        secrets = (
+            github_secret, slack_secret, discord_webhook,
+            'discord-hook-secret', slack_webhook, 'slack-hook-secret',
+            generic_webhook, 'generic-hook-secret',
+            'plain-gate-command-secret')
+        self.seed_goal('sess-extended-redact', {
+            'goal': (
+                f'Extended redaction {github_secret} {slack_secret} '
+                f'{discord_webhook} {slack_webhook} {generic_webhook}'),
+            'status': 'paused',
+            'turns_used': 1,
+            'max_turns': 3,
+            'paused_reason': (
+                'quality gate failed: pytest --file plain-gate-command-secret'),
+            'last_reason': f'Progress {github_secret} {generic_webhook}',
+            'gates': [{
+                'command': 'pytest plain-gate-command-secret',
+                'attempts': 1,
+                'last_exit_code': 1,
+            }],
+        })
+        self.seed_run_states([self.run_state_row(
+            request_id='req-extended', run_id='run-extended',
+            session_id='sess-extended-redact',
+            progress_json=json.dumps({
+                'session_id': 'sess-extended-redact',
+                'last_completed_step': (
+                    f'Step {slack_secret} {slack_webhook} '
+                    'token=extended-step-secret'),
+                'saved_progress': True,
+            }),
+            updated_at='2026-02-01T00:00:00+00:00',
+        )])
+        secrets = secrets + ('extended-step-secret',)
+        before = snapshot_tree(self.root)
+        with self.read_only_boundary():
+            result = b.get_bot_goal_blocker('alpha', 'sess-extended-redact')
+            listing = b.list_bot_goal_blockers('alpha')
+        self.assertEqual(snapshot_tree(self.root), before)
+        self.assertEqual(result['blocker']['kind'], 'quality_gate')
+        self.assertIn('[REDACTED]', result['blocker']['reason'])
+        self.assertNotIn('pytest', result['blocker']['reason'])
+        self.assertNotIn('plain-gate-command-secret',
+                         result['blocker']['reason'])
+        self.assertEqual(result['goal']['gates'][0]['command'], '[REDACTED]')
+        self.assertIn('[REDACTED]', result['checkpoint']['last_completed_step'])
+        self.assert_no_secrets([result, listing], secrets)
+        self.assert_bounded(result)
+
     # ------------------------------------------------------------------ blocker kinds
 
     def test_active_normal_done_and_cleared_have_no_blocker(self):
@@ -771,19 +829,42 @@ class GoalBlockerGetTests(GoalBlockerTests):
                       blocked['resume_condition'])
         self.assertIn('/goal resume', blocked['resume_condition'])
 
-        # status='blocked' is not a Hermes GoalState status and must fail closed.
+        # Native status='blocked' is handled safely without resuming the goal.
         self.seed_goal('status-blocked', {
-            'goal': 'Raw blocked status',
+            'goal': 'Raw blocked status token=blocked-status-goal-secret',
             'status': 'blocked',
             'turns_used': 1,
             'max_turns': 2,
+            'paused_reason': 'missing dependency status-blocked token=blocked-status-reason',
         })
         before = snapshot_tree(self.root)
         with self.read_only_boundary():
-            with self.assertRaisesRegex(
-                    b.BridgeError, 'Goal state is malformed or unsafe'):
-                b.get_bot_goal_blocker('alpha', 'status-blocked')
+            blocked_status = b.get_bot_goal_blocker('alpha', 'status-blocked')
+            blocked_list = b.list_bot_goal_blockers('alpha')
         self.assertEqual(snapshot_tree(self.root), before)
+        self.assertTrue(blocked_status['found'])
+        self.assertEqual(blocked_status['status'], 'blocked')
+        self.assertTrue(blocked_status['blocked'])
+        self.assertEqual(blocked_status['blocker']['kind'], 'blocked')
+        self.assertIn('missing dependency status-blocked',
+                      blocked_status['blocker']['reason'])
+        self.assertIn('/goal resume', blocked_status['resume_condition'])
+        self.assertFalse(blocked_status['auto_resume'])
+        self.assertFalse(blocked_status['resumed'])
+        self.assertEqual(blocked_status['resume_actions_performed'], [])
+        self.assertEqual(blocked_status['action_taken'], 'none')
+        self.assertFalse(blocked_status['mutated'])
+        self.assertTrue(blocked_status['read_only'])
+        listed_blocked = [
+            row for row in blocked_list['blockers']
+            if row['session_id'] == 'status-blocked']
+        self.assertEqual(len(listed_blocked), 1)
+        self.assertEqual(listed_blocked[0]['status'], 'blocked')
+        self.assertTrue(listed_blocked[0]['blocked'])
+        self.assertEqual(listed_blocked[0]['blocker']['kind'], 'blocked')
+        self.assert_no_secrets(
+            [blocked_status, blocked_list],
+            ('blocked-status-goal-secret', 'blocked-status-reason'))
 
         # The public summary classifier also handles a blocked status defensively.
         derived = goal_blockers._blocker_identity({
@@ -998,7 +1079,9 @@ class GoalBlockerGetTests(GoalBlockerTests):
             ('no-goal', json.dumps({'status': 'active'})),
             ('goal-type', json.dumps({'goal': 123, 'status': 'active'})),
             ('bad-status', json.dumps({'goal': 'x', 'status': 'bogus'})),
-            ('blocked-status', json.dumps({'goal': 'x', 'status': 'blocked'})),
+            ('duplicate-key',
+             '{"goal":"x","status":"active","status":"paused"}'),
+            ('deep', '[' * 1500 + ']' * 1500),
             ('huge', 'x' * (g.MAX_GOAL_RAW + 1)),
             ('int-value', 12345),
             ('null-value', None),
@@ -1750,6 +1833,24 @@ class GoalBlockerCheckpointTests(GoalBlockerTests):
         self.write_db(run_path, ['CREATE TABLE other (id INTEGER);'], [])
         assert_native_fallback('run-bad-schema')
         self.remove_path(run_path)
+        mode_row = self.run_state_row(
+            session_id='sess-degrade',
+            progress_json=json.dumps({
+                'session_id': 'sess-degrade',
+                'last_completed_step': 'EXTERNAL_RUN_SECRET token=external-run-token',
+                'saved_progress': True,
+            }))
+        self.seed_run_states([mode_row], path=run_path, mode=0o666)
+        assert_native_fallback('run-world-writable')
+        os.chmod(run_path, 0o660)
+        assert_native_fallback('run-group-writable')
+        os.chmod(run_path, 0o600)
+        run_sidecar = Path(str(run_path) + '-wal')
+        run_sidecar.write_text('run sidecar')
+        os.chmod(run_sidecar, 0o666)
+        assert_native_fallback('run-world-writable-sidecar')
+        run_sidecar.unlink()
+        self.remove_path(run_path)
 
         # operations store untrusted symlink / hardlink / sidecar / corrupt / bad schema.
         self.remove_path(ops_path)
@@ -1777,6 +1878,21 @@ class GoalBlockerCheckpointTests(GoalBlockerTests):
         ops_path.unlink()
         self.write_db(ops_path, ['CREATE TABLE other (id INTEGER);'], [])
         assert_native_fallback('ops-bad-schema')
+        self.remove_path(ops_path)
+        mode_op = self.op_row(
+            session_id='sess-degrade',
+            result=json.dumps({
+                'last_completed_step': 'EXTERNAL_OPS_SECRET token=external-ops-token'}))
+        self.seed_operations([mode_op], path=ops_path, mode=0o666)
+        assert_native_fallback('ops-world-writable')
+        os.chmod(ops_path, 0o660)
+        assert_native_fallback('ops-group-writable')
+        os.chmod(ops_path, 0o600)
+        ops_sidecar = Path(str(ops_path) + '-wal')
+        ops_sidecar.write_text('ops sidecar')
+        os.chmod(ops_sidecar, 0o666)
+        assert_native_fallback('ops-world-writable-sidecar')
+        ops_sidecar.unlink()
         self.remove_path(ops_path)
 
         # A world-writable store directory fails closed safely without disclosure.
@@ -1923,6 +2039,7 @@ class GoalBlockerCheckpointTests(GoalBlockerTests):
             ('deep', '[' * 1500 + ']' * 1500, None),
             ('invalid-json', '{"last_completed_step": broken token=ops-corrupt-secret', None),
             ('non-dict', json.dumps(['not', 'a', 'dict']), None),
+            ('duplicate', '{"last_completed_step":"a","last_completed_step":"b"}', None),
             ('nan-constant', '{"summary": NaN}', None),
             ('non-text', 12345, None),
         ]

@@ -69,6 +69,11 @@ QUALITY_GATE_RE = re.compile(
 SESSIONISH_RE = re.compile(r'[A-Za-z0-9][A-Za-z0-9._:@/+-]{0,127}\Z')
 COMMAND_MARKER_RE = re.compile(r'\s*\$\s*')
 COMMAND_FIELD_RE = re.compile(r'\b(command|cmd)\s*[:=]\s*.*\Z', re.I)
+SHELL_COMMAND_RE = re.compile(
+    r'\b(?:bash|sh|zsh|fish|curl|wget|python[0-9.]*|node|npm|npx|pytest|'
+    r'make|go|git|rg|grep|sed|awk|cat|echo|printf|rm|cp|mv|chmod|chown|'
+    r'sudo|docker|kubectl|helm|terraform|ansible|ssh|scp)\b[^\n\r]*\Z',
+    re.I)
 BUDGET_WORDS = (
     'budget', 'exhaust', 'limit', 'max_turns', 'out of turns', 'turns used',
     'turn limit', 'turn_limit', 'token limit', 'token_limit', 'time limit',
@@ -192,6 +197,8 @@ def _sanitize_quality_reason(raw, summary):
     text = raw or ''
     text = COMMAND_MARKER_RE.split(text, maxsplit=1)[0]
     text = COMMAND_FIELD_RE.sub(r'\1 [REDACTED]', text).strip()
+    if '[REDACTED]' not in text:
+        text = SHELL_COMMAND_RE.sub('[REDACTED]', text).strip()
     text = text.rstrip(':; ').strip()
     text = _strip_reason_prefix(text)
     if not text and _native_gate_failed(summary):
@@ -206,9 +213,7 @@ def _public_summary(summary):
     public = dict(summary)
     for key in ('paused_reason', 'last_reason'):
         value = public.get(key)
-        if (isinstance(value, str) and QUALITY_GATE_RE.search(value)
-                and (COMMAND_MARKER_RE.search(value)
-                     or COMMAND_FIELD_RE.search(value))):
+        if isinstance(value, str) and QUALITY_GATE_RE.search(value):
             public[key] = _sanitize_quality_reason(value, summary)
     return public
 
@@ -392,11 +397,45 @@ def _blocker_identity(summary, state, now_ts, run_state=None):
 # Native goal state (strict read-only)
 # --------------------------------------------------------------------------------------
 
+def _unique_object(pairs):
+    out = {}
+    for key, value in pairs:
+        if key in out:
+            raise ValueError('duplicate key')
+        out[key] = value
+    return out
+
+
+def _parse_goal_state_safe(raw):
+    """Parse bounded native goal state, allowing Hermes status 'blocked'."""
+    if not isinstance(raw, str) or len(raw) > goals.MAX_GOAL_RAW:
+        return None
+    try:
+        data = json.loads(raw, object_pairs_hook=_unique_object)
+    except (TypeError, ValueError, RecursionError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    goal = data.get('goal')
+    if not isinstance(goal, str) or not goal.strip():
+        return None
+    status = data.get('status', 'active')
+    if status not in goals.GOAL_STATUSES and status != 'blocked':
+        return None
+    return data
+
+
+def _public_goal_summary(state):
+    summary = goals._public_goal_summary(state)
+    if summary is None:
+        return None
+    if isinstance(state, dict) and state.get('status') == 'blocked':
+        summary['status'] = 'blocked'
+    return summary
+
+
 def _read_goal_record_strict(home, session_id):
     """Read a native goal record, distinguishing missing from malformed/unsafe."""
-    record = goals._read_goal_record(home, session_id)
-    if record is not None:
-        return record
     path = home / 'state.db'
     if not goals._present(path):
         return None
@@ -405,16 +444,65 @@ def _read_goal_record_strict(home, session_id):
             return None
         try:
             row = db.execute(
-                'SELECT value FROM state_meta WHERE key = ? LIMIT 1',
-                ('goal:' + session_id,)).fetchone()
+                "SELECT value FROM state_meta WHERE key = ? "
+                "AND typeof(value) = 'text' AND length(value) <= ? LIMIT 1",
+                ('goal:' + session_id, goals.MAX_GOAL_RAW)).fetchone()
+            if row is None:
+                present = db.execute(
+                    'SELECT 1 FROM state_meta WHERE key = ? LIMIT 1',
+                    ('goal:' + session_id,)).fetchone()
+                if present is None:
+                    return None
+                raise b.BridgeError('Goal state is malformed or unsafe')
         except sqlite3.Error:
             raise b.BridgeError(
                 'Profile database is unavailable or has an unsupported schema'
             ) from None
-    if row is None:
-        return None
-    # The key exists but failed the safe native-state parser: fail closed.
-    raise b.BridgeError('Goal state is malformed or unsafe')
+    raw = row['value']
+    state = _parse_goal_state_safe(raw)
+    if state is None:
+        raise b.BridgeError('Goal state is malformed or unsafe')
+    return dict(state=state, raw=raw, status=state.get('status', 'active'))
+
+
+def _read_goal_records_safe(home):
+    path = home / 'state.db'
+    if not goals._present(path):
+        return [], False
+    with b._read_sqlite(path, allow_closed_wal=True) as db:
+        if not {'key', 'value'} <= goals._state_meta_columns(db):
+            return [], False
+        try:
+            rows = db.execute(
+                "SELECT key, value FROM state_meta WHERE key GLOB 'goal:*' "
+                "AND typeof(key) = 'text' AND length(key) <= ? "
+                "AND typeof(value) = 'text' AND length(value) <= ? "
+                'ORDER BY key LIMIT ?',
+                (goals.MAX_GOAL_KEY_CHARS, goals.MAX_GOAL_RAW,
+                 MAX_GOAL_ROWS + 1)).fetchall()
+        except sqlite3.Error:
+            raise b.BridgeError(
+                'Profile database is unavailable or has an unsupported schema'
+            ) from None
+    truncated = len(rows) > MAX_GOAL_ROWS
+    records = []
+    for row in rows[:MAX_GOAL_ROWS]:
+        key = row['key']
+        if not isinstance(key, str) or not key.startswith('goal:'):
+            continue
+        session_id = key[5:]
+        if not b.SESSION_ID.fullmatch(session_id):
+            continue
+        state = _parse_goal_state_safe(row['value'])
+        if state is None:
+            continue
+        records.append(dict(
+            session_id=session_id,
+            state=state,
+            raw=row['value'],
+            status=state.get('status', 'active'),
+        ))
+    return records, truncated
 
 
 # --------------------------------------------------------------------------------------
@@ -604,7 +692,8 @@ def _trusted_sidecars(path):
         except OSError:
             return False
         if (stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode)
-                or info.st_uid != os.getuid() or info.st_nlink != 1):
+                or info.st_uid != os.getuid() or info.st_nlink != 1
+                or stat.S_IMODE(info.st_mode) & 0o022):
             return False
     return True
 
@@ -616,7 +705,8 @@ def _load_operations_row(name, session_id):
     except (FileNotFoundError, OSError):
         return None
     if (stat.S_ISLNK(base_info.st_mode) or not stat.S_ISDIR(base_info.st_mode)
-            or base_info.st_uid != os.getuid()):
+            or base_info.st_uid != os.getuid()
+            or stat.S_IMODE(base_info.st_mode) & 0o022):
         return None
     path = base / 'operations.db'
     try:
@@ -624,7 +714,8 @@ def _load_operations_row(name, session_id):
     except (FileNotFoundError, OSError):
         return None
     if (stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode)
-            or info.st_uid != os.getuid() or info.st_nlink != 1):
+            or info.st_uid != os.getuid() or info.st_nlink != 1
+            or stat.S_IMODE(info.st_mode) & 0o022):
         return None
     if not _trusted_sidecars(path):
         return None
@@ -677,7 +768,7 @@ def _operations_result_step(raw):
     if not isinstance(raw, str) or not raw or len(raw) > MAX_OPERATIONS_RESULT:
         return None
     try:
-        data = json.loads(raw)
+        data = run_budgets._loads_strict(raw)
     except (TypeError, ValueError, RecursionError):
         return None
     if not isinstance(data, dict):
@@ -822,7 +913,7 @@ def get_bot_goal_blocker(bot: str, session_id: str) -> dict:
         )
 
     state = record['state']
-    summary = goals._public_goal_summary(state)
+    summary = _public_goal_summary(state)
     if summary is None:
         raise b.BridgeError('Goal state is malformed or unsafe')
     run_states = _load_run_states(name)
@@ -867,7 +958,7 @@ def list_bot_goal_blockers(bot: str, limit: int = 50) -> dict:
     name, home = goals._authorize_bot(bot, 'read')
     if type(limit) is not int or isinstance(limit, bool) or not 1 <= limit <= 100:
         raise b.BridgeError('limit must be an integer from 1 to 100')
-    records, scan_truncated = goals._read_goal_records(home)
+    records, scan_truncated = _read_goal_records_safe(home)
     guards = goals._read_guard_records(name)
     run_states = _load_run_states(name)
     now_ts = time.time()
@@ -877,7 +968,7 @@ def list_bot_goal_blockers(bot: str, limit: int = 50) -> dict:
     for record in records[:MAX_GOAL_ROWS]:
         session_id = record['session_id']
         state = record['state']
-        summary = goals._public_goal_summary(state)
+        summary = _public_goal_summary(state)
         if summary is None:
             continue
         matched = _match_run_state(run_states, session_id)

@@ -184,9 +184,8 @@ def _trusted_base(create=False):
     except OSError:
         raise b.BridgeError('Cannot inspect private bridge state directory') from None
     if (stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode)
-            or info.st_uid != os.getuid()):
-        raise b.BridgeError('Refusing private bridge state directory: untrusted directory')
-    if create and stat.S_IMODE(info.st_mode) & 0o077:
+            or info.st_uid != os.getuid()
+            or stat.S_IMODE(info.st_mode) & (0o077 if create else 0o022)):
         raise b.BridgeError('Refusing private bridge state directory: untrusted directory')
     return base
 
@@ -662,7 +661,8 @@ def _read_state_rows(bot, request_id='', run_id='', limit=MAX_STATES):
     except OSError:
         return [], False, 'Run budget state store is unavailable or untrusted'
     if (stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode)
-            or info.st_uid != os.getuid() or info.st_nlink != 1):
+            or info.st_uid != os.getuid() or info.st_nlink != 1
+            or stat.S_IMODE(info.st_mode) & 0o022):
         return [], False, 'Run budget state store is unavailable or untrusted'
     for suffix in ('-wal', '-shm'):
         sidecar = str(path) + suffix
@@ -673,7 +673,8 @@ def _read_state_rows(bot, request_id='', run_id='', limit=MAX_STATES):
         except OSError:
             return [], False, 'Run budget state store is unavailable or untrusted'
         if (stat.S_ISLNK(side_info.st_mode) or not stat.S_ISREG(side_info.st_mode)
-                or side_info.st_uid != os.getuid() or side_info.st_nlink != 1):
+                or side_info.st_uid != os.getuid() or side_info.st_nlink != 1
+                or stat.S_IMODE(side_info.st_mode) & 0o022):
             return [], False, 'Run budget state store is unavailable or untrusted'
     wanted = (
         'bot', 'request_id', 'run_id', 'session_id', 'budget_revision',
