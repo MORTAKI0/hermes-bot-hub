@@ -197,7 +197,8 @@ def _parse_profile_config(content):
     except Exception:
         # Parser errors can quote the private config; keep them opaque.
         raise b.BridgeError('Cannot read profile config') from None
-    config = config or {}
+    if config is None:
+        config = {}
     if not isinstance(config, dict):
         raise b.BridgeError('Invalid profile config')
     return config
@@ -318,8 +319,7 @@ def _clean_scalar(parts):
     return value
 
 
-def _split_inline_list(value):
-    parts = []
+def _iter_inline_list(value):
     current = []
     quote = None
     for ch in value:
@@ -331,13 +331,16 @@ def _split_inline_list(value):
             quote = ch
             current.append(ch)
         elif ch == ',':
-            parts.append(''.join(current))
+            yield ''.join(current)
             current = []
         else:
             current.append(ch)
     if current or value.endswith(','):
-        parts.append(''.join(current))
-    return parts
+        yield ''.join(current)
+
+
+def _split_inline_list(value):
+    return list(_iter_inline_list(value))
 
 
 def _parse_list_field(parts):
@@ -351,9 +354,9 @@ def _parse_list_field(parts):
         elif item == '-':
             continue
         if item.startswith('[') and item.endswith(']'):
-            pieces = _split_inline_list(item[1:-1])
+            pieces = _iter_inline_list(item[1:-1])
         else:
-            pieces = _split_inline_list(item)
+            pieces = _iter_inline_list(item)
         for piece in pieces:
             value = piece.strip()[:MAX_LIST_ITEM_CHARS]
             if len(value) >= 2 and value[0] in ('"', "'") and value[-1] == value[0]:

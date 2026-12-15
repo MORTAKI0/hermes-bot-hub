@@ -502,6 +502,16 @@ class ContextAuditTests(unittest.TestCase):
             result = self.audit()
         self.assertLessEqual(len(self.skill_row(result, 'many')['frontmatter_keys']), 2)
 
+    def test_inline_list_values_are_bounded_and_quoted_commas_preserved(self):
+        content = ('---\nname: Many\nkeywords: [' +
+                   ','.join(f'k{index}' for index in range(100)) + ']\n---\n')
+        with mock.patch.object(context_audit, 'MAX_LIST_ITEMS', 3):
+            meta = context_audit._parse_skill_metadata(content)
+        self.assertEqual(meta['keywords'], ['k0', 'k1', 'k2'])
+        self.assertEqual(
+            context_audit._parse_list_field(['[a, "b, c", d]']),
+            ['a', 'b, c', 'd'])
+
     def test_skill_symlink_and_hardlink_paths_fail_closed(self):
         outside = self.root / 'outside-skills'
         outside.mkdir()
@@ -598,6 +608,54 @@ class ContextAuditTests(unittest.TestCase):
         self.assertEqual(result['summary']['trimming_suggestions_count'], 1)
         blob = self.blob(result)
         for raw in ('security boundary', 'friendly hello', required, optional):
+            self.assertNotIn(raw, blob)
+
+    def test_task_with_two_overlapping_skills_retains_required_guidance(self):
+        required = 'Always verify the security boundary before release.'
+        optional = 'Greet the reviewer with a friendly hello.'
+        self.skill(
+            'alpha/review',
+            'name: Review One\ndescription: security review checklist',
+            '- ' + required + '\n' + optional + '\n')
+        self.skill(
+            'beta/review',
+            'name: Review Two\ndescription: security review helper',
+            '- always verify the `security` boundary before release!\n'
+            '- greet the reviewer with a friendly hello!\n')
+        before = self.snapshot()
+
+        result = self.audit(task='security review')
+
+        self.assertEqual(self.snapshot(), before)
+        rows = {row['skill']: row for row in result['skills']}
+        self.assertEqual(set(rows), {'alpha/review', 'beta/review'})
+        for row in rows.values():
+            self.assertTrue(row['indexed'])
+            self.assertTrue(row['loaded'])
+            self.assertIn('task_keyword_match', row['selection_reasons'])
+            self.assertGreater(row['relevance_score'], 0)
+
+        self.assertEqual(len(result['duplicates']), 2)
+        by_required = {group['required']: group for group in result['duplicates']}
+        self.assertEqual(set(by_required), {True, False})
+        required_hash = by_required[True]['line_hash']
+        optional_hash = by_required[False]['line_hash']
+        self.assertEqual(by_required[True]['recommended_action'], 'keep_all_required')
+        self.assertEqual(by_required[False]['recommended_action'], 'deduplicate_optional')
+        self.assertEqual(len(result['retained_required']), 1)
+        self.assertEqual(result['retained_required'][0]['line_hash'], required_hash)
+
+        self.assertEqual(len(result['trimming_suggestions']), 1)
+        suggestion = result['trimming_suggestions'][0]
+        self.assertEqual(suggestion['line_hashes'], [optional_hash])
+        self.assertNotIn(required_hash, suggestion['line_hashes'])
+        self.assertTrue(suggestion['required_preserved'])
+        self.assertTrue(suggestion['review_only'])
+        self.assertFalse(suggestion['applied'])
+        self.assertTrue(result['review_only'])
+        self.assertFalse(result['applied'])
+        blob = self.blob(result)
+        for raw in (required, optional, 'security boundary', 'friendly hello'):
             self.assertNotIn(raw, blob)
 
     def test_conflicting_polarity_guidance_is_flagged_for_review(self):
@@ -843,9 +901,11 @@ class ContextAuditTests(unittest.TestCase):
         with self.assertRaises(b.BridgeError):
             self.audit()
 
-        (self.home / 'config.yaml').write_text('"just a string"')
-        with self.assertRaises(b.BridgeError):
-            self.audit()
+        for raw in ('"just a string"', '[]', 'false', '0', '""'):
+            with self.subTest(config=raw):
+                (self.home / 'config.yaml').write_text(raw)
+                with self.assertRaises(b.BridgeError):
+                    self.audit()
 
         outside = self.root / 'outside-config.yaml'
         outside.write_text(json.dumps({'model': {'provider': 'old'}}))
