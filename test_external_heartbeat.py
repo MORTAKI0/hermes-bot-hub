@@ -1524,7 +1524,10 @@ class ExternalHeartbeatTests(Wave1Tests):
     # ------------------------------------------------------------------
     def test_mcp_catalog_and_heartbeat_schemas(self):
         tools = {tool.name: tool for tool in asyncio.run(b.mcp.list_tools())}
-        self.assertEqual(len(tools), 86)
+        self.assertEqual(len(tools), 89)
+        for name in ('list_mcp_connectors', 'configure_mcp_connector',
+                     'discover_mcp_connector'):
+            self.assertIn(name, tools)
         for name in ('ingest_gateway_heartbeat_observation',
                      'get_external_heartbeat_status', 'add_kanban_dependency',
                      'remove_kanban_dependency', 'request_kanban_review',
