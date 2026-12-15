@@ -206,8 +206,11 @@ def _redact_bound(value, limit):
     return cleaned
 
 
-def _clean_single_line(value, *, label, max_len, required=True):
-    if not isinstance(value, str) or len(value) > max_len or not _valid_utf8(value):
+def _clean_single_line(value, *, label, max_len, required=True, bound=False):
+    if not isinstance(value, str) or not _valid_utf8(value):
+        raise b.BridgeError(f'Invalid {label}')
+    limit = MAX_STRING if bound else max_len
+    if len(value) > limit:
         raise b.BridgeError(f'Invalid {label}')
     if _has_control(value):
         raise b.BridgeError(f'Invalid {label}')
@@ -795,11 +798,19 @@ def export_workflow_recipe(bot: str, name: str = '') -> dict:
             recipe_name = _sanitize_default_name(title) or _sanitize_default_name(bot_name)
         recipe_name = _validate_recipe_name(recipe_name, required=True)
 
-    role_title = None
+    fallback_title = (
+        _redact_bound(recipe_name, MAX_TITLE_CHARS).strip()
+        or recipe_name[:MAX_TITLE_CHARS])
     if isinstance(title, str) and title.strip():
-        role_title = _clean_single_line(title.strip(), label='role title', max_len=MAX_TITLE_CHARS)
+        # Hand-edited profiles may carry an overlong title; bound it like the
+        # description and soul instead of failing an otherwise exportable bot.
+        role_title = (
+            _clean_single_line(
+                title.strip(), label='role title', max_len=MAX_TITLE_CHARS,
+                required=False, bound=True).strip()
+            or fallback_title)
     else:
-        role_title = _redact_bound(recipe_name, MAX_TITLE_CHARS).strip() or recipe_name[:MAX_TITLE_CHARS]
+        role_title = fallback_title
     if isinstance(description, str):
         role_description = _clean_text(
             description.strip(), label='role description', max_len=MAX_DESCRIPTION_CHARS,
@@ -1470,8 +1481,8 @@ def _replay_result(metadata, name, digest):
         connector_requirements=len(connectors),
     )
     receipt = _build_import_receipt(name, 'success', revision=revision)
-    policy_registered = bool(metadata.get('policy_registered'))
-    policy_auto_register = bool(metadata.get('policy_auto_register'))
+    policy_registered = metadata.get('policy_registered') is True
+    policy_auto_register = metadata.get('policy_auto_register') is True
     return dict(
         manifest_version=MANIFEST_VERSION,
         recipe_digest=digest,
@@ -1566,6 +1577,7 @@ def import_workflow_recipe(
             applied=False,
             dry_run=True,
             would_create_draft=True,
+            parked=False,
             disabled=True,
             will_park=True,
             policy_auto_register=policy_auto_register,

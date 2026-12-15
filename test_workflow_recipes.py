@@ -254,6 +254,25 @@ class WorkflowRecipesTests(unittest.TestCase):
         self.assertEqual(r.export_workflow_recipe('beta')['recipe']['role']['title'],
                          'beta')
 
+    def test_export_bounds_overlong_hand_edited_title_but_import_still_validates(self):
+        long_title = 'Long title ' + 'X' * 200 + ' token=TITLESECRET123'
+        self.write(self.home / 'profile.yaml', json.dumps({
+            'ui_meta': {'hermes-bots': {'title': long_title}},
+            'description': 'Safe description',
+        }))
+        manifest = r.export_workflow_recipe('alpha', 'long-title')
+        role = manifest['recipe']['role']
+        self.assertLessEqual(len(role['title']), r.MAX_TITLE_CHARS)
+        self.assertEqual(role['title'], ('Long title ' + 'X' * 200)[:r.MAX_TITLE_CHARS])
+        self.assertNotIn('TITLESECRET123', json.dumps(manifest))
+        preview = r.import_workflow_recipe(manifest, 'draft-preview')
+        self.assertEqual(preview['title'], role['title'])
+        invalid = self.recipe_with(lambda m: m['recipe']['role'].update(
+            title='T' * (r.MAX_TITLE_CHARS + 1)))
+        with self.assertRaisesRegex(b.BridgeError, 'title must be at most 64 characters'):
+            r.import_workflow_recipe(invalid, 'draft-preview')
+        self.assertFalse((b.PROFILES / 'draft-preview').exists())
+
     def test_export_skills_only_skill_md_sorted_helper_excluded(self):
         skills = self.manifest['recipe']['skills']
         self.assertEqual([s['name'] for s in skills],
@@ -403,6 +422,7 @@ class WorkflowRecipesTests(unittest.TestCase):
         self.assertFalse(preview['applied'])
         self.assertTrue(preview['dry_run'])
         self.assertTrue(preview['would_create_draft'])
+        self.assertIs(preview['parked'], False)
         self.assertTrue(preview['disabled'])
         self.assertTrue(preview['will_park'])
         self.assertFalse(preview['policy_auto_register'])
@@ -1205,11 +1225,15 @@ class WorkflowRecipesTests(unittest.TestCase):
         metadata['import_result']['title'] = 'sk-replaysecret123'
         metadata['import_result']['tampered'] = 'PLAINTEXT_REPLAY_SECRET'
         metadata['receipt'] = {'error': 'token=RECEIPTSECRET'}
+        metadata['policy_registered'] = 'tampered-truthy'
+        metadata['policy_auto_register'] = 1
         meta_path.write_text(json.dumps(metadata))
         second = self.apply(self.manifest, 'draft-replay', request_id='req-tamper')
         serialized = json.dumps(second)
         self.assertTrue(second['replayed'])
         self.assertTrue(second['applied'])
+        self.assertIs(second['policy_registered'], False)
+        self.assertIs(second['policy_auto_register'], False)
         self.assertEqual(second['title'], 'Release Radar token=[REDACTED]')
         for token in ('sk-replaysecret123', 'PLAINTEXT_REPLAY_SECRET',
                       'RECEIPTSECRET'):
