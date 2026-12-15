@@ -2304,7 +2304,10 @@ class ReplayLabTests(unittest.TestCase):
 
     def test_mcp_catalog_registers_run_replay_experiment_and_schema(self):
         tools = {tool.name: tool for tool in asyncio.run(b.mcp.list_tools())}
-        self.assertEqual(len(tools), 95)
+        self.assertEqual(len(tools), 99)
+        for _collector_tool in ('list_job_collectors', 'run_approved_collector',
+                                'create_collector_job', 'get_collector_job'):
+            self.assertIn(_collector_tool, tools)
         self.assertIn('run_replay_experiment', tools)
         self.assertTrue(callable(getattr(b, 'run_replay_experiment')))
         schema = tools['run_replay_experiment'].inputSchema
