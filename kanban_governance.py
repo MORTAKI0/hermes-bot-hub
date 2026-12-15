@@ -392,13 +392,15 @@ def _write_db():
     if not _sidecars_trusted(path):
         raise b.BridgeError('Refusing private review store: untrusted sidecar')
     try:
-        fd = os.open(path, os.O_CREAT | os.O_RDWR | getattr(os, 'O_NOFOLLOW', 0), 0o600)
+        fd = os.open(path, os.O_CREAT | os.O_RDWR | getattr(os, 'O_NOFOLLOW', 0)
+                     | getattr(os, 'O_NONBLOCK', 0), 0o600)
     except OSError:
         raise b.BridgeError('Cannot open private review store') from None
     try:
         info = os.fstat(fd)
         if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
-                or info.st_nlink != 1):
+                or info.st_nlink != 1
+                or stat.S_IMODE(info.st_mode) & 0o077):
             raise b.BridgeError('Refusing private review store: untrusted file')
         try:
             os.fchmod(fd, 0o600)
@@ -428,11 +430,21 @@ def _write_db():
     db.row_factory = sqlite3.Row
     try:
         try:
-            db.executescript(REVIEW_SCHEMA)
+            existing_tables = {row['name'] for row in db.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table'")}
         except sqlite3.Error:
             raise b.BridgeError('Private review store schema is unavailable') from None
-        if not _store_schema_trusted(db):
-            raise b.BridgeError('Refusing private review store: untrusted schema')
+        if existing_tables:
+            if (not existing_tables <= set(TABLE_FIELDS) | {'sqlite_sequence'}
+                    or not _store_schema_trusted(db)):
+                raise b.BridgeError('Refusing private review store: untrusted schema')
+        else:
+            try:
+                db.executescript(REVIEW_SCHEMA)
+            except sqlite3.Error:
+                raise b.BridgeError('Private review store schema is unavailable') from None
+            if not _store_schema_trusted(db):
+                raise b.BridgeError('Refusing private review store: untrusted schema')
         try:
             with db:
                 yield db
@@ -502,10 +514,11 @@ def _read_records(table, card_id, limit=RECENT):
         return [], 'unavailable'
     try:
         with b._read_sqlite(path, allow_closed_wal=True) as db:
-            state = _store_table_state(db, table)
-            if state == 'missing':
+            tables = {row['name'] for row in db.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table'")}
+            if not tables:
                 return [], 'not_present'
-            if state != 'ok':
+            if not _store_schema_trusted(db):
                 return [], 'unavailable'
             selected_parts = []
             for field in fields:
@@ -983,6 +996,12 @@ def request_kanban_review(card_id: str, revision: str, summary: str = '',
     if card_revision_now is None:
         return dict(code='card_not_found', applied=False)
     reviewer = _resolve_reviewer(card, reviewer_bot)
+    if reviewer_bot.strip():
+        model = card.get('model_override')
+        provider = card.get('provider_override')
+        if (model and w.policy() is not None
+                and (not provider or not w.model_allowed(reviewer or '', provider, model))):
+            raise b.BridgeError('Policy denies the existing model override for this reviewer')
     if dry_run:
         return dict(card=k.public_row(card), reviewer=reviewer or None, revision=revision,
                     card_revision=card_revision_now, action='review_handoff',
@@ -1093,7 +1112,7 @@ def _completion_check(card_id, revision, *, apply=False, card_revision_now=None,
     """Return (refusal, card_revision, receipt) for a completion attempt."""
     receipts, store = _read_records('review_receipts', card_id, RECENT)
     if store != 'available':
-        if apply:
+        if store == 'unavailable' and apply:
             raise b.BridgeError(
                 'Private review store is unavailable; cannot verify the review receipt')
         return dict(code='review_receipt_required', store=store, applied=False), None, None

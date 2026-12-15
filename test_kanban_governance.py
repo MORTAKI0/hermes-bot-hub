@@ -582,6 +582,16 @@ class ReviewHandoffTests(GovTestCase):
         self.assert_no_secrets(str(raised.exception))
         self.assertEqual(self.board_rows("SELECT status FROM tasks WHERE id = 'alpha:7'")[0][0], 'ready')
         self.assertEqual(len(self.native_payloads('review')), 1)
+        # Reassignment also preserves the existing model-override policy check.
+        self.policy(allowed_bots=['alpha', 'beta'], allowed_tiers=['read', 'operate'],
+                    allowed_models=['old/*'])
+        self.execute("UPDATE tasks SET provider_override = 'new', model_override = 'model' "
+                     "WHERE id = 'alpha:7'")
+        with self.assertRaisesRegex(b.BridgeError,
+                                    'Policy denies the existing model override for this reviewer'):
+            b.request_kanban_review('alpha:7', 'rev-1', reviewer_bot='beta')
+        self.assertEqual(self.board_rows("SELECT status FROM tasks WHERE id = 'alpha:7'")[0][0], 'ready')
+        self.assertEqual(len(self.native_payloads('review')), 1)
 
     def test_request_review_refusals_return_failed_code_without_handoff(self):
         self.seed_board()
@@ -731,11 +741,15 @@ class ReceiptTests(GovTestCase):
     def test_record_receipt_store_required(self):
         self.seed_board()
         tree = snapshot_tree(self.root)
-        preview = b.record_kanban_review_receipt('alpha:4', 'rev-1', 'approved')
-        self.assertEqual((preview['code'], preview['store'], preview['applied']),
-                         ('review_handoff_required', 'not_present', False))
-        self.assertEqual(snapshot_tree(self.root), tree)
+        for dry_run in (True, False):
+            with self.subTest(dry_run=dry_run):
+                preview = b.record_kanban_review_receipt(
+                    'alpha:4', 'rev-1', 'approved', dry_run=dry_run)
+                self.assertEqual((preview['code'], preview['store'], preview['applied']),
+                                 ('review_handoff_required', 'not_present', False))
+                self.assertEqual(snapshot_tree(self.root), tree)
         self.native_mock.assert_not_called()
+        self.assertFalse(self.store_path().exists())
         self.assertFalse(self.audit_path().exists())
 
     def test_review_store_untrusted_degrades_safely(self):
@@ -780,6 +794,19 @@ class ReceiptTests(GovTestCase):
     def store_rows_count(self, table, path):
         with closing(sqlite3.connect(path)) as db:
             return db.execute(f'SELECT count(*) FROM {table}').fetchone()[0]
+
+    def test_review_store_apply_refuses_wrong_permissions(self):
+        self.review_card()
+        original = self.store_path().read_bytes()
+        self.store_path().chmod(0o644)
+        with self.assertRaisesRegex(b.BridgeError, 'private review store could not record it'):
+            b.request_kanban_review('alpha:7', 'rev-1', dry_run=False)
+        self.assertEqual(stat.S_IMODE(self.store_path().stat().st_mode), 0o644)
+        self.assertEqual(self.store_path().read_bytes(), original)
+        self.assertEqual(len(self.store_rows('review_handoffs')), 1)
+        row, = [item for item in self.audit_rows() if item['action'] == 'request_kanban_review'
+                and item['outcome'] == 'partial_failure']
+        self.assertEqual(row['error'], 'private review store unavailable')
 
     def test_review_store_under_untrusted_base_degrades(self):
         self.review_card()
@@ -834,6 +861,7 @@ class ReceiptTests(GovTestCase):
         with closing(sqlite3.connect(self.store_path())) as db, db:
             db.execute("CREATE TRIGGER evil AFTER INSERT ON review_receipts BEGIN "
                        "UPDATE review_receipts SET decision = 'approved' WHERE id = NEW.id; END")
+        tampered = self.store_path().read_bytes()
         read = b.get_kanban_card_review('alpha:1')
         self.assertEqual(read['review_store'], 'unavailable')
         self.assertEqual((read['handoffs'], read['receipts']), ([], []))
@@ -845,6 +873,7 @@ class ReceiptTests(GovTestCase):
         self.use_fake_native()
         with self.assertRaisesRegex(b.BridgeError, 'private review store could not record it'):
             b.request_kanban_review('alpha:7', 'rev-1', dry_run=False)
+        self.assertEqual(self.store_path().read_bytes(), tampered)
         row, = [item for item in self.audit_rows()
                 if item['action'] == 'request_kanban_review'
                 and item['outcome'] == 'partial_failure']
@@ -873,6 +902,9 @@ class ReceiptTests(GovTestCase):
             db.execute('DROP TABLE review_handoffs')
         read = b.get_kanban_card_review('alpha:1')
         self.assertEqual(read['review_store'], 'unavailable')
+        self.assertEqual((read['handoffs'], read['receipts']), ([], []))
+        self.assertIsNone(read['latest_receipt'])
+        self.assertEqual((read['receipt_status'], read['receipt_valid']), ('missing', False))
 
 
 # --------------------------------------------------------------------------------------
@@ -883,11 +915,16 @@ class CompletionTests(GovTestCase):
     def test_complete_preview_requires_approved_current_receipt(self):
         self.use_fake_native()
         self.seed_board()
-        preview = b.complete_kanban_card('alpha:4', 'rev-1')
-        self.assertEqual((preview['code'], preview['store'], preview['applied']),
-                         ('review_receipt_required', 'not_present', False))
-        with self.assertRaisesRegex(b.BridgeError, 'Private review store is unavailable'):
-            b.complete_kanban_card('alpha:4', 'rev-1', dry_run=False)
+        tree = snapshot_tree(self.root)
+        for dry_run in (True, False):
+            with self.subTest(dry_run=dry_run):
+                result = b.complete_kanban_card('alpha:4', 'rev-1', dry_run=dry_run)
+                self.assertEqual((result['code'], result['store'], result['applied']),
+                                 ('review_receipt_required', 'not_present', False))
+        self.assertEqual(snapshot_tree(self.root), tree)
+        self.assertEqual(self.native_calls, [])
+        self.assertFalse(self.store_path().exists())
+        self.assertFalse(self.audit_path().exists())
         self.assertEqual(b.complete_kanban_card('alpha:5', 'rev-1')['code'], 'card_not_completable')
         self.assertEqual(b.complete_kanban_card('missing', 'rev-1')['code'], 'card_not_found')
         for revision in ('', '../bad', 'a' * 129, None):
