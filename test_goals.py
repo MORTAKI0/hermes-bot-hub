@@ -488,15 +488,20 @@ class GoalsTestCase(unittest.TestCase):
 
         for tools in (None, [], 'terminal', ['terminal', ''],
                       ['Terminal'], ['bad tool'], ['bad/tool'], [123],
-                      [True], ['a' * 65], ['ok'] * 65):
+                      [True], ['a' * 65], ['ok'] * 65,
+                      ['terminal\n'], ['terminal\x00'], ['terminal\u202e'],
+                      ['t\u0435rminal']):
             with self.subTest(tools=tools):
                 with self.assertRaises(b.BridgeError):
                     core(**dict(base, allowed_tools=tools))
         deduped = core(**dict(
             base, allowed_tools=['terminal', 'file', 'terminal', 'file']))
         self.assertEqual(deduped['allowed_tools'], ['terminal', 'file'])
-        self.assertTrue(core(**dict(
-            base, allowed_tools=['mcp:vendor:tool']))['valid'])
+        with self.assertRaisesRegex(
+                b.BridgeError,
+                'Toolset is not a known Hermes toolset or explicitly enabled '
+                'by the bot profile: mcp:vendor:tool'):
+            core(**dict(base, allowed_tools=['mcp:vendor:tool']))
 
         for max_turns in (True, False, 0, 51, -1, 1.0, '2', None):
             with self.subTest(max_turns=max_turns):
@@ -1817,6 +1822,395 @@ class GoalsTestCase(unittest.TestCase):
             with self.assertRaisesRegex(
                     b.BridgeError, 'Policy denies the requested tier: read'):
                 call()
+
+    # ------------------------------------------------------------------ security regressions
+
+    def test_unconstrained_profile_catalog_wildcards_aliases_and_explicit_config(self):
+        before = snapshot_tree(self.root)
+        core = g.create_bot_goal
+
+        # Unconstrained default profile accepts only known Hermes toolsets.
+        for known in ('terminal', 'file', 'cronjob', 'cron', 'browser',
+                      'skills', 'memory', 'hermes-cli'):
+            with self.subTest(known=known):
+                self.assertTrue(core(**self.goal_args(
+                    allowed_tools=[known]))['valid'])
+        for unknown in ('not_a_real_toolset', 'mcp:vendor:tool',
+                        'mcp-hermes-bot-hub-ro', 'plugin_unknown'):
+            with self.subTest(unknown=unknown):
+                with self.assertRaisesRegex(
+                        b.BridgeError,
+                        'Toolset is not a known Hermes toolset or explicitly '
+                        f'enabled by the bot profile: {unknown}'):
+                    core(**self.goal_args(allowed_tools=[unknown]))
+        self.assertEqual(snapshot_tree(self.root), before)
+
+        # Explicit profile enablement permits a plugin/MCP-like identifier.
+        self.set_config({
+            'enabled_toolsets': ['terminal', 'mcp:vendor:tool', 'custom_plugin'],
+            'platform_toolsets': {
+                'api_server': ['terminal', 'mcp:vendor:tool', 'custom_plugin']},
+        })
+        before = snapshot_tree(self.root)
+        for explicit in ('terminal', 'mcp:vendor:tool', 'custom_plugin'):
+            with self.subTest(explicit=explicit):
+                self.assertTrue(core(**self.goal_args(
+                    allowed_tools=[explicit]))['valid'])
+        with self.assertRaisesRegex(
+                b.BridgeError,
+                'Toolset is not allowed by the bot profile: browser'):
+            core(**self.goal_args(allowed_tools=['browser']))
+
+        # Symmetric cron/cronjob alias: enabling cronjob allows cron, and
+        # disabling cronjob blocks cron as well as cronjob.
+        self.set_config({'enabled_toolsets': ['cronjob']})
+        alias_snapshot = snapshot_tree(self.root)
+        self.assertTrue(core(**self.goal_args(
+            allowed_tools=['cron']))['valid'])
+        self.assertEqual(snapshot_tree(self.root), alias_snapshot)
+        self.set_config({
+            'enabled_toolsets': ['cronjob'],
+            'disabled_toolsets': ['cronjob'],
+        })
+        disabled_snapshot = snapshot_tree(self.root)
+        for alias in ('cron', 'cronjob'):
+            with self.subTest(disabled='cronjob', alias=alias):
+                with self.assertRaisesRegex(
+                        b.BridgeError,
+                        f'Toolset is not allowed by the bot profile: {alias}'):
+                    core(**self.goal_args(allowed_tools=[alias]))
+        self.assertEqual(snapshot_tree(self.root), disabled_snapshot)
+
+        # Wildcard disabled_toolsets blocks every toolset even if enabled.
+        for config in (
+            {'enabled_toolsets': ['terminal'], 'disabled_toolsets': ['all']},
+            {'enabled_toolsets': ['terminal'], 'agent': {'disabled_toolsets': ['all']}},
+            {'enabled_toolsets': ['terminal'], 'disabled_toolsets': ['*']},
+            {'enabled_toolsets': ['terminal'], 'agent': {'disabled_toolsets': ['*']}},
+        ):
+            with self.subTest(wildcard=config):
+                self.set_config(config)
+                snapshot = snapshot_tree(self.root)
+                with self.assertRaisesRegex(
+                        b.BridgeError,
+                        'Toolset is not allowed by the bot profile: terminal'):
+                    core(**self.goal_args(allowed_tools=['terminal']))
+                self.assertEqual(snapshot_tree(self.root), snapshot)
+
+        # Wildcard enabled_toolsets permits known catalog toolsets only.
+        self.set_config({'enabled_toolsets': ['*']})
+        wildcard_snapshot = snapshot_tree(self.root)
+        self.assertTrue(core(**self.goal_args(
+            allowed_tools=['terminal']))['valid'])
+        with self.assertRaisesRegex(
+                b.BridgeError,
+                'Toolset is not a known Hermes toolset or explicitly enabled '
+                'by the bot profile: unknown_plugin'):
+            core(**self.goal_args(allowed_tools=['unknown_plugin']))
+        self.assertEqual(snapshot_tree(self.root), wildcard_snapshot)
+
+        # Scalar disabled_toolsets names are honored rather than ignored.
+        self.set_config({'disabled_toolsets': 'terminal'})
+        scalar_snapshot = snapshot_tree(self.root)
+        with self.assertRaisesRegex(
+                b.BridgeError,
+                'Toolset is not allowed by the bot profile: terminal'):
+            core(**self.goal_args(allowed_tools=['terminal']))
+        self.assertEqual(snapshot_tree(self.root), scalar_snapshot)
+
+        # Explicit empty enabled_toolsets enables zero tools (fail closed),
+        # even when a platform list is present.
+        for config in (
+            {'enabled_toolsets': []},
+            {'enabled_toolsets': [],
+             'platform_toolsets': {'api_server': ['terminal']}},
+            {'enabled_toolsets': ['bad tool']},
+        ):
+            with self.subTest(empty_enabled=config):
+                self.set_config(config)
+                snapshot = snapshot_tree(self.root)
+                with self.assertRaisesRegex(
+                        b.BridgeError,
+                        'Toolset is not allowed by the bot profile: terminal'):
+                    core(**self.goal_args(allowed_tools=['terminal']))
+                self.assertEqual(snapshot_tree(self.root), snapshot)
+        self.assertEqual(self.goal_native_calls, [])
+        self.assertFalse((b.BASE / g.STORE_NAME).exists())
+        self.assertFalse((b.BASE / 'audit.jsonl').exists())
+
+    def test_concurrent_first_time_guard_store_initialization_is_safe(self):
+        # No guard store exists yet. Block the first writer inside sqlite3.connect
+        # after bot_goals.db has been created but before its schema executes; a
+        # concurrent create_bot_goal pre-lock read must wait for initialization
+        # instead of failing with "Bot goal store is unavailable".
+        self.assertFalse((b.BASE / g.STORE_NAME).exists())
+        original_connect = sqlite3.connect
+        original_read_guard = g._read_guard_record
+        connect_entered = threading.Event()
+        release_connect = threading.Event()
+        reader_entered = threading.Event()
+        reader_finished = threading.Event()
+        state = {'calls': 0}
+        state_lock = threading.Lock()
+
+        def connect_proxy(*args, **kwargs):
+            with state_lock:
+                call_index = state['calls']
+                state['calls'] += 1
+            if call_index == 0:
+                connect_entered.set()
+                release_connect.wait(timeout=5)
+            return original_connect(*args, **kwargs)
+
+        def read_guard_proxy(bot, session_id):
+            if threading.current_thread().name == 'reader':
+                reader_entered.set()
+                try:
+                    return original_read_guard(bot, session_id)
+                finally:
+                    reader_finished.set()
+            return original_read_guard(bot, session_id)
+
+        results = []
+        errors = []
+
+        def worker(label):
+            try:
+                result = g.create_bot_goal(**self.goal_args(
+                    session_id='first-session', dry_run=False))
+                with state_lock:
+                    results.append((label, result))
+            except Exception as exc:  # pragma: no cover - assertion reports it
+                with state_lock:
+                    errors.append((label, exc))
+
+        with mock.patch.object(g.sqlite3, 'connect', side_effect=connect_proxy), \
+                mock.patch.object(g, '_read_guard_record', side_effect=read_guard_proxy):
+            writer = threading.Thread(target=worker, args=('writer',), name='writer')
+            writer.start()
+            self.assertTrue(connect_entered.wait(timeout=5))
+            reader = threading.Thread(target=worker, args=('reader',), name='reader')
+            reader.start()
+            self.assertTrue(reader_entered.wait(timeout=5))
+            # In the unguarded implementation the reader fails immediately against
+            # the empty file; in the guarded implementation it blocks on the lock.
+            reader_finished.wait(timeout=0.3)
+            release_connect.set()
+            worker_threads = [writer, reader]
+            for thread in worker_threads:
+                thread.join(timeout=15)
+                self.assertFalse(thread.is_alive())
+
+        self.assertEqual(errors, [])
+        self.assertEqual(len(results), 2)
+        applied = [result for _, result in results if result.get('applied')]
+        exists = [result for _, result in results
+                  if result.get('code') == 'goal_exists']
+        self.assertEqual(len(applied), 1)
+        self.assertEqual(len(exists), 1)
+        self.assertEqual(len(self.goal_native_calls), 1)
+        rows = self.guard_rows()
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]['session_id'], 'first-session')
+        success = [row for row in self.audit_rows() if row['outcome'] == 'success']
+        self.assertEqual(len(success), 1)
+
+    def test_preview_redacts_url_credentials_jwt_aws_and_private_keys(self):
+        secrets = (
+            'url-password-secret-111',
+            'url-query-secret-222',
+            'eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJqd3Qtc2VjcmV0LTMzMyJ9'
+            '.c2lnbmF0dXJlLXNlY3JldC00NDQ',
+            'AKIAIOSFODNN7EXAMPLE',
+            'MIIEvQIBADANBgkqhkiG9w0BAQEFAASC-secret-555',
+            'ssh-private-secret-666',
+        )
+        objective = (
+            'Fetch https://user:url-password-secret-111@example.test/path'
+            '?token=url-query-secret-222&mode=1 then send '
+            + secrets[2] + ' and ' + secrets[3]
+        )
+        criteria = (
+            '-----BEGIN PRIVATE KEY-----\n' + secrets[4]
+            + '\n-----END PRIVATE KEY-----'
+        )
+        scope = (
+            '-----BEGIN OPENSSH PRIVATE KEY-----\n' + secrets[5]
+            + '\n-----END OPENSSH PRIVATE KEY-----'
+        )
+        stop = 'password=stop-secret-444'
+        constraints = 'Authorization: Bearer bearer-secret-777'
+        before = snapshot_tree(self.root)
+        result = g.create_bot_goal(**self.goal_args(
+            objective=objective,
+            success_criteria=criteria,
+            scope=scope,
+            stop_conditions=stop,
+            constraints=constraints,
+            allowed_tools=['terminal']))
+        self.assertTrue(result['valid'])
+        self.assert_no_secrets(result, secrets)
+        self.assertIn('[REDACTED]', result['objective'])
+        self.assertIn('[REDACTED]', result['contract']['verification'])
+        self.assertIn('[REDACTED]', result['contract']['boundaries'])
+        self.assertNotIn('user:', result['objective'])
+        self.assertNotIn('url-query-secret-222', result['objective'])
+        json.dumps(result, ensure_ascii=True)
+        self.assertEqual(snapshot_tree(self.root), before)
+        self.assertEqual(self.goal_native_calls, [])
+
+    def test_get_list_redact_patterns_controls_surrogates_and_bound_huge_state(self):
+        secrets = (
+            'get-url-password-111',
+            'get-url-query-222',
+            'eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJnZXQtanMtc2VjcmV0LTMzMyJ9'
+            '.c2lnbmF0dXJlLWdldC00NDQ',
+            'AKIAIOSFODNN7EXAMPLE',
+            'MIIEvQIBADANBgkqhkiG9w0BAQEFAASC-get-secret-555',
+            'get-private-key-secret-666',
+        )
+        objective = (
+            'bad\x00\x1b\u202e'
+            + ' https://user:get-url-password-111@example.test/?token=get-url-query-222'
+            + ' ' + secrets[2] + ' ' + secrets[3] + ' \ud800'
+            + ' ' + 'o' * 1200
+        )
+        contract = {
+            'outcome': objective,
+            'verification': '-----BEGIN PRIVATE KEY-----\n' + secrets[4]
+                            + '\n-----END PRIVATE KEY-----',
+            'constraints': '',
+            'boundaries': '-----BEGIN OPENSSH PRIVATE KEY-----\n' + secrets[5]
+                          + '\n-----END OPENSSH PRIVATE KEY-----',
+            'stop_when': 'Bearer bearer-get-secret-777',
+        }
+        state = {
+            'goal': objective,
+            'status': 'active',
+            'turns_used': 0,
+            'max_turns': 3,
+            'last_reason': 'token=reason-get-secret-888\x00\ud800 ' + 'r' * 900,
+            'contract': contract,
+            'subgoals': ['subgoals password=subgoal-get-secret-999\ud800'],
+            'gates': [{'command': 'curl https://user:gate-pass@example.test/?token=gate-secret'}],
+        }
+        self.seed_goal('redact-get', state)
+        self.seed_state_rows([
+            ('goal:huge', 'x' * (g.MAX_GOAL_RAW + 1)),
+            ('goal:' + 'k' * 300, '{"goal":"huge key"}'),
+        ])
+        before = snapshot_tree(self.root)
+        read = b.get_bot_goal('alpha', 'redact-get')
+        listed = b.list_bot_goals('alpha')
+        self.assertTrue(read['found'])
+        self.assertEqual(listed['count'], 1)
+        self.assertEqual(listed['goals'][0]['session_id'], 'redact-get')
+        combined = json.dumps([read, listed], ensure_ascii=True)
+        self.assert_no_secrets(combined, secrets + (
+            'bearer-get-secret-777', 'reason-get-secret-888',
+            'subgoal-get-secret-999', 'gate-pass', 'gate-secret'))
+        for char in ('\x00', '\x1b', '\u202e', '\ud800'):
+            self.assertNotIn(char, combined)
+        self.assertLessEqual(len(read['goal']['objective']), g.MAX_TEXT)
+        self.assertLessEqual(len(read['goal']['last_reason']), g.MAX_REASON)
+        self.assertIn('[REDACTED]', read['goal']['objective'])
+        self.assertIn('[REDACTED]', read['goal']['last_reason'])
+        self.assertEqual(read['goal']['gates'][0]['command'], '[REDACTED]')
+        # Oversized state_meta values/keys are excluded without loading/disclosure.
+        huge = b.get_bot_goal('alpha', 'huge')
+        self.assertEqual(huge['code'], 'goal_not_found')
+        self.assertFalse(huge['found'])
+        self.assertEqual(snapshot_tree(self.root), before)
+        self.assertFalse((b.BASE / g.STORE_NAME).exists())
+        self.assertFalse((b.BASE / 'audit.jsonl').exists())
+
+    def test_untrusted_state_db_symlink_and_hardlink_fail_closed_safely(self):
+        secret_goal = {
+            'goal': 'Trusted goal password=state-secret-123',
+            'status': 'active',
+            'turns_used': 0,
+            'max_turns': 2,
+            'contract': {field: '' for field in g.CONTRACT_FIELDS},
+        }
+        self.seed_goal('trusted-session', secret_goal)
+        state_path = self.alpha / 'state.db'
+        before_base = (b.BASE / g.STORE_NAME).exists()
+        target = self.root / 'state-target.db'
+        state_path.rename(target)
+        state_path.symlink_to(target)
+        snapshot = snapshot_tree(self.root)
+        for call in (lambda: b.get_bot_goal('alpha', 'trusted-session'),
+                     lambda: b.list_bot_goals('alpha')):
+            with self.subTest(case='symlink'), self.assertRaises(b.BridgeError) as raised:
+                call()
+            self.assertNotIn('state-secret-123', str(raised.exception))
+            self.assertNotIn(str(target), str(raised.exception))
+        self.assertEqual(snapshot_tree(self.root), snapshot)
+        self.assertFalse((b.BASE / g.STORE_NAME).exists())
+        self.assertFalse((b.BASE / 'audit.jsonl').exists())
+        self.assertEqual(before_base, (b.BASE / g.STORE_NAME).exists())
+
+        state_path.unlink()
+        target.rename(state_path)
+        hardlink = self.root / 'state-hardlink.db'
+        os.link(state_path, hardlink)
+        snapshot = snapshot_tree(self.root)
+        for call in (lambda: b.get_bot_goal('alpha', 'trusted-session'),
+                     lambda: b.list_bot_goals('alpha')):
+            with self.subTest(case='hardlink'), self.assertRaises(b.BridgeError) as raised:
+                call()
+            self.assertNotIn('state-secret-123', str(raised.exception))
+        self.assertEqual(snapshot_tree(self.root), snapshot)
+        self.assertFalse((b.BASE / g.STORE_NAME).exists())
+        self.assertFalse((b.BASE / 'audit.jsonl').exists())
+
+    def test_rollback_never_clears_newer_goal_with_same_objective(self):
+        objective = 'Shared objective password=objective-secret-111'
+
+        @contextmanager
+        def competing_write_db():
+            with self._real_write_db() as db:
+                class Proxy:
+                    def execute(inner, sql, params=()):
+                        if 'INSERT INTO bot_goals' in sql:
+                            # Another writer replaces the goal after our native
+                            # write with the same text but a newer timestamp.
+                            self.seed_goal('competing-newer', {
+                                'goal': objective,
+                                'status': 'active',
+                                'turns_used': 0,
+                                'max_turns': 3,
+                                'created_at': 1700000001.0,
+                                'contract': {field: '' for field in g.CONTRACT_FIELDS},
+                            })
+                            raise sqlite3.OperationalError('simulated guard failure')
+                        return db.execute(sql, params)
+
+                    def commit(inner):
+                        return db.commit()
+
+                    def rollback(inner):
+                        return db.rollback()
+
+                yield Proxy()
+
+        self._real_write_db = g._write_db
+        self.addCleanup(lambda: setattr(g, '_write_db', self._real_write_db))
+        with mock.patch.object(g, '_write_db', new=competing_write_db):
+            with self.assertRaisesRegex(
+                    b.BridgeError,
+                    'Cannot save bot goal guard record; native goal rollback attempted'):
+                b.create_bot_goal(**self.goal_args(
+                    session_id='competing-newer', objective=objective,
+                    max_turns=3, dry_run=False))
+        newer = json.loads(self.read_state_goal('competing-newer'))
+        self.assertEqual(newer['status'], 'active')
+        self.assertEqual(newer['goal'], objective)
+        self.assertEqual(newer['created_at'], 1700000001.0)
+        self.assertEqual(self.guard_rows(), [])
+        rows = self.audit_rows()
+        self.assertEqual([row['outcome'] for row in rows], ['error'])
+        self.assert_no_secrets(rows)
 
     # ------------------------------------------------------------------ real Hermes reference runtime
 

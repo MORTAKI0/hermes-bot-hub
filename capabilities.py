@@ -133,9 +133,14 @@ def _allowed_tiers(policy, bot):
 
 
 def _toolset_aliases(toolset):
-    if toolset == 'cronjob':
+    if toolset in ('cronjob', 'cron'):
         return ('cronjob', 'cron')
     return (toolset,)
+
+
+def _has_toolset(granted, aliases):
+    return ('all' in granted or '*' in granted
+            or any(alias in granted for alias in aliases))
 
 
 def _toolset_gate(profile, toolset):
@@ -144,14 +149,16 @@ def _toolset_gate(profile, toolset):
     aliases = _toolset_aliases(toolset)
     safe_toolset = w.redact(toolset)
     reasons = []
-    if any(alias in profile['disabled_toolsets'] for alias in aliases):
+    disabled = profile['disabled_toolsets']
+    if (any(alias in disabled for alias in aliases)
+            or 'all' in disabled or '*' in disabled):
         reasons.append(f'Toolset disabled by profile: {safe_toolset}')
     enabled = profile['enabled_toolsets']
-    if enabled and not any(alias in enabled for alias in aliases):
+    if enabled and not _has_toolset(enabled, aliases):
         reasons.append(f'Toolset not enabled by profile: {safe_toolset}')
     platforms = profile['platform_toolsets']
     api_toolsets = platforms.get('api_server')
-    if isinstance(api_toolsets, list) and not any(alias in api_toolsets for alias in aliases):
+    if isinstance(api_toolsets, list) and not _has_toolset(api_toolsets, aliases):
         reasons.append(f'Toolset not enabled for api_server: {safe_toolset}')
     return not reasons, reasons
 

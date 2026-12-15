@@ -7,6 +7,7 @@ treated as untrusted data: raw objective/contract text is never stored in the
 Hub guard store, audit log, or returned unredacted.
 """
 from contextlib import contextmanager
+import fcntl
 import hashlib
 import json
 import math
@@ -42,6 +43,32 @@ MAX_REASON = 500
 MAX_CONTRACT = 1000
 MAX_SUBGOALS = 20
 MAX_GATES = 20
+MAX_GOAL_KEY_CHARS = 5 + 128
+
+# Hermes built-in toolsets known to this bridge version. A profile may explicitly
+# enable a plugin or MCP toolset name in enabled_toolsets or api_server platform_toolsets;
+# unconstrained profiles are restricted to this static catalog so arbitrary or MCP-like
+# identifiers cannot be smuggled into a goal guard.
+KNOWN_HERMES_TOOLSETS = frozenset({
+    'web', 'search', 'x_search', 'vision', 'video', 'image_gen', 'video_gen',
+    'computer_use', 'terminal', 'skills', 'browser', 'cronjob', 'cron', 'file',
+    'tts', 'todo', 'memory', 'context_engine', 'session_search', 'connections',
+    'project', 'bot_room', 'desktop_ui', 'onboarding', 'catalog', 'clarify',
+    'code_execution', 'delegation', 'kanban', 'discord', 'discord_admin',
+    'debugging', 'safe', 'coding', 'hermes', 'hermes-acp', 'hermes-api-server',
+    'hermes-cli', 'hermes-cron', 'hermes-telegram', 'hermes-discord',
+    'hermes-whatsapp', 'hermes-slack', 'hermes-signal', 'hermes-bluebubbles',
+    'hermes-email', 'hermes-mattermost', 'hermes-matrix', 'hermes-sms',
+    'hermes-webhook', 'hermes-gateway', 'hermes-weixin', 'hermes-qqbot',
+})
+
+JWT_RE = re.compile(
+    r'eyJ[A-Za-z0-9_-]{2,}\.[A-Za-z0-9_-]{2,}\.[A-Za-z0-9_-]*')
+AWS_ACCESS_KEY_RE = re.compile(
+    r'(?<![A-Za-z0-9])(?:AKIA|ASIA|AGPA|AIDA|AROA|AIPA|ANPA|ANVA|ASCA)[A-Z0-9]{16}(?![A-Za-z0-9])')
+PRIVATE_KEY_RE = re.compile(
+    r'-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|\Z)',
+    re.S | re.I)
 
 STORE_COLUMNS = frozenset({
     'bot', 'session_id', 'allowed_tools', 'max_turns', 'token_budget',
@@ -103,6 +130,17 @@ def _validate_text(value, field, maximum, *, required=True):
     return text
 
 
+def _redact_text(value):
+    try:
+        value = w.redact(value)
+    except Exception:
+        return ''
+    value = PRIVATE_KEY_RE.sub('[REDACTED]', value)
+    value = JWT_RE.sub('[REDACTED]', value)
+    value = AWS_ACCESS_KEY_RE.sub('[REDACTED]', value)
+    return value
+
+
 def _safe_text(value, limit=MAX_TEXT):
     if value is None:
         return ''
@@ -113,10 +151,7 @@ def _safe_text(value, limit=MAX_TEXT):
             return ''
     if len(value) > 65536:
         value = value[:65536]
-    try:
-        value = w.redact(value)
-    except Exception:
-        value = ''
+    value = _redact_text(value)
     out = []
     for char in value:
         code = ord(char)
@@ -129,6 +164,10 @@ def _safe_text(value, limit=MAX_TEXT):
         else:
             out.append(char)
     return ''.join(out).strip()[:limit]
+
+
+def _public_tools(tools):
+    return [_safe_text(tool, 64) for tool in tools]
 
 
 def _bounded_int(value, default, low, high):
@@ -364,8 +403,9 @@ def _read_goal_record(home, session_id):
             return None
         try:
             row = db.execute(
-                'SELECT value FROM state_meta WHERE key = ? LIMIT 1',
-                ('goal:' + session_id,)).fetchone()
+                'SELECT value FROM state_meta WHERE key = ? '
+                "AND typeof(value) = 'text' AND length(value) <= ? LIMIT 1",
+                ('goal:' + session_id, MAX_GOAL_RAW)).fetchone()
         except sqlite3.Error:
             raise b.BridgeError('Profile database is unavailable or has an unsupported schema') from None
     if row is None:
@@ -387,7 +427,10 @@ def _read_goal_records(home):
         try:
             rows = db.execute(
                 "SELECT key, value FROM state_meta WHERE key GLOB 'goal:*' "
-                'ORDER BY key LIMIT ?', (MAX_GOAL_ROWS + 1,)).fetchall()
+                "AND typeof(key) = 'text' AND length(key) <= ? "
+                "AND typeof(value) = 'text' AND length(value) <= ? "
+                'ORDER BY key LIMIT ?',
+                (MAX_GOAL_KEY_CHARS, MAX_GOAL_RAW, MAX_GOAL_ROWS + 1)).fetchall()
         except sqlite3.Error:
             raise b.BridgeError('Profile database is unavailable or has an unsupported schema') from None
     truncated = len(rows) > MAX_GOAL_ROWS
@@ -431,6 +474,42 @@ def _trusted_base(create=False):
     if stat.S_IMODE(info.st_mode) & 0o077:
         raise b.BridgeError('Refusing private bot goal directory: untrusted directory')
     return base
+
+
+@contextmanager
+def _guard_base_lock(base, *, shared):
+    flags = (os.O_RDONLY | getattr(os, 'O_DIRECTORY', 0)
+             | getattr(os, 'O_NOFOLLOW', 0))
+    try:
+        fd = os.open(base, flags)
+    except OSError:
+        raise b.BridgeError('Cannot open private bot goal directory') from None
+    try:
+        info = os.fstat(fd)
+        try:
+            current = base.lstat()
+        except OSError:
+            raise b.BridgeError(
+                'Refusing private bot goal directory: untrusted directory') from None
+        if (stat.S_ISLNK(current.st_mode) or not stat.S_ISDIR(current.st_mode)
+                or not stat.S_ISDIR(info.st_mode)
+                or info.st_uid != os.getuid() or current.st_uid != os.getuid()
+                or (info.st_dev, info.st_ino) != (current.st_dev, current.st_ino)
+                or stat.S_IMODE(info.st_mode) & 0o077
+                or stat.S_IMODE(current.st_mode) & 0o077):
+            raise b.BridgeError(
+                'Refusing private bot goal directory: untrusted directory')
+        try:
+            fcntl.flock(fd, fcntl.LOCK_SH if shared else fcntl.LOCK_EX)
+        except OSError:
+            raise b.BridgeError('Cannot lock private bot goal directory') from None
+        yield
+    finally:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        except OSError:
+            pass
+        os.close(fd)
 
 
 def _check_sidecars(path):
@@ -564,7 +643,7 @@ def _guard_public(guard):
     if guard is None:
         return None
     return dict(
-        allowed_tools=list(guard['allowed_tools']),
+        allowed_tools=_public_tools(guard['allowed_tools']),
         budget=dict(
             max_turns=guard['max_turns'],
             token_budget=guard['token_budget'],
@@ -583,45 +662,47 @@ def _read_guard_record(bot, session_id):
     base = _trusted_base(False)
     if base is None:
         return None
-    path, existing = _trusted_store_path(base)
-    if existing is None:
-        return None
-    try:
-        with b._read_sqlite(path, allow_closed_wal=True) as db:
-            if not _schema_ok(db):
-                raise b.BridgeError(STORE_UNAVAILABLE)
-            row = db.execute(
-                'SELECT * FROM bot_goals WHERE bot = ? AND session_id = ? LIMIT 1',
-                (bot, session_id)).fetchone()
-    except b.BridgeError as exc:
-        if str(exc) == STORE_UNAVAILABLE:
-            raise
-        raise b.BridgeError(STORE_UNAVAILABLE) from None
-    except sqlite3.Error:
-        raise b.BridgeError(STORE_UNAVAILABLE) from None
-    return _guard_from_row(row)
+    with _guard_base_lock(base, shared=True):
+        path, existing = _trusted_store_path(base)
+        if existing is None:
+            return None
+        try:
+            with b._read_sqlite(path, allow_closed_wal=True) as db:
+                if not _schema_ok(db):
+                    raise b.BridgeError(STORE_UNAVAILABLE)
+                row = db.execute(
+                    'SELECT * FROM bot_goals WHERE bot = ? AND session_id = ? LIMIT 1',
+                    (bot, session_id)).fetchone()
+        except b.BridgeError as exc:
+            if str(exc) == STORE_UNAVAILABLE:
+                raise
+            raise b.BridgeError(STORE_UNAVAILABLE) from None
+        except sqlite3.Error:
+            raise b.BridgeError(STORE_UNAVAILABLE) from None
+        return _guard_from_row(row)
 
 
 def _read_guard_records(bot):
     base = _trusted_base(False)
     if base is None:
         return {}
-    path, existing = _trusted_store_path(base)
-    if existing is None:
-        return {}
-    try:
-        with b._read_sqlite(path, allow_closed_wal=True) as db:
-            if not _schema_ok(db):
-                raise b.BridgeError(STORE_UNAVAILABLE)
-            rows = db.execute(
-                'SELECT * FROM bot_goals WHERE bot = ? ORDER BY session_id LIMIT ?',
-                (bot, MAX_GOAL_ROWS + 1)).fetchall()
-    except b.BridgeError as exc:
-        if str(exc) == STORE_UNAVAILABLE:
-            raise
-        raise b.BridgeError(STORE_UNAVAILABLE) from None
-    except sqlite3.Error:
-        raise b.BridgeError(STORE_UNAVAILABLE) from None
+    with _guard_base_lock(base, shared=True):
+        path, existing = _trusted_store_path(base)
+        if existing is None:
+            return {}
+        try:
+            with b._read_sqlite(path, allow_closed_wal=True) as db:
+                if not _schema_ok(db):
+                    raise b.BridgeError(STORE_UNAVAILABLE)
+                rows = db.execute(
+                    'SELECT * FROM bot_goals WHERE bot = ? ORDER BY session_id LIMIT ?',
+                    (bot, MAX_GOAL_ROWS + 1)).fetchall()
+        except b.BridgeError as exc:
+            if str(exc) == STORE_UNAVAILABLE:
+                raise
+            raise b.BridgeError(STORE_UNAVAILABLE) from None
+        except sqlite3.Error:
+            raise b.BridgeError(STORE_UNAVAILABLE) from None
     records = {}
     for row in rows[:MAX_GOAL_ROWS]:
         guard = _guard_from_row(row)
@@ -633,90 +714,166 @@ def _read_guard_records(bot):
 @contextmanager
 def _write_db():
     base = _trusted_base(create=True)
-    path, existing = _trusted_store_path(base)
-    if existing is not None:
-        try:
-            with b._read_sqlite(path, allow_closed_wal=True) as db:
+    db = None
+    try:
+        # Serialize private guard-store initialization and schema creation across all
+        # profiles (and threads) using an advisory lock on the already-trusted base
+        # directory. Readers take the shared lock, so a first-time writer cannot expose
+        # a half-initialized bot_goals.db to a concurrent pre-lock read.
+        with _guard_base_lock(base, shared=False):
+            path, existing = _trusted_store_path(base)
+            if existing is not None:
+                try:
+                    with b._read_sqlite(path, allow_closed_wal=True) as check:
+                        if not _schema_ok(check):
+                            raise b.BridgeError(STORE_UNAVAILABLE)
+                except b.BridgeError as exc:
+                    if str(exc) == STORE_UNAVAILABLE:
+                        raise
+                    raise b.BridgeError(STORE_UNAVAILABLE) from None
+                except sqlite3.Error:
+                    raise b.BridgeError(STORE_UNAVAILABLE) from None
+            try:
+                fd = os.open(
+                    path,
+                    os.O_CREAT | os.O_RDWR | getattr(os, 'O_NOFOLLOW', 0),
+                    0o600)
+            except OSError:
+                raise b.BridgeError('Cannot open bot goal store') from None
+            try:
+                info = os.fstat(fd)
+                if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
+                        or info.st_nlink != 1):
+                    raise b.BridgeError('Refusing bot goal store: untrusted file')
+                try:
+                    os.fchmod(fd, 0o600)
+                except OSError:
+                    raise b.BridgeError('Refusing bot goal store: untrusted file') from None
+                info = os.fstat(fd)
+                if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
+                        or info.st_nlink != 1 or stat.S_IMODE(info.st_mode) != 0o600):
+                    raise b.BridgeError('Refusing bot goal store: untrusted file')
+            finally:
+                os.close(fd)
+            try:
+                db = sqlite3.connect(str(path), timeout=10)
+            except sqlite3.Error:
+                raise b.BridgeError(STORE_UNAVAILABLE) from None
+            try:
+                after = path.lstat()
+                if ((after.st_dev, after.st_ino) != (info.st_dev, info.st_ino)
+                        or not stat.S_ISREG(after.st_mode)
+                        or after.st_uid != os.getuid() or after.st_nlink != 1
+                        or stat.S_IMODE(after.st_mode) != 0o600):
+                    raise b.BridgeError('Refusing bot goal store: untrusted file')
+            except OSError:
+                db.close()
+                db = None
+                raise b.BridgeError('Refusing bot goal store: untrusted file') from None
+            except BaseException:
+                db.close()
+                db = None
+                raise
+            db.row_factory = sqlite3.Row
+            try:
+                if existing is None:
+                    try:
+                        db.executescript(SCHEMA)
+                    except sqlite3.Error:
+                        raise b.BridgeError('Bot goal store schema is unavailable') from None
                 if not _schema_ok(db):
                     raise b.BridgeError(STORE_UNAVAILABLE)
-        except b.BridgeError as exc:
-            if str(exc) == STORE_UNAVAILABLE:
+            except BaseException:
+                db.close()
+                db = None
                 raise
-            raise b.BridgeError(STORE_UNAVAILABLE) from None
-        except sqlite3.Error:
-            raise b.BridgeError(STORE_UNAVAILABLE) from None
-    try:
-        fd = os.open(path, os.O_CREAT | os.O_RDWR | getattr(os, 'O_NOFOLLOW', 0), 0o600)
-    except OSError:
-        raise b.BridgeError('Cannot open bot goal store') from None
-    try:
-        info = os.fstat(fd)
-        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
-                or info.st_nlink != 1):
-            raise b.BridgeError('Refusing bot goal store: untrusted file')
-        try:
-            os.fchmod(fd, 0o600)
-        except OSError:
-            raise b.BridgeError('Refusing bot goal store: untrusted file') from None
-        info = os.fstat(fd)
-        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
-                or info.st_nlink != 1 or stat.S_IMODE(info.st_mode) != 0o600):
-            raise b.BridgeError('Refusing bot goal store: untrusted file')
-    finally:
-        os.close(fd)
-    try:
-        db = sqlite3.connect(str(path), timeout=10)
-    except sqlite3.Error:
-        raise b.BridgeError(STORE_UNAVAILABLE) from None
-    try:
-        after = path.lstat()
-        if ((after.st_dev, after.st_ino) != (info.st_dev, info.st_ino)
-                or not stat.S_ISREG(after.st_mode)
-                or after.st_uid != os.getuid() or after.st_nlink != 1
-                or stat.S_IMODE(after.st_mode) != 0o600):
-            raise b.BridgeError('Refusing bot goal store: untrusted file')
-    except OSError:
-        db.close()
-        raise b.BridgeError('Refusing bot goal store: untrusted file') from None
-    except BaseException:
-        db.close()
-        raise
-    db.row_factory = sqlite3.Row
-    try:
-        try:
-            db.executescript(SCHEMA)
-        except sqlite3.Error:
-            raise b.BridgeError('Bot goal store schema is unavailable') from None
-        if not _schema_ok(db):
-            raise b.BridgeError(STORE_UNAVAILABLE)
         yield db
     finally:
-        db.close()
+        if db is not None:
+            db.close()
 
 
 # --------------------------------------------------------------------------------------
 # Profile tool gates and run budget limits
 # --------------------------------------------------------------------------------------
 
+def _raw_config_names(value):
+    if isinstance(value, str):
+        value = value.strip()
+        return [value] if value else []
+    if isinstance(value, list):
+        return [item.strip() for item in value
+                if isinstance(item, str) and item.strip()]
+    return []
+
+
 def _profile_allows_tools(home, allowed_tools):
     # Read-only profile config load; capabilities._toolset_gate is the shared gate.
     config = wave6.load_config(home)
+    raw_enabled = config.get('enabled_toolsets')
+    raw_enabled_items = _raw_config_names(raw_enabled)
+    enabled_explicit = ('enabled_toolsets' in config
+                        and raw_enabled is not None)
+    enabled = [w.redact(item) for item in raw_enabled_items
+               if wave6.identifier(item)]
+    if any(item in ('all', '*') for item in raw_enabled_items):
+        if 'all' not in enabled:
+            enabled.append('all')
+    raw_disabled_items = _raw_config_names(config.get('disabled_toolsets'))
+    raw_agent = config.get('agent')
+    if isinstance(raw_agent, dict):
+        raw_disabled_items += _raw_config_names(
+            raw_agent.get('disabled_toolsets'))
+    disabled = list(dict.fromkeys(
+        list(wave6.disabled_toolsets_summary(config)) + raw_disabled_items))
+    platforms_summary = wave6.platform_toolsets_summary(config)
+    raw_platforms = config.get('platform_toolsets')
+    raw_api = None
+    raw_api_items = None
+    if raw_platforms is not None and not isinstance(raw_platforms, dict):
+        platforms_summary = {'api_server': []}
+    elif isinstance(raw_platforms, dict) and 'api_server' in raw_platforms:
+        raw_api = raw_platforms.get('api_server')
+        raw_api_items = _raw_config_names(raw_api)
+        platform_api = [w.redact(item) for item in raw_api_items
+                        if wave6.identifier(item)]
+        if any(item in ('all', '*') for item in raw_api_items):
+            if 'all' not in platform_api:
+                platform_api.append('all')
+        platforms_summary = dict(platforms_summary)
+        platforms_summary['api_server'] = platform_api
     profile = dict(
-        enabled_toolsets=wave6.toolset_names(config.get('enabled_toolsets')),
-        disabled_toolsets=wave6.disabled_toolsets_summary(config),
+        enabled_toolsets=enabled,
+        disabled_toolsets=disabled,
         platform_toolsets={
             w.redact(platform): [w.redact(item) for item in items]
-            for platform, items in wave6.platform_toolsets_summary(config).items()
+            for platform, items in platforms_summary.items()
         },
         mcp_servers={},
     )
+    api_toolsets = platforms_summary.get('api_server')
+    disabled_wildcard = any(
+        item.lower() in ('all', '*') for item in raw_disabled_items)
     for tool in allowed_tools:
         ok, _reasons = capabilities._toolset_gate(profile, tool)
         if not ok:
             raise b.BridgeError(
                 f'Toolset is not allowed by the bot profile: {w.redact(tool)}')
-
-
+        aliases = capabilities._toolset_aliases(tool)
+        if disabled_wildcard or (enabled_explicit and not enabled):
+            # A wildcard disabled_toolsets entry disables every toolset; an
+            # explicit but empty/invalid enabled_toolsets list enables none.
+            raise b.BridgeError(
+                f'Toolset is not allowed by the bot profile: {w.redact(tool)}')
+        explicitly_configured = any(
+            alias in raw_enabled_items
+            or (isinstance(raw_api_items, list) and alias in raw_api_items)
+            for alias in aliases)
+        known = any(alias in KNOWN_HERMES_TOOLSETS for alias in aliases)
+        if not known and not explicitly_configured:
+            raise b.BridgeError(
+                'Toolset is not a known Hermes toolset or explicitly enabled '
+                f'by the bot profile: {w.redact(tool)}')
 def _budget_value(resolved, field):
     effective = resolved.get('effective')
     entry = effective.get(field) if isinstance(effective, dict) else None
@@ -782,23 +939,46 @@ import json, os, sys
 p = json.load(sys.stdin)
 os.environ['HERMES_HOME'] = p['home']
 sys.dont_write_bytecode = True
-from hermes_cli.goals import GoalContract, GoalManager, load_goal
+from hermes_cli.goals import GoalContract, GoalManager, GoalState, load_goal, save_goal
 outcome = (p.get('outcome') or '').strip()
 contract = GoalContract.from_dict(p.get('contract'))
+existing = load_goal(p['session_id'])
+if existing is not None and existing.status in ('active', 'paused'):
+    raise ValueError('An active or paused goal already exists')
+previous_raw = existing.to_json() if existing is not None else None
 manager = GoalManager(p['session_id'])
-manager.set(outcome, max_turns=p['max_turns'], contract=contract)
-manager.refresh()
-state = load_goal(p['session_id'])
-if state is None:
-    raise ValueError('Goal was not persisted')
-if state.status != 'active':
-    raise ValueError('Goal is not active after creation')
-if (state.goal or '').strip() != outcome:
-    raise ValueError('Goal text mismatch after creation')
-if int(state.max_turns) != int(p['max_turns']):
-    raise ValueError('Goal max_turns mismatch after creation')
-if state.contract.to_dict() != contract.to_dict():
-    raise ValueError('Goal contract mismatch after creation')
+written = None
+try:
+    written = manager.set(outcome, max_turns=p['max_turns'], contract=contract)
+    manager.refresh()
+    state = load_goal(p['session_id'])
+    if state is None:
+        raise ValueError('Goal was not persisted')
+    if state.status != 'active':
+        raise ValueError('Goal is not active after creation')
+    if (state.goal or '').strip() != outcome:
+        raise ValueError('Goal text mismatch after creation')
+    if int(state.max_turns) != int(p['max_turns']):
+        raise ValueError('Goal max_turns mismatch after creation')
+    if state.contract.to_dict() != contract.to_dict():
+        raise ValueError('Goal contract mismatch after creation')
+except Exception:
+    try:
+        current = load_goal(p['session_id'])
+        if (current is not None and current.status == 'active'
+                and (current.goal or '').strip() == outcome):
+            written_at = (float(getattr(written, 'created_at', 0.0) or 0.0)
+                          if written is not None else None)
+            current_at = float(getattr(current, 'created_at', 0.0) or 0.0)
+            if written_at is not None and abs(current_at - written_at) <= 1e-6:
+                if previous_raw is not None:
+                    save_goal(p['session_id'], GoalState.from_json(previous_raw))
+                else:
+                    current.status = 'cleared'
+                    save_goal(p['session_id'], current)
+    except Exception:
+        pass
+    raise
 print(json.dumps({
     'status': state.status,
     'max_turns': state.max_turns,
@@ -827,7 +1007,9 @@ if manager.state is None or manager.state.status != 'active':
     raise ValueError('Goal changed before clear')
 manager.clear()
 after = load_goal(p['session_id'])
-print(json.dumps({'status': after.status if after is not None else 'cleared'}))
+if after is None or after.status != 'cleared':
+    raise ValueError('Goal clear failed')
+print(json.dumps({'status': after.status}))
 """
 
 GOAL_RESTORE_NATIVE = """
@@ -847,7 +1029,12 @@ if expected_created_at is not None and abs(float(state.created_at) - float(expec
 previous = GoalState.from_json(p['previous_raw'])
 save_goal(p['session_id'], previous)
 after = load_goal(p['session_id'])
-if after is None or after.status != previous.status:
+if after is None:
+    raise ValueError('Goal restore failed')
+if (after.status != previous.status
+        or (after.goal or '').strip() != (previous.goal or '').strip()
+        or abs(float(after.created_at) - float(previous.created_at)) > 1e-6
+        or after.contract.to_dict() != previous.contract.to_dict()):
     raise ValueError('Goal restore failed')
 print(json.dumps({'status': after.status}))
 """
@@ -877,19 +1064,13 @@ def _rollback_native(home, session_id, objective, native_created_at, previous_ra
 def _parse_native_goal_result(result, max_turns):
     if not isinstance(result, dict) or result.get('status') != 'active':
         raise ValueError('invalid native goal result')
-    if 'max_turns' in result:
-        if type(result.get('max_turns')) is not int or result.get('max_turns') != max_turns:
-            raise ValueError('invalid native goal max_turns')
-    if 'turns_used' in result:
-        if type(result.get('turns_used')) is not int or result.get('turns_used') != 0:
-            raise ValueError('invalid native goal turns_used')
-    created_at = result.get('created_at')
-    if created_at is None:
-        native_created_at = 0.0
-    else:
-        native_created_at = _finite_number(created_at)
-        if native_created_at is None:
-            raise ValueError('invalid native goal created_at')
+    if type(result.get('max_turns')) is not int or result.get('max_turns') != max_turns:
+        raise ValueError('invalid native goal max_turns')
+    if type(result.get('turns_used')) is not int or result.get('turns_used') != 0:
+        raise ValueError('invalid native goal turns_used')
+    native_created_at = _finite_number(result.get('created_at'))
+    if native_created_at is None:
+        raise ValueError('invalid native goal created_at')
     return native_created_at
 
 
@@ -952,11 +1133,29 @@ def create_bot_goal(
     target_revision = _guard_revision(
         name, session_id, allowed_tools, max_turns, token_budget,
         time_budget_seconds, contract_digest, goal_digest)
+    prelock_deferred = False
     current_guard = _read_guard_record(name, session_id)
     current_revision = current_guard['revision'] if current_guard else ''
 
-    existing = _read_goal_record(home, session_id)
-    if existing and existing['status'] in ('active', 'paused'):
+    try:
+        existing = _read_goal_record(home, session_id)
+    except b.BridgeError:
+        trusted_state_file = False
+        try:
+            state_info = (home / 'state.db').lstat()
+            trusted_state_file = (
+                stat.S_ISREG(state_info.st_mode)
+                and state_info.st_uid == os.getuid()
+                and state_info.st_nlink == 1)
+        except OSError:
+            trusted_state_file = False
+        if dry_run or not trusted_state_file:
+            raise
+        # A concurrent apply may be creating/initializing a regular state.db.
+        # Apply re-reads native goal state under the profile lock below.
+        existing = None
+        prelock_deferred = True
+    if not prelock_deferred and existing and existing['status'] in ('active', 'paused'):
         return dict(
             code='goal_exists',
             applied=False,
@@ -968,7 +1167,8 @@ def create_bot_goal(
             existing_goal=_public_goal_summary(existing['state']),
             observed_at=w.now(),
         )
-    if not dry_run and expected_revision and expected_revision != current_revision:
+    if (not prelock_deferred and not dry_run and expected_revision
+            and expected_revision != current_revision):
         return dict(
             code='revision_conflict',
             error='Bot goal changed; refresh the revision before retrying',
@@ -996,8 +1196,9 @@ def create_bot_goal(
         'Hermes native goals persist max_turns and the completion contract; '
         'token_budget and time_budget_seconds are recorded in the Hub guard record '
         'and remain bounded by existing run budget limits.',
-        'Allowed tools are validated against the owning bot profile and do not '
-        'modify profile permissions.',
+        'Allowed tools are validated against the owning bot profile and the known '
+        'Hermes toolset catalog; unknown or MCP-like identifiers require explicit '
+        'profile enablement and profile permissions are never modified.',
     ]
     objective_public = _safe_text(objective, MAX_TEXT)
     contract_public = _public_contract(contract)
@@ -1015,7 +1216,7 @@ def create_bot_goal(
             owner_bot=name,
             objective=objective_public,
             contract=contract_public,
-            allowed_tools=list(allowed_tools),
+            allowed_tools=_public_tools(allowed_tools),
             budget=budget,
             native_goal=native_preview,
             before_goal=before_public,
@@ -1271,7 +1472,7 @@ def create_bot_goal(
             owner_bot=name,
             objective=objective_public,
             contract=contract_public,
-            allowed_tools=list(allowed_tools),
+            allowed_tools=_public_tools(allowed_tools),
             budget=budget,
             goal=applied_goal,
             native_goal=dict(
