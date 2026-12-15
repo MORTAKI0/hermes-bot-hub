@@ -23,6 +23,19 @@ The canonical payload binds the observation exactly as it was passed. Strings ar
 whitespace-stripped and the state alias is lowercased before signing, so clients
 should sign the normalized values they send. ``observed_at`` is used verbatim in
 the payload (no reformatting); the stored value is normalized to UTC ISO 8601.
+
+Preview results (``dry_run=True``) report the post-transition state in
+``transition.state`` alongside ``predicted_transition``; they never write to the
+store or audit log.
+
+Secrets are resolved from ``HERMES_HEARTBEAT_SECRET_<OBSERVER>`` first, then
+``HERMES_HEARTBEAT_OBSERVER_SECRET``, then a private 0600
+``BASE/heartbeat_observers.json``. Per-observer environment names upper-case the
+observer id and replace characters outside ``A-Z0-9`` with ``_`` (for example
+``edge.gw-01`` -> ``HERMES_HEARTBEAT_SECRET_EDGE_GW_01``). Because punctuation is
+normalized this way, avoid configuring distinct per-observer environment secrets
+for observer ids that differ only in punctuation/underscores; use the exact-key
+observers file or a shared secret instead.
 """
 import hashlib
 import hmac
@@ -563,8 +576,8 @@ def _stored_epoch(row):
 
 def _preview_store(observer, observation_key, observation_id):
     """Read the current state for a dry run without creating or modifying anything."""
-    view = dict(available=True, duplicate=None, conflict=False, state=None, incident=None,
-                note='')
+    view = dict(available=True, duplicate=None, duplicate_incident=None, conflict=False,
+                state=None, incident=None, note='')
     try:
         path, _ = _store_path()
     except b.BridgeError:
@@ -576,8 +589,8 @@ def _preview_store(observer, observation_key, observation_id):
     try:
         with b._read_sqlite(path, allow_closed_wal=True) as db:
             if not _read_schema_ok(db):
-                view.update(available=False, duplicate=None, conflict=False, state=None,
-                            incident=None, note=STORE_UNAVAILABLE)
+                view.update(available=False, duplicate=None, duplicate_incident=None,
+                            conflict=False, state=None, incident=None, note=STORE_UNAVAILABLE)
                 return view
             columns = _table_columns(db, 'external_heartbeats')
             if columns is None:
@@ -586,7 +599,15 @@ def _preview_store(observer, observation_key, observation_id):
             row = db.execute('SELECT * FROM external_heartbeats WHERE observation_key=? LIMIT 1',
                              (observation_key,)).fetchone()
             if row:
-                view['duplicate'] = dict(row)
+                duplicate_row = dict(row)
+                view['duplicate'] = duplicate_row
+                dup_incident_id = _clean(duplicate_row.get('incident_id'), 64)
+                if dup_incident_id and _table_columns(db, 'incidents') is not None:
+                    dup_incident = db.execute(
+                        'SELECT * FROM incidents WHERE id=? LIMIT 1',
+                        (dup_incident_id,)).fetchone()
+                    if dup_incident:
+                        view['duplicate_incident'] = dict(dup_incident)
             if observation_id:
                 other = db.execute(
                     'SELECT observation_key FROM external_heartbeats '
@@ -607,8 +628,8 @@ def _preview_store(observer, observation_key, observation_id):
                         if incident:
                             view['incident'] = dict(incident)
     except (b.BridgeError, sqlite3.Error, ValueError, TypeError, KeyError):
-        view.update(available=False, duplicate=None, conflict=False, state=None,
-                    incident=None, note=STORE_UNAVAILABLE)
+        view.update(available=False, duplicate=None, duplicate_incident=None, conflict=False,
+                    state=None, incident=None, note=STORE_UNAVAILABLE)
     return view
 
 
@@ -706,10 +727,12 @@ def _predicted_event(state_row, healthy):
 
 
 def _transition_state(event_type, healthy, open_incident_id):
-    if open_incident_id:
+    if event_type == 'opened':
         return 'open'
     if event_type == 'recovery':
         return 'resolved'
+    if open_incident_id:
+        return 'open'
     return 'healthy' if healthy else 'degraded'
 
 
@@ -836,7 +859,8 @@ def ingest_gateway_heartbeat_observation(observer: str, state: str, observed_at:
                 bool(row.get('healthy') in (1, True, '1')),
                 _clean(row.get('observed_at'), 64) or normalized_at,
                 _clean(row.get('received_at'), 64) or received_at, observation_key,
-                _observation_transition(row, view['state']), view['incident'],
+                _observation_transition(row, view['state']),
+                view.get('duplicate_incident') or view['incident'],
                 dry_run=True, applied=False, duplicate=True, would_record=False)
         event, failure_count = _predicted_event(view['state'], healthy)
         open_id = _clean((view['state'] or {}).get('open_incident_id'), 64)
@@ -872,7 +896,9 @@ def ingest_gateway_heartbeat_observation(observer: str, state: str, observed_at:
                     if not _state_row_safe(state_row):
                         raise b.BridgeError(STORE_UNAVAILABLE)
                     open_id = state_row['open_incident_id'] or ''
-                incident = db.execute('SELECT * FROM incidents WHERE id=?', (open_id,)).fetchone() if open_id else None
+                incident_id = _clean(existing['incident_id'], 64) or open_id
+                incident = (db.execute('SELECT * FROM incidents WHERE id=?', (incident_id,)).fetchone()
+                            if incident_id else None)
                 result = _ingest_result(
                     observer, existing['source'], _clean(existing['state'], 32) or normalized_state,
                     bool(existing['healthy'] in (1, True, '1')),

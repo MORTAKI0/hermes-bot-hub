@@ -512,6 +512,23 @@ class ExternalHeartbeatTests(Wave1Tests):
         self.assertEqual([event['event_type'] for event in state['events']],
                          ['opened', 'recovery'])
 
+        # Replaying the original opened observation after recovery is still a
+        # no-op duplicate and keeps its historical incident reference/state.
+        before_old_replay = self.db_state()
+        audit_before_old_replay = (b.BASE / 'audit.jsonl').read_bytes()
+        old_replay = b.ingest_gateway_heartbeat_observation(
+            **dict(miss2_args, dry_run=False))
+        self.assertTrue(old_replay['duplicate'])
+        self.assertFalse(old_replay['applied'])
+        self.assertEqual(old_replay['transition']['event_type'], 'opened')
+        self.assertEqual(old_replay['transition']['state'], 'open')
+        self.assertEqual(old_replay['transition']['incident_id'], incident_id)
+        self.assertEqual(old_replay['incident']['id'], incident_id)
+        self.assertEqual(old_replay['incident']['state'], 'resolved')
+        self.assertEqual(self.db_state(), before_old_replay)
+        self.assertEqual((b.BASE / 'audit.jsonl').read_bytes(),
+                         audit_before_old_replay)
+
         listing = b.list_incidents(state='all')
         self.assertEqual(listing['count'], 1)
         self.assertEqual(len(listing['events']), 2)
@@ -529,6 +546,63 @@ class ExternalHeartbeatTests(Wave1Tests):
         for row in rows:
             self.assertNotIn(self.SECRET, json.dumps(row))
             self.assertNotIn('edge', row['error'])
+
+    def test_second_outage_after_recovery_opens_new_incident_once(self):
+        base = datetime.now(timezone.utc) - timedelta(seconds=120)
+        def at(offset):
+            return (base + timedelta(seconds=offset)).isoformat()
+
+        first_open = self.ingest(state='missed', observed_at=at(1), sequence=1,
+                                 observation_id='cycle1-miss-1', source='edge')
+        self.assertIsNone(first_open['transition']['event_type'])
+        self.assertEqual(first_open['transition']['state'], 'degraded')
+        opened1 = self.ingest(state='missed', observed_at=at(2), sequence=2,
+                              observation_id='cycle1-miss-2', source='edge')
+        incident1 = opened1['transition']['incident_id']
+        self.assertEqual(opened1['transition']['event_type'], 'opened')
+        self.assertEqual(opened1['transition']['state'], 'open')
+        self.assertTrue(incident1)
+
+        recovered1 = self.ingest(state='healthy', observed_at=at(3), sequence=3,
+                                 observation_id='cycle1-recovery', source='edge')
+        self.assertEqual(recovered1['transition']['event_type'], 'recovery')
+        self.assertEqual(recovered1['transition']['incident_id'], incident1)
+        self.assertEqual(recovered1['transition']['state'], 'resolved')
+        health_after1 = self.ingest(state='ok', observed_at=at(4), sequence=4,
+                                    observation_id='cycle1-healthy', source='edge')
+        self.assertIsNone(health_after1['transition']['event_type'])
+        self.assertEqual(health_after1['transition']['state'], 'healthy')
+
+        second_miss = self.ingest(state='down', observed_at=at(5), sequence=5,
+                                  observation_id='cycle2-miss-1', source='edge')
+        self.assertIsNone(second_miss['transition']['event_type'])
+        self.assertEqual(second_miss['transition']['failure_count'], 1)
+        opened2 = self.ingest(state='down', observed_at=at(6), sequence=6,
+                              observation_id='cycle2-miss-2', source='edge')
+        incident2 = opened2['transition']['incident_id']
+        self.assertEqual(opened2['transition']['event_type'], 'opened')
+        self.assertEqual(opened2['transition']['state'], 'open')
+        self.assertTrue(incident2)
+        self.assertNotEqual(incident2, incident1)
+        further_miss = self.ingest(state='timeout', observed_at=at(7), sequence=7,
+                                   observation_id='cycle2-miss-3', source='edge')
+        self.assertIsNone(further_miss['transition']['event_type'])
+        self.assertEqual(further_miss['transition']['failure_count'], 3)
+        self.assertEqual(further_miss['transition']['state'], 'open')
+        recovered2 = self.ingest(state='healthy', observed_at=at(8), sequence=8,
+                                 observation_id='cycle2-recovery', source='edge')
+        self.assertEqual(recovered2['transition']['event_type'], 'recovery')
+        self.assertEqual(recovered2['transition']['incident_id'], incident2)
+        self.assertEqual(recovered2['transition']['state'], 'resolved')
+
+        state = self.db_state()
+        self.assertEqual(len(state['incidents']), 2)
+        self.assertEqual({row['state'] for row in state['incidents']}, {'resolved'})
+        self.assertEqual([event['event_type'] for event in state['events']],
+                         ['opened', 'recovery', 'opened', 'recovery'])
+        self.assertEqual([event['incident_id'] for event in state['events']],
+                         [incident1, incident1, incident2, incident2])
+        self.assertEqual(len(self.audit_rows()), 8)
 
     def test_state_aliases_normalization_and_invalid_state_rejection(self):
         before = self.snapshot()
@@ -597,6 +671,7 @@ class ExternalHeartbeatTests(Wave1Tests):
         self.assertIsNone(preview['transition']['event_type'])
         self.assertEqual(preview['transition']['failure_count'], 0)
         self.assertEqual(preview['transition']['state'], 'healthy')
+        self.assertEqual(preview['predicted_transition'], None)
         self.assertNotIn('audit', preview)
         self.assertFalse(b.BASE.exists())
         self.assertEqual(self.snapshot(), before)
@@ -613,6 +688,7 @@ class ExternalHeartbeatTests(Wave1Tests):
         self.assertIs(miss_preview['would_record'], True)
         self.assertIsNone(miss_preview['predicted_transition'])
         self.assertEqual(miss_preview['transition']['failure_count'], 1)
+        self.assertEqual(miss_preview['transition']['state'], 'degraded')
         self.assertEqual(self.snapshot(), store_before)
         self.assertEqual((b.BASE / 'audit.jsonl').read_bytes(), audit_before)
 
@@ -627,6 +703,7 @@ class ExternalHeartbeatTests(Wave1Tests):
         self.assertEqual(second_preview['predicted_transition'], 'opened')
         self.assertEqual(second_preview['transition']['event_type'], 'opened')
         self.assertEqual(second_preview['transition']['failure_count'], 2)
+        self.assertEqual(second_preview['transition']['state'], 'open')
         self.assertIsNone(second_preview['transition']['incident_id'])
         self.assertEqual(self.snapshot(), store_before)
         self.assertEqual((b.BASE / 'audit.jsonl').read_bytes(), audit_before)
@@ -645,6 +722,7 @@ class ExternalHeartbeatTests(Wave1Tests):
         self.assertEqual(recovery_preview['transition']['event_type'], 'recovery')
         self.assertEqual(recovery_preview['transition']['incident_id'], incident_id)
         self.assertEqual(recovery_preview['transition']['failure_count'], 0)
+        self.assertEqual(recovery_preview['transition']['state'], 'resolved')
         self.assertEqual(self.snapshot(), store_before)
         self.assertEqual((b.BASE / 'audit.jsonl').read_bytes(), audit_before)
 
@@ -655,6 +733,11 @@ class ExternalHeartbeatTests(Wave1Tests):
         self.assertIs(dup_preview['duplicate'], True)
         self.assertIs(dup_preview['applied'], False)
         self.assertIs(dup_preview['would_record'], False)
+        self.assertEqual(dup_preview['transition']['event_type'], 'opened')
+        self.assertEqual(dup_preview['transition']['state'], 'open')
+        self.assertEqual(dup_preview['transition']['incident_id'], incident_id)
+        self.assertEqual(dup_preview['incident']['id'], incident_id)
+        self.assertEqual(dup_preview['incident']['state'], 'open')
         self.assertEqual(self.snapshot(), store_before)
         self.assertEqual((b.BASE / 'audit.jsonl').read_bytes(), audit_before)
         conflict_preview = b.ingest_gateway_heartbeat_observation(
