@@ -12,6 +12,7 @@ import fnmatch
 import hashlib
 import json
 import math
+import re
 
 import wave1 as w
 import wave5
@@ -62,6 +63,30 @@ ACTION_HINTS = {
     'high_token_run': ('run', 'budget', 'usage', 'context', 'goal'),
 }
 
+MAX_TOKEN_COUNTER = 2 ** 63 - 1
+_SECRET_PATTERNS = (
+    (re.compile(
+        r'-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?'
+        r'(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|\Z)', re.S | re.I), r'[REDACTED]'),
+    (re.compile(
+        r'eyJ[A-Za-z0-9_-]{2,}\.[A-Za-z0-9_-]{2,}\.[A-Za-z0-9_-]*'), r'[REDACTED]'),
+    (re.compile(
+        r'(?<![A-Za-z0-9])(?:AKIA|ASIA|AGPA|AIDA|AROA|AIPA|ANPA|ANVA|ASCA)'
+        r'[A-Z0-9]{16}(?![A-Za-z0-9])'), r'[REDACTED]'),
+    (re.compile(r'\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{16,}\b'), r'[REDACTED]'),
+    (re.compile(r'\b(?:xox[baprs]|xapp)-[A-Za-z0-9-]+\b'), r'[REDACTED]'),
+    (re.compile(
+        r'(?i)(https?://(?:[a-z0-9-]+\.)?discord(?:app)?\.com/api/webhooks/\d+/)[^\s]+'),
+     r'\1[REDACTED]'),
+    (re.compile(r'(?i)(https?://hooks\.slack\.com/services/)[^\s]+'),
+     r'\1[REDACTED]'),
+    (re.compile(r'(?i)(https?://api\.telegram\.org/bot)[A-Za-z0-9:_-]+'),
+     r'\1[REDACTED]'),
+    (re.compile(
+        r'(?i)(https?://[^\s?/#@]+/(?:[^\s?#]*/)?webhooks?/)[^\s?#]+'),
+     r'\1[REDACTED]'),
+)
+
 CONFIDENCE_POLICY = {
     'high': 'Direct explicit evidence from a readable source (missed/due flag, explicit delivery status, '
             'unrestricted enabled connector, or measured token counter).',
@@ -85,6 +110,21 @@ NOTES = [
 ]
 
 
+def _redact_text(value):
+    try:
+        text = w.redact(value)
+    except (TypeError, ValueError, RecursionError):
+        text = ''
+    if not isinstance(text, str):
+        return ''
+    for pattern, replacement in _SECRET_PATTERNS:
+        try:
+            text = pattern.sub(replacement, text)
+        except (TypeError, ValueError, RecursionError):
+            return ''
+    return text
+
+
 def _clean(value, limit=300):
     """Redacted, printable, whitespace-normalized, bounded text."""
     if value is None:
@@ -103,12 +143,7 @@ def _clean(value, limit=300):
     cap = max(limit * 4, 1024)
     if len(value) > cap:
         value = value[:cap]
-    try:
-        text = w.redact(value)
-    except (TypeError, ValueError, RecursionError):
-        text = ''
-    if not isinstance(text, str):
-        text = ''
+    text = _redact_text(value)
     text = ''.join(ch if ch.isprintable() else ' ' for ch in text)
     text = ' '.join(text.split())
     return text[:limit]
@@ -134,8 +169,10 @@ def _bounded(value, depth=0, limit=300, max_items=50):
         if len(values) > max_items:
             out.append('[TRUNCATED]')
         return out
-    if value is None or isinstance(value, bool) or isinstance(value, int):
+    if value is None or isinstance(value, bool):
         return value
+    if isinstance(value, int):
+        return value if abs(value) <= MAX_TOKEN_COUNTER else '[TRUNCATED]'
     if isinstance(value, float):
         return value if math.isfinite(value) else None
     return _clean(value, limit)
@@ -182,7 +219,11 @@ def _finding_id(category, bot, key):
 
 
 def _source_descriptor(name, kind, bot, **fields):
-    entry = {'name': name, 'kind': kind, 'bot': bot}
+    entry = {
+        'name': _clean(name, 128),
+        'kind': _clean(kind, 64),
+        'bot': _clean(bot, 128),
+    }
     for key, value in fields.items():
         if value is None:
             continue
@@ -443,7 +484,7 @@ def _job_findings(bot, home, jobs, stale_after_seconds, now_ts, raw_receipts):
                 if isinstance(raw_error, str):
                     last_error = _clean(raw_error, 300) or None
                 elif raw_error:
-                    last_error = _bounded(w.redact(raw_error), limit=300)
+                    last_error = _bounded(raw_error, limit=300)
                 else:
                     last_error = None
                 confidence = 'high' if exec_known else 'medium'
@@ -673,9 +714,11 @@ def _measured_cache(raw_cache):
         if isinstance(metric, dict):
             value = metric.get('value')
             if (metric.get('status') == 'measured' and type(value) is int
-                    and not isinstance(value, bool) and value >= 0):
+                    and not isinstance(value, bool)
+                    and 0 <= value <= MAX_TOKEN_COUNTER):
                 out[field] = {'status': 'measured', 'value': value}
-        elif type(metric) is int and not isinstance(metric, bool) and metric >= 0:
+        elif (type(metric) is int and not isinstance(metric, bool)
+              and 0 <= metric <= MAX_TOKEN_COUNTER):
             out[field] = {'status': 'measured', 'value': metric}
     return out or None
 
@@ -787,7 +830,9 @@ def _high_token_findings(bot, attr, high_token_threshold, raw_receipts):
         elif type(metric) is int and not isinstance(metric, bool):
             status = 'measured'
             value = metric
-        if status != 'measured' or type(value) is not int or isinstance(value, bool) or value < 0:
+        if (status != 'measured' or type(value) is not int
+                or isinstance(value, bool) or value < 0
+                or value > MAX_TOKEN_COUNTER):
             continue
         if value < high_token_threshold:
             continue
@@ -918,6 +963,8 @@ def _audit_bot(name, home, *, days, stale_after_seconds, high_token_threshold,
     raw_receipts = []
 
     try:
+        if (b.BASE / 'audit.jsonl').is_symlink():
+            raise b.BridgeError('Refusing audit.jsonl: untrusted file')
         audit_result = w.get_audit_log(name, limit=100)
         if isinstance(audit_result, dict) and isinstance(audit_result.get('receipts'), list):
             raw_receipts = audit_result.get('receipts') or []

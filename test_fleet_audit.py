@@ -1202,6 +1202,134 @@ class FleetAuditTests(unittest.TestCase):
             self.assert_finding_shape(finding)
 
     # ------------------------------------------------------------------
+    # 8b. Extended secret-format redaction, dangling audit symlink, bounds
+    # ------------------------------------------------------------------
+    def test_extended_secret_formats_redacted_across_output_surfaces(self):
+        now = datetime.now(timezone.utc)
+        planted = {
+            'github': 'ghp_abcdefgh12345678',
+            'slack': 'xoxb-123456-abcdef',
+            'aws': 'AKIAABCDEFGHIJKLMNOP',
+            'jwt': 'eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.signaturepart',
+            'private': 'secretkeymaterial',
+            'base_pass': 'basepassvalue',
+            'base_key': 'basekeyvalue',
+            'discord_webhook': 'discordtoken-secret',
+            'slack_webhook': 'slacktoken-secret',
+        }
+        long_name = (
+            f"Routine {planted['github']} {planted['slack']} {planted['aws']} {planted['jwt']} "
+            f"-----BEGIN PRIVATE KEY----- {planted['private']} -----END PRIVATE KEY----- "
+            f"https://hooks.slack.com/services/T000/B000/{planted['slack_webhook']} "
+            f"https://discord.com/api/webhooks/123456/{planted['discord_webhook']}"
+        )
+        self.write_jobs(self.alpha, [
+            dict(id='secret-stale', name=long_name, enabled=True, state='scheduled',
+                 next_run_at=(now - timedelta(hours=2)).isoformat()),
+            dict(id='secret-delivery', name='Delivery secret', enabled=True,
+                 state='scheduled',
+                 next_run_at=(now + timedelta(hours=1)).isoformat(),
+                 last_run_at=(now - timedelta(minutes=5)).isoformat(),
+                 last_delivery_unverified=True,
+                 last_delivery_error=(
+                     f"Bearer bearer-secret https://user:{planted['base_pass']}@host.invalid/"
+                     f"?token={planted['base_key']} {planted['jwt']} {planted['aws']}")),
+        ])
+        self.write_config(
+            self.alpha,
+            mcp_servers={
+                planted['jwt']: {
+                    'command': '/bin/scoped', 'enabled': True,
+                    'tools': {'include': ['t1', planted['aws'], planted['github']]},
+                },
+            },
+        )
+        self.write_state(
+            self.alpha,
+            sessions=[self.session(
+                now, id='sess-' + planted['aws'], model='model ' + planted['jwt'],
+                prompt='RAW_PROMPT_SECRET')],
+            smu=[],
+        )
+        self.write_audit([
+            self.receipt(
+                action='review_stale_job',
+                error=(f"{planted['jwt']} {planted['aws']} "
+                       f"https://discord.com/api/webhooks/123456/{planted['discord_webhook']}")),
+        ])
+        report = fa.generate_fleet_audit_report('alpha', max_connector_tools=2)
+        blob = json.dumps(report)
+        for label, secret in planted.items():
+            with self.subTest(secret=label):
+                self.assertNotIn(secret, blob)
+        self.assertNotIn('RAW_PROMPT_SECRET', blob)
+        self.assertIn('[REDACTED]', blob)
+        stale = next(f for f in report['findings'] if f['category'] == 'stale_job')
+        self.assertTrue(stale['linked_receipts'])
+        self.assertIn('[REDACTED]', next(
+            f for f in report['findings'] if f['category'] == 'missing_delivery_receipt'
+        )['evidence']['last_delivery_error'])
+        self.assert_consistent_counts(report)
+
+    def test_dangling_audit_symlink_is_reported_as_safe_source_error(self):
+        (b.BASE).mkdir(parents=True, exist_ok=True)
+        missing = self.root / 'missing-audit-target'
+        (b.BASE / 'audit.jsonl').symlink_to(missing)
+        before = self.snapshot_tree(self.root)
+        report = fa.generate_fleet_audit_report('alpha')
+        record = report['bots'][0]
+        self.assertEqual(record['status'], 'partial')
+        error = next(err for err in record['source_errors']
+                     if err['source'] == 'audit.jsonl')
+        self.assertIn('untrusted file', error['error'])
+        self.assertLessEqual(len(error['error']), 300)
+        self.assertFalse(missing.exists())
+        self.assertEqual(before, self.snapshot_tree(self.root))
+
+    def test_deep_malformed_errors_bounds_and_provenance_redaction(self):
+        now = datetime.now(timezone.utc)
+        deep = {'leaf': 'DEEP_LEAF_SECRET'}
+        for _ in range(2000):
+            deep = {'nested': deep}
+        jobs = [dict(
+            id='deep-delivery', name='Deep delivery', enabled=True, state='scheduled',
+            next_run_at=(now + timedelta(hours=1)).isoformat(),
+            last_run_at=(now - timedelta(minutes=5)).isoformat(),
+            execution_status='completed', delivery_status='unverified',
+            last_delivery_error=deep,
+        )]
+        findings = fa._job_findings(
+            'alpha', self.alpha, jobs, 3600, now.timestamp(), [])
+        missing = next(f for f in findings
+                       if f['category'] == 'missing_delivery_receipt')
+        self.assert_finding_shape(missing)
+        self.assertNotIn('DEEP_LEAF_SECRET', json.dumps(missing))
+
+        attr = {'by_run': {
+            'run-huge': {
+                'run_id': 'run-huge', 'source': 'cron_usage_audit',
+                'usage': {'total_tokens': {'status': 'measured', 'value': 10 ** 30}},
+                'cache': {'cache_read_tokens': {'status': 'measured', 'value': 10 ** 30}},
+            },
+            'run-ok': {
+                'run_id': 'run-ok', 'source': 'cron_usage_audit',
+                'usage': {'total_tokens': {'status': 'measured', 'value': 1001}},
+                'provenance': [{
+                    'name': 'custom-source',
+                    'kind': 'password=PROV_KIND_SECRET token=PROV_TOKEN_SECRET',
+                }],
+            },
+        }}
+        findings = fa._high_token_findings('alpha', attr, 1000, [])
+        self.assertEqual([f['evidence']['run_id'] for f in findings], ['run-ok'])
+        blob = json.dumps(findings)
+        self.assertNotIn('PROV_KIND_SECRET', blob)
+        self.assertNotIn('PROV_TOKEN_SECRET', blob)
+        for finding in findings:
+            self.assert_finding_shape(finding)
+        self.assertEqual(fa._bounded(10 ** 30), '[TRUNCATED]')
+
+    # ------------------------------------------------------------------
     # 9. MCP catalog registration, schema and read tier
     # ------------------------------------------------------------------
     def test_mcp_catalog_registration_schema_and_read_tier(self):
