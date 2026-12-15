@@ -66,6 +66,8 @@ import external_heartbeat
 external_heartbeat.b = sys.modules[__name__]
 import mcp_connectors
 mcp_connectors.b = sys.modules[__name__]
+import config_bundles
+config_bundles.b = sys.modules[__name__]
 wave4.b = sys.modules[__name__]
 wave3.b = sys.modules[__name__]
 wave2.b = sys.modules[__name__]
@@ -903,7 +905,7 @@ def _yaml_load(path):
 
 
 def _atomic_write_text(path, content, mode=None, *, errors="strict"):
-    if path.exists():
+    if path.exists() or path.is_symlink():
         try:
             info = path.lstat()
         except OSError as exc:
@@ -1837,6 +1839,11 @@ for _tool_name, _tier in (
     ('discover_mcp_connector', 'operate'),
 ):
     globals()[_tool_name] = mcp.tool()(_govern(_tier)(getattr(mcp_connectors, _tool_name)))
+for _tool_name, _tier in (
+    ('apply_bot_config_bundle', 'operate'),
+    ('get_bot_config_bundle_state', 'read'),
+):
+    globals()[_tool_name] = mcp.tool()(_govern(_tier)(getattr(config_bundles, _tool_name)))
 
 if __name__ == "__main__":
     if len(sys.argv) == 2 and sys.argv[1] == "--check":
