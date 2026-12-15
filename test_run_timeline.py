@@ -924,7 +924,7 @@ class RunTimelineTests(unittest.TestCase):
 
     def test_mcp_catalog_registration_and_input_schema(self):
         tools = {tool.name: tool for tool in asyncio.run(b.mcp.list_tools())}
-        self.assertEqual(len(tools), 75)
+        self.assertEqual(len(tools), 78)
         self.assertIn('get_bot_run_timeline', tools)
         self.assertIn('preview_bot_job_schedule', tools)
         schema = tools['get_bot_run_timeline'].inputSchema
