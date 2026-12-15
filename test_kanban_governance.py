@@ -1661,7 +1661,10 @@ class McpCatalogTests(GovTestCase):
 
     def test_mcp_catalog_count_new_tools_and_preview_defaults(self):
         tools = {tool.name: tool for tool in asyncio.run(b.mcp.list_tools())}
-        self.assertEqual(len(tools), 86)
+        self.assertEqual(len(tools), 89)
+        for name in ('list_mcp_connectors', 'configure_mcp_connector',
+                     'discover_mcp_connector'):
+            self.assertIn(name, tools)
         for name in self.NEW_TOOLS:
             self.assertIn(name, tools)
             self.assertTrue(callable(getattr(b, name)))

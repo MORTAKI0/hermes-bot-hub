@@ -1693,7 +1693,10 @@ class UsageAttributionTests(unittest.TestCase):
         self.assertFalse((b.BASE / 'audit.jsonl').exists())
 
         tools = {tool.name: tool for tool in asyncio.run(b.mcp.list_tools())}
-        self.assertEqual(len(tools), 86)
+        self.assertEqual(len(tools), 89)
+        for name in ('list_mcp_connectors', 'configure_mcp_connector',
+                     'discover_mcp_connector'):
+            self.assertIn(name, tools)
         self.assertIn('get_bot_usage', tools)
         self.assertIn('preview_bot_job_schedule', tools)
         self.assertIn('ingest_gateway_heartbeat_observation', tools)

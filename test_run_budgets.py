@@ -2231,7 +2231,10 @@ class RunBudgetTests(unittest.TestCase):
     # ------------------------------------------------------------------
     def test_mcp_catalog_and_budget_tool_schemas(self):
         tools = {tool.name: tool for tool in self.call(b.mcp.list_tools())}
-        self.assertEqual(len(tools), 86)
+        self.assertEqual(len(tools), 89)
+        for name in ('list_mcp_connectors', 'configure_mcp_connector',
+                     'discover_mcp_connector'):
+            self.assertIn(name, tools)
         for name in (
             'get_bot_run_budget', 'set_bot_run_budget', 'get_bot_run_budget_state',
             'get_bot_run', 'ask_bot', 'preview_bot_job_schedule',
