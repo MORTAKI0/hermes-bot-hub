@@ -70,6 +70,8 @@ import config_bundles
 config_bundles.b = sys.modules[__name__]
 import workflow_recipes
 workflow_recipes.b = sys.modules[__name__]
+import replay_lab
+replay_lab.b = sys.modules[__name__]
 wave4.b = sys.modules[__name__]
 wave3.b = sys.modules[__name__]
 wave2.b = sys.modules[__name__]
@@ -1850,6 +1852,8 @@ globals()['export_workflow_recipe'] = mcp.tool()(
     _govern('read')(getattr(workflow_recipes, 'export_workflow_recipe')))
 globals()['import_workflow_recipe'] = mcp.tool()(
     _govern('admin', scoped=True)(getattr(workflow_recipes, 'import_workflow_recipe')))
+globals()['run_replay_experiment'] = mcp.tool()(
+    _govern('operate')(getattr(replay_lab, 'run_replay_experiment')))
 
 if __name__ == "__main__":
     if len(sys.argv) == 2 and sys.argv[1] == "--check":
