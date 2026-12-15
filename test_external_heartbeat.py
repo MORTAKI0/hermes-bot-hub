@@ -1524,9 +1524,12 @@ class ExternalHeartbeatTests(Wave1Tests):
     # ------------------------------------------------------------------
     def test_mcp_catalog_and_heartbeat_schemas(self):
         tools = {tool.name: tool for tool in asyncio.run(b.mcp.list_tools())}
-        self.assertEqual(len(tools), 80)
+        self.assertEqual(len(tools), 86)
         for name in ('ingest_gateway_heartbeat_observation',
-                     'get_external_heartbeat_status'):
+                     'get_external_heartbeat_status', 'add_kanban_dependency',
+                     'remove_kanban_dependency', 'request_kanban_review',
+                     'record_kanban_review_receipt', 'complete_kanban_card',
+                     'get_kanban_card_review'):
             self.assertIn(name, tools)
             self.assertTrue(callable(getattr(b, name)))
         ingest_schema = tools['ingest_gateway_heartbeat_observation'].inputSchema

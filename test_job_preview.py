@@ -1661,10 +1661,14 @@ class JobPreviewTests(unittest.TestCase):
     # ------------------------------------------------------------------
     def test_mcp_catalog_count_and_preview_schema(self):
         tools = {tool.name: tool for tool in asyncio.run(b.mcp.list_tools())}
-        self.assertEqual(len(tools), 80)
+        self.assertEqual(len(tools), 86)
         self.assertIn('preview_bot_job_schedule', tools)
         self.assertIn('ingest_gateway_heartbeat_observation', tools)
         self.assertIn('get_external_heartbeat_status', tools)
+        for name in ('add_kanban_dependency', 'remove_kanban_dependency', 'request_kanban_review',
+                     'record_kanban_review_receipt', 'complete_kanban_card',
+                     'get_kanban_card_review'):
+            self.assertIn(name, tools)
         schema = tools['preview_bot_job_schedule'].inputSchema
         self.assertEqual(schema.get('type'), 'object')
         props = schema['properties']

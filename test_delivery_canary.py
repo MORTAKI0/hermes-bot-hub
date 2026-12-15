@@ -1270,9 +1270,12 @@ class DeliveryCanaryTests(Wave1Tests):
 
     def test_mcp_catalog_and_canary_schemas(self):
         tools = {tool.name: tool for tool in asyncio.run(b.mcp.list_tools())}
-        self.assertEqual(len(tools), 80)
+        self.assertEqual(len(tools), 86)
         for name in ('send_delivery_canary', 'retry_delivery_canary', 'get_delivery_canary',
-                     'ingest_gateway_heartbeat_observation', 'get_external_heartbeat_status'):
+                     'ingest_gateway_heartbeat_observation', 'get_external_heartbeat_status',
+                     'add_kanban_dependency', 'remove_kanban_dependency', 'request_kanban_review',
+                     'record_kanban_review_receipt', 'complete_kanban_card',
+                     'get_kanban_card_review'):
             self.assertIn(name, tools)
             self.assertTrue(callable(getattr(b, name)))
         send_schema = tools['send_delivery_canary'].inputSchema
