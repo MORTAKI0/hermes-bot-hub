@@ -218,9 +218,17 @@ class EventTriggerTests(unittest.TestCase):
         ).hexdigest()
         return 'sha256=' + digest
 
-    def fingerprint(self, payload, delivery_id=''):
+    def fingerprint(self, payload, delivery_id='', source='github',
+                    job_id='job1', bot='alpha'):
         encoded = self.canonical_bytes(payload)
-        raw_key = delivery_id if delivery_id else hashlib.sha256(encoded).hexdigest()
+        if delivery_id:
+            material = ['delivery_id', bot, job_id, source, delivery_id]
+        else:
+            material = [
+                'payload', bot, job_id, source,
+                hashlib.sha256(encoded).hexdigest(),
+            ]
+        raw_key = json.dumps(material, separators=(',', ':'), ensure_ascii=True)
         key_hash = hashlib.sha256(raw_key.encode('utf-8')).hexdigest()
         return key_hash[:16], key_hash
 
@@ -491,22 +499,54 @@ class EventTriggerTests(unittest.TestCase):
                 self.assertFalse((b.BASE / et.STORE_NAME).exists())
                 self.assertFalse((b.BASE / 'audit.jsonl').exists())
 
+        # Conflicting global/per-bot allowlists deny rather than widen.
         self.policy(
             allowed_bots=['alpha'], allowed_tiers=['operate'],
             allowed_event_sources=['github'],
             bots={'alpha': {'allowed_event_sources': ['gitlab']}})
         before = self.snapshot()
-        with self.assertRaisesRegex(b.BridgeError, 'Policy denies this event source'):
-            et.configure_event_trigger(**github)
-        self.assertFalse(et.configure_event_trigger(**gitlab)['applied'])
+        for params in (github, gitlab):
+            with self.assertRaisesRegex(b.BridgeError, 'Policy denies this event source'):
+                et.configure_event_trigger(**params)
         self.assertEqual(self.snapshot(), before)
 
+        # Per-bot entries narrow a global allowlist but never widen it.
+        self.policy(
+            allowed_bots=['alpha'], allowed_tiers=['operate'],
+            allowed_event_sources=['github', 'gitlab'],
+            bots={'alpha': {'allowed_event_sources': ['github']}})
+        before = self.snapshot()
+        self.assertFalse(et.configure_event_trigger(**github)['applied'])
+        with self.assertRaisesRegex(b.BridgeError, 'Policy denies this event source'):
+            et.configure_event_trigger(**gitlab)
+        self.policy(
+            allowed_bots=['alpha'], allowed_tiers=['operate'],
+            allowed_event_sources=['github'],
+            bots={'alpha': {'allowed_event_sources': ['github', 'gitlab']}})
+        before = self.snapshot()
+        self.assertFalse(et.configure_event_trigger(**github)['applied'])
+        with self.assertRaisesRegex(b.BridgeError, 'Policy denies this event source'):
+            et.configure_event_trigger(**gitlab)
+        self.assertEqual(self.snapshot(), before)
+
+        # Multiple configured allowlists intersect (deny wins).
         self.policy(
             allowed_bots=['alpha'], allowed_tiers=['operate'],
             allowed_event_sources=['github'], allowed_sources=['gitlab'])
         before = self.snapshot()
-        self.assertFalse(et.configure_event_trigger(**github)['applied'])
-        self.assertFalse(et.configure_event_trigger(**gitlab)['applied'])
+        for params in (github, gitlab):
+            with self.assertRaisesRegex(b.BridgeError, 'Policy denies this event source'):
+                et.configure_event_trigger(**params)
+        self.assertEqual(self.snapshot(), before)
+
+        self.policy(
+            allowed_bots=['alpha'], allowed_tiers=['operate'],
+            allowed_event_sources=['github'],
+            bots={'alpha': {'allowed_sources': ['gitlab']}})
+        before = self.snapshot()
+        for params in (github, gitlab):
+            with self.assertRaisesRegex(b.BridgeError, 'Policy denies this event source'):
+                et.configure_event_trigger(**params)
         self.assertEqual(self.snapshot(), before)
 
         self.policy(
@@ -533,6 +573,64 @@ class EventTriggerTests(unittest.TestCase):
                 self.assertEqual(self.snapshot(), before)
                 self.assertFalse((b.BASE / et.STORE_NAME).exists())
                 self.assertFalse((b.BASE / 'audit.jsonl').exists())
+        self.assert_no_live_calls()
+
+    def test_source_policy_per_bot_only_keys_and_invalid_fail_closed(self):
+        github = dict(
+            bot='alpha', job_id='job1', source='github',
+            secret_ref='env:WEBHOOK_SECRET',
+            allowed_repositories=['acme/widgets'],
+            allowed_actions=['opened'], dry_run=True,
+        )
+        gitlab = dict(
+            bot='alpha', job_id='job1', source='gitlab',
+            secret_ref='env:WEBHOOK_SECRET',
+            allowed_repositories=['group/proj'],
+            allowed_actions=['push'], dry_run=True,
+        )
+        for key in ('allowed_event_sources', 'event_sources', 'allowed_sources'):
+            with self.subTest(key=key):
+                self.policy(
+                    allowed_bots=['alpha'], allowed_tiers=['operate'],
+                    bots={'alpha': {key: ['github']}})
+                before = self.snapshot()
+                self.assertFalse(et.configure_event_trigger(**github)['applied'])
+                with self.assertRaisesRegex(
+                        b.BridgeError, 'Policy denies this event source'):
+                    et.configure_event_trigger(**gitlab)
+                self.assertEqual(self.snapshot(), before)
+                self.assertFalse((b.BASE / et.STORE_NAME).exists())
+                self.assertFalse((b.BASE / 'audit.jsonl').exists())
+
+        # Per-bot-only allowlists apply to simulation and ingestion too.
+        self.policy(
+            allowed_bots=['alpha'], allowed_tiers=['read', 'operate'],
+            bots={'alpha': {'allowed_sources': ['github']}})
+        os.environ['WEBHOOK_SECRET'] = self.SECRET
+        et.configure_event_trigger(
+            'alpha', 'job1', 'github', 'env:WEBHOOK_SECRET',
+            ['acme/widgets'], ['opened'], dry_run=False)
+        gh_payload = self.github_payload()
+        gl_payload = self.gitlab_payload(repository='acme/widgets', action='opened')
+        self.assertTrue(self.simulate(payload=gh_payload)['matched'])
+        with self.assertRaisesRegex(b.BridgeError, 'Policy denies this event source'):
+            et.simulate_event_trigger(
+                'alpha', 'job1', 'gitlab', gl_payload,
+                self.sign(gl_payload, self.SECRET, source='gitlab'))
+
+        for key in ('allowed_event_sources', 'event_sources', 'allowed_sources'):
+            for bad in ('github', [123], ['bitbucket'], ['github'] * 17,
+                        None, {'alpha': ['gitlab'], 'beta': 'bad'}):
+                self.policy(
+                    allowed_bots=['alpha'], allowed_tiers=['operate'],
+                    bots={'alpha': {key: bad}})
+                before = self.snapshot()
+                with self.subTest(key=key, bad=bad):
+                    with self.assertRaises(b.BridgeError) as caught:
+                        et.configure_event_trigger(**github)
+                    self.assertEqual(
+                        str(caught.exception), 'Invalid policy file; access denied')
+                    self.assertEqual(self.snapshot(), before)
         self.assert_no_live_calls()
 
     def test_configure_apply_writes_private_store_revisions_audit_and_update(self):
@@ -955,7 +1053,7 @@ class EventTriggerTests(unittest.TestCase):
             repository='group/proj', action='push',
             marker='PAYLOAD_ONLY_MARKER_GL')
         gl_sig = self.sign(gl_payload, self.PROFILE_SECRET)
-        gl_fp, _ = self.fingerprint(gl_payload)
+        gl_fp, _ = self.fingerprint(gl_payload, source='gitlab', job_id='job2')
         gl_result = b.simulate_event_trigger(
             'alpha', 'job2', 'gitlab', gl_payload, gl_sig)
         self.assertTrue(gl_result['signature_valid'])
@@ -1090,6 +1188,118 @@ class EventTriggerTests(unittest.TestCase):
         self.assertEqual(self.audit_bytes(), audit_before)
         self.assert_no_live_calls()
 
+    def test_simulate_rejects_unicode_casefold_repository_and_action_spoofs(self):
+        os.environ['WEBHOOK_SECRET'] = self.SECRET
+        et.configure_event_trigger(
+            'alpha', 'job1', 'github', 'env:WEBHOOK_SECRET',
+            ['acme/widgets'], ['push'], dry_run=False)
+        before = self.snapshot()
+        audit_before = self.audit_bytes()
+
+        # U+017F (long s) casefolds to ASCII 's' but is not the allowlisted token.
+        repo_spoof = self.github_payload(
+            repository='acme/widget\u017f', action='push')
+        repo_result = self.simulate(payload=repo_spoof)
+        self.assertTrue(repo_result['signature_valid'])
+        self.assertTrue(repo_result['accepted'])
+        self.assertFalse(repo_result['matched'])
+        self.assertFalse(repo_result['would_dispatch'])
+        self.assertEqual(repo_result['reason'], 'repository_not_allowed')
+        self.assertEqual(repo_result['status'], 'filtered_out')
+        self.assertEqual(repo_result['idempotency_key_fingerprint'], '')
+
+        action_spoof = self.github_payload(
+            repository='acme/widgets', action='pu\u017fh')
+        action_result = self.simulate(payload=action_spoof)
+        self.assertTrue(action_result['signature_valid'])
+        self.assertTrue(action_result['accepted'])
+        self.assertFalse(action_result['matched'])
+        self.assertFalse(action_result['would_dispatch'])
+        self.assertEqual(action_result['reason'], 'action_not_allowed')
+        self.assertEqual(action_result['status'], 'filtered_out')
+        self.assertEqual(action_result['idempotency_key_fingerprint'], '')
+        self.assertEqual(self.snapshot(), before)
+        self.assertEqual(self.audit_bytes(), audit_before)
+        self.assert_no_live_calls()
+
+    def test_idempotency_keys_domain_separated_and_scoped(self):
+        self.policy(allowed_bots=['alpha'], allowed_tiers=['read', 'operate'])
+        os.environ['WEBHOOK_SECRET'] = self.SECRET
+        et.configure_event_trigger(
+            'alpha', 'job1', 'github', 'env:WEBHOOK_SECRET',
+            ['acme/widgets'], ['opened'], dry_run=False)
+        et.configure_event_trigger(
+            'alpha', 'job2', 'github', 'env:WEBHOOK_SECRET',
+            ['acme/widgets'], ['opened'], dry_run=False)
+        et.configure_event_trigger(
+            'alpha', 'job3', 'gitlab', 'env:WEBHOOK_SECRET',
+            ['group/proj'], ['push'], dry_run=False)
+        first = self.github_payload(marker='domain-a', seq=1)
+        second = self.github_payload(marker='domain-b', seq=2)
+        digest_hex = hashlib.sha256(self.canonical_bytes(first)).hexdigest()
+        self.assertRegex(digest_hex, '^[0-9a-f]{64}$')
+        fp_payload, _ = self.fingerprint(first)
+        fp_delivery_collision, _ = self.fingerprint(second, digest_hex)
+        fp_job2, _ = self.fingerprint(
+            second, 'shared-delivery-001', job_id='job2')
+        gl_payload = self.gitlab_payload(marker='domain-gl')
+        fp_gl, _ = self.fingerprint(
+            gl_payload, 'shared-delivery-001', source='gitlab', job_id='job3')
+
+        with mock.patch.object(
+                v, 'run_bot_job', new_callable=mock.AsyncMock,
+                return_value={'ok': True}) as run:
+            dispatched_first = self.ingest(payload=first, dry_run=False)
+            self.assertTrue(dispatched_first['dispatched'])
+            self.assertEqual(
+                dispatched_first['idempotency_key_fingerprint'], fp_payload)
+
+            # A delivery_id equal to another payload's digest is a different
+            # idempotency domain and must not collide with the payload key.
+            collided = self.ingest(
+                payload=second, delivery_id=digest_hex, dry_run=False)
+            self.assertTrue(collided['dispatched'])
+            self.assertFalse(collided['duplicate'])
+            self.assertEqual(
+                collided['idempotency_key_fingerprint'], fp_delivery_collision)
+
+            # Same delivery_id is scoped per job and source.
+            job1_shared = self.ingest(
+                payload=second, delivery_id='shared-delivery-001', dry_run=False)
+            job2_shared = self.ingest(
+                payload=second, delivery_id='shared-delivery-001',
+                job_id='job2', dry_run=False)
+            job3_shared = self.ingest(
+                payload=gl_payload,
+                signature=self.sign(gl_payload, self.SECRET, source='gitlab'),
+                source='gitlab', delivery_id='shared-delivery-001',
+                job_id='job3', dry_run=False)
+            for result in (job1_shared, job2_shared, job3_shared):
+                self.assertTrue(result['dispatched'])
+                self.assertFalse(result['duplicate'])
+            self.assertEqual(
+                job1_shared['idempotency_key_fingerprint'],
+                self.fingerprint(second, 'shared-delivery-001')[0])
+            self.assertEqual(
+                job2_shared['idempotency_key_fingerprint'], fp_job2)
+            self.assertEqual(job3_shared['idempotency_key_fingerprint'], fp_gl)
+            self.assertEqual(len({
+                dispatched_first['idempotency_key_fingerprint'],
+                collided['idempotency_key_fingerprint'],
+                job1_shared['idempotency_key_fingerprint'],
+                job2_shared['idempotency_key_fingerprint'],
+                job3_shared['idempotency_key_fingerprint'],
+            }), 5)
+            self.assertEqual(run.await_count, 5)
+
+            replay = self.ingest(
+                payload=second, delivery_id='shared-delivery-001', dry_run=False)
+            self.assertTrue(replay['duplicate'])
+            self.assertFalse(replay['dispatched'])
+            self.assertFalse(replay['applied'])
+            self.assertEqual(run.await_count, 5)
+        self.assert_no_live_calls()
+
     def test_simulate_invalid_signatures_source_mismatch_and_disabled(self):
         os.environ['WEBHOOK_SECRET'] = self.SECRET
         et.configure_event_trigger(
@@ -1157,7 +1367,7 @@ class EventTriggerTests(unittest.TestCase):
         # Disabled trigger accepts a matching signed event but never dispatches.
         disabled = self.simulate(
             payload=payload, signature=good, job_id='job2')
-        fp, _ = self.fingerprint(payload)
+        fp, _ = self.fingerprint(payload, job_id='job2')
         self.assertTrue(disabled['signature_valid'])
         self.assertTrue(disabled['accepted'])
         self.assertTrue(disabled['matched'])
@@ -2035,6 +2245,65 @@ class EventTriggerTests(unittest.TestCase):
         for secret in (self.SECRET, 'errortokensecret123', 'rawkey123',
                        'exceptionsecret123', 'REJECT', 'PAYLOAD'):
             self.assertNotIn(secret, audit_text)
+        self.assert_no_live_calls()
+
+    def test_ingest_bare_secret_error_scrub_and_trigger_change_race_fail_closed(self):
+        self.policy(allowed_bots=['alpha'], allowed_tiers=['operate'])
+        os.environ['WEBHOOK_SECRET'] = self.SECRET
+        et.configure_event_trigger(
+            'alpha', 'job1', 'github', 'env:WEBHOOK_SECRET',
+            ['acme/widgets'], ['opened'], dry_run=False)
+        payload = self.github_payload(marker='bare-secret-error')
+        signature = self.sign(payload, self.SECRET)
+        with mock.patch.object(
+                v, 'run_bot_job', new_callable=mock.AsyncMock,
+                return_value={'code': 'gateway_error',
+                              'error': self.SECRET + ' ' + signature}) as run:
+            failed = self.ingest(
+                payload=payload, signature=signature, dry_run=False)
+            self.assertFalse(failed['dispatched'])
+            self.assertEqual(failed['status'], 'dispatch_failed')
+            self.assertTrue(failed['error'])
+            for forbidden in (self.SECRET, signature):
+                self.assertNotIn(forbidden, json.dumps(failed))
+                self.assertNotIn(forbidden, (b.BASE / 'audit.jsonl').read_text())
+                self.assertNotIn(forbidden.encode(),
+                                 (b.BASE / et.STORE_NAME).read_bytes())
+            self.assertEqual(run.await_count, 1)
+
+        et.configure_event_trigger(
+            'alpha', 'job2', 'github', 'env:WEBHOOK_SECRET',
+            ['acme/widgets'], ['opened'], dry_run=False)
+        race_payload = self.github_payload(marker='trigger-change-race')
+        race_sig = self.sign(race_payload, self.SECRET)
+        real_resolve = et._resolve_secret
+
+        def mutate_then_resolve(home, secret_ref):
+            secret = real_resolve(home, secret_ref)
+            et.configure_event_trigger(
+                'alpha', 'job2', 'github', 'env:WEBHOOK_SECRET',
+                ['other/repo'], ['opened'], dry_run=False)
+            return secret
+
+        with mock.patch.object(et, '_resolve_secret', side_effect=mutate_then_resolve), \
+                mock.patch.object(
+                    v, 'run_bot_job', new_callable=mock.AsyncMock,
+                    return_value={'ok': True}) as run:
+            raced = self.ingest(
+                payload=race_payload, signature=race_sig,
+                job_id='job2', dry_run=False)
+            self.assertFalse(raced['dispatched'])
+            self.assertFalse(raced['applied'])
+            self.assertFalse(raced['matched'])
+            self.assertEqual(raced['status'], 'rejected')
+            self.assertEqual(raced['reason'], 'trigger_changed')
+            self.assertEqual(raced['code'], 'trigger_changed')
+            self.assertEqual(run.await_count, 0)
+        self.assertEqual(
+            [r for r in self.db_rows('event_deliveries') if r['job_id'] == 'job2'],
+            [])
+        self.assertEqual(len([r for r in self.audit_rows()
+                              if r['action'] == 'ingest_event_trigger']), 1)
         self.assert_no_live_calls()
 
     def test_ingest_paused_job_through_real_wave3_path_records_dispatch_failed(self):

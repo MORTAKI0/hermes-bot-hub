@@ -143,7 +143,7 @@ def _clean_text(value, limit=MAX_TEXT):
     return ''.join(out).strip()[:limit]
 
 
-def _redact_error(value):
+def _redact_error(value, *extra_secrets):
     if isinstance(value, dict):
         try:
             value = json.dumps(w.redact(value), sort_keys=True, ensure_ascii=True)
@@ -153,6 +153,16 @@ def _redact_error(value):
         text = w.redact(str(value or ''))
     except Exception:
         text = ''
+    for secret in extra_secrets:
+        if not isinstance(secret, str) or len(secret) < MIN_SECRET_LENGTH:
+            continue
+        variants = {secret, secret.strip()}
+        try:
+            variants.add(json.dumps(secret)[1:-1])
+        except Exception:
+            pass
+        for candidate in sorted((item for item in variants if item), key=len, reverse=True):
+            text = text.replace(candidate, '[REDACTED]')
     return _clean_text(text, MAX_ERROR_CHARS)
 
 
@@ -163,22 +173,56 @@ def _validate_bot_policy(bot, tier):
     return name, home
 
 
+SOURCE_POLICY_KEYS = ('allowed_event_sources', 'event_sources', 'allowed_sources')
+
+
+def _validate_source_list(values):
+    if (not isinstance(values, list) or len(values) > 16
+            or not all(isinstance(item, str) and item.strip().lower() in SOURCES
+                       for item in values)):
+        raise b.BridgeError('Invalid policy file; access denied')
+    return {item.strip().lower() for item in values}
+
+
+def _resolve_source_policy_value(bot, value):
+    if isinstance(value, dict):
+        for map_bot, mapped in value.items():
+            if (not isinstance(map_bot, str)
+                    or (map_bot != '*' and not b.PROFILE_ID.fullmatch(map_bot))):
+                raise b.BridgeError('Invalid policy file; access denied')
+            _validate_source_list(mapped)
+        if bot in value:
+            value = value[bot]
+        elif '*' in value:
+            value = value['*']
+        else:
+            raise b.BridgeError('Invalid policy file; access denied')
+    return _validate_source_list(value)
+
+
 def _enforce_source_policy(bot, source):
     policy = w.policy()
     if policy is None:
         return
-    allowed = None
-    for key in ('allowed_event_sources', 'event_sources', 'allowed_sources'):
-        if key not in policy:
-            continue
-        values = w.scope(policy, key, bot, None)
-        if (not isinstance(values, list) or len(values) > 16
-                or not all(isinstance(item, str) and item.strip().lower() in SOURCES
-                           for item in values)):
-            raise b.BridgeError('Invalid policy file; access denied')
-        cleaned = {item.strip().lower() for item in values}
-        allowed = cleaned if allowed is None else (allowed | cleaned)
-    if allowed is not None and source not in allowed:
+    bots = policy.get('bots', {})
+    if not isinstance(bots, dict):
+        raise b.BridgeError('Invalid policy file; access denied')
+    entry = bots.get(bot, {})
+    if not isinstance(entry, dict):
+        raise b.BridgeError('Invalid policy file; access denied')
+    restrictions = []
+    for key in SOURCE_POLICY_KEYS:
+        if key in policy:
+            restrictions.append(
+                _resolve_source_policy_value(bot, policy[key]))
+        if key in entry:
+            restrictions.append(_validate_source_list(entry[key]))
+    if not restrictions:
+        return
+    allowed = set(restrictions[0])
+    for restriction in restrictions[1:]:
+        allowed &= restriction
+    if source not in allowed:
         raise b.BridgeError('Policy denies this event source')
 
 
@@ -794,6 +838,26 @@ def _event_result(bot, job_id, source, *, signature_valid=False, accepted=False,
     return result
 
 
+def _ascii_lower(value):
+    if not isinstance(value, str) or not value.isascii():
+        return None
+    return value.lower()
+
+
+def _idempotency_key_hash(bot, job_id, source, canonical_bytes, delivery_id):
+    if delivery_id:
+        material = ['delivery_id', bot, job_id, source, delivery_id]
+    else:
+        material = [
+            'payload', bot, job_id, source,
+            hashlib.sha256(canonical_bytes).hexdigest(),
+        ]
+    encoded = json.dumps(
+        material, separators=(',', ':'), ensure_ascii=True,
+    ).encode('utf-8')
+    return hashlib.sha256(encoded).hexdigest()
+
+
 def _evaluate_event(bot, home, job_id, source, payload, canonical_bytes, signature,
                     event_type, delivery_id):
     try:
@@ -823,28 +887,30 @@ def _evaluate_event(bot, home, job_id, source, payload, canonical_bytes, signatu
     safe_repository = _clean_text(repository, MAX_TEXT)
     safe_event = _clean_text(event_name, MAX_EVENT_TYPE_CHARS)
     allowed_repos = {item.casefold() for item in trigger['allowed_repositories']}
-    if repository.casefold() not in allowed_repos or not repository:
+    repo_key = _ascii_lower(repository)
+    if (repo_key is None or not REPO_RE.fullmatch(repository)
+            or repo_key not in allowed_repos):
         result = _event_result(
             bot, job_id, source, signature_valid=True, accepted=True, matched=False,
             enabled=trigger['enabled'], repository=safe_repository,
             event_type=safe_event, reason='repository_not_allowed', status='filtered_out')
         return result, dict(trigger=trigger)
     allowed_actions = {item.casefold() for item in trigger['allowed_actions']}
-    if event_name.casefold() not in allowed_actions or not event_name:
+    action_key = _ascii_lower(event_name)
+    if (action_key is None or len(event_name) > 64
+            or not ACTION_RE.fullmatch(action_key)
+            or action_key not in allowed_actions):
         result = _event_result(
             bot, job_id, source, signature_valid=True, accepted=True, matched=False,
             enabled=trigger['enabled'], repository=safe_repository,
             event_type=safe_event, reason='action_not_allowed', status='filtered_out')
         return result, dict(trigger=trigger)
-    if delivery_id:
-        raw_key = delivery_id
-    else:
-        raw_key = hashlib.sha256(canonical_bytes).hexdigest()
-    key_hash = hashlib.sha256(raw_key.encode('utf-8')).hexdigest()
+    key_hash = _idempotency_key_hash(
+        bot, job_id, source, canonical_bytes, delivery_id)
     fingerprint = key_hash[:16]
     duplicate = _read_duplicate(bot, job_id, source, key_hash)
     context = dict(trigger=trigger, key_hash=key_hash, repository=safe_repository,
-                   event_type=safe_event, fingerprint=fingerprint)
+                   event_type=safe_event, fingerprint=fingerprint, secret=secret)
     if duplicate:
         result = _event_result(
             bot, job_id, source, signature_valid=True, accepted=True, matched=True,
@@ -1129,6 +1195,32 @@ async def ingest_event_trigger(bot: str, job_id: str, source: str, payload: dict
         with _write_db() as db:
             db.execute('BEGIN IMMEDIATE')
             try:
+                row = db.execute(
+                    'SELECT * FROM triggers WHERE bot=? AND job_id=? LIMIT 1',
+                    (name, job_id)).fetchone()
+                current = _trigger_from_row(row)
+                if current is None or current['revision'] != trigger['revision']:
+                    db.rollback()
+                    result.update(
+                        signature_valid=False,
+                        accepted=False,
+                        matched=False,
+                        duplicate=False,
+                        would_dispatch=False,
+                        enabled=bool(current['enabled']) if current else False,
+                        dispatched=False,
+                        applied=False,
+                        status='rejected',
+                        reason=('event_trigger_not_found' if current is None
+                                else 'trigger_changed'),
+                        code=('event_trigger_not_found' if current is None
+                              else 'trigger_changed'),
+                        error=('Event trigger not found' if current is None
+                               else 'Event trigger changed before ingestion; refresh the configuration and retry'),
+                        read_only=False,
+                        observed_at=w.now(),
+                    )
+                    return result
                 existing = db.execute(
                     'SELECT 1 FROM event_deliveries WHERE bot=? AND job_id=? '
                     'AND source=? AND idempotency_key_hash=? LIMIT 1',
@@ -1189,7 +1281,8 @@ async def ingest_event_trigger(bot: str, job_id: str, source: str, payload: dict
         if dispatch_result.get('error') or dispatch_result.get('code'):
             error_text = _redact_error(
                 dispatch_result.get('error') or dispatch_result.get('code')
-                or 'Job dispatch failed')
+                or 'Job dispatch failed',
+                context.get('secret'), signature)
             code_text = _clean_text(dispatch_result.get('code'), 64)
             reason = code_text or 'dispatch_failed'
         else:
@@ -1197,7 +1290,8 @@ async def ingest_event_trigger(bot: str, job_id: str, source: str, payload: dict
             dispatched = True
             reason = 'dispatched'
     except Exception as exc:
-        error_text = _redact_error(exc) or 'Job dispatch failed'
+        error_text = _redact_error(
+            exc, context.get('secret'), signature) or 'Job dispatch failed'
         reason = 'dispatch_failed'
 
     dispatched_at = w.now() if dispatched else ''
