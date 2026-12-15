@@ -367,9 +367,29 @@ class ContextAuditTests(unittest.TestCase):
         row = reasons({'model': model, 'agent': {'disabled_toolsets': ['skills']}})
         self.assertEqual(row['selection_reasons'], ['skills_toolset_disabled'])
 
+        row = reasons({'model': model,
+                       'platform_toolsets': {'api_server': ['memory']}})
+        self.assertEqual(row['selection_reasons'], ['skills_toolset_disabled'])
+
+        row = reasons({'model': model,
+                       'platform_toolsets': {'api_server': ['skills']}})
+        self.assertTrue(row['indexed'])
+
+    def test_toolset_disabled_guidance_is_not_analyzed(self):
+        line = 'Always run the tests before commit.'
+        self.skill('alpha/one', 'name: One', line + '\n')
+        self.skill('beta/two', 'name: Two', line + '\n')
+        self.config(enabled_toolsets=['memory'])
+        result = self.audit()
+        for row in result['skills']:
+            self.assertEqual(row['selection_reasons'], ['skills_toolset_disabled'])
+        self.assertEqual(result['duplicates'], [])
+        self.assertEqual(result['conflicts'], [])
+        self.assertEqual(result['trimming_suggestions'], [])
+
     def test_auto_load_and_always_load_metadata(self):
         self.skill('auto-one', 'name: AutoOne\ndescription: autoload me', '\n')
-        self.skill('always-two', 'name: AlwaysTwo\nalways_load: true', '\n')
+        self.skill('always-two', 'name: AlwaysTwo\nalways_load: true  # inline note', '\n')
         self.skill('plain', 'name: Plain', '\n')
         self.config(skills={'auto_load': ['auto-one']})
         result = self.audit(task='autoone')
@@ -476,6 +496,12 @@ class ContextAuditTests(unittest.TestCase):
         self.assertEqual(row['required_guidance_count'], 1)
         self.assertTrue(row['available'])
 
+        many = 'name: Many\n' + '\n'.join(f'k{index}: value' for index in range(6))
+        self.skill('many', many, '\n')
+        with mock.patch.object(context_audit, 'MAX_FRONTMATTER_FIELDS', 2):
+            result = self.audit()
+        self.assertLessEqual(len(self.skill_row(result, 'many')['frontmatter_keys']), 2)
+
     def test_skill_symlink_and_hardlink_paths_fail_closed(self):
         outside = self.root / 'outside-skills'
         outside.mkdir()
@@ -533,6 +559,12 @@ class ContextAuditTests(unittest.TestCase):
             self.assertEqual(group['recommended_action'], action)
             self.assertTrue(group['required_preserved'])
 
+        normalized = context_audit._normalize_guidance(optional)
+        self.assertEqual(optional_group['line_hash'],
+                         context_audit._opaque_short(normalized))
+        self.assertNotEqual(optional_group['line_hash'],
+                            hashlib.sha256(normalized.encode()).hexdigest()[:16])
+
         retained = result['retained_required']
         self.assertEqual(len(retained), 1)
         entry = retained[0]
@@ -588,6 +620,10 @@ class ContextAuditTests(unittest.TestCase):
         self.assertTrue(group['review_only'])
         self.assertFalse(group['applied'])
         self.assertRegex(group['id'], r'^conflict-[0-9a-f]{12}$')
+        normalized = context_audit._normalize_guidance('Always run the tests before commit.')
+        core = context_audit._polarity_and_core(normalized)[1]
+        self.assertNotEqual(group['id'],
+                            'conflict-' + hashlib.sha256(core.encode()).hexdigest()[:12])
 
         retained = [entry for entry in result['retained_required']
                     if entry['kind'] == 'conflict_guidance']
@@ -615,6 +651,18 @@ class ContextAuditTests(unittest.TestCase):
         self.assertEqual(suggestion['estimated_saved_bytes'],
                          len(optional.encode('utf-8')) * 4)
         self.assertEqual(suggestion['estimated_saved_tokens'], len(optional))
+
+    def test_instruction_line_limits_are_applied(self):
+        lines = ['Greet reviewer one with a friendly hello.',
+                 'Greet reviewer two with a friendly hello.']
+        self.write('SOUL.md', '\n'.join(lines) + '\n')
+        self.skill('flat', 'name: Flat', '\n'.join(lines) + '\n')
+        with mock.patch.object(context_audit, 'MAX_LINES_PER_SOURCE', 1):
+            result = self.audit()
+        self.assertEqual(len(result['duplicates']), 1)
+        with mock.patch.object(context_audit, 'MAX_LINES_TOTAL', 1):
+            result = self.audit()
+        self.assertEqual(result['duplicates'], [])
 
     def test_duplicate_analysis_is_deterministic_and_bounded(self):
         lines = [f'Greet reviewer number {index:02d} with a friendly hello today.'
@@ -805,6 +853,62 @@ class ContextAuditTests(unittest.TestCase):
         (self.home / 'config.yaml').symlink_to(outside)
         with self.assertRaises(b.BridgeError):
             self.audit()
+
+    def test_config_is_bounded_and_errors_are_opaque(self):
+        secret = 'CONFIGYAMLSECRET-0123456789'
+        self.write('config.yaml', 'x' * 17)
+        with mock.patch.object(context_audit, 'MAX_CONFIG_FILE_BYTES', 16):
+            with self.assertRaises(b.BridgeError) as caught:
+                self.audit()
+        self.assertNotIn(secret, str(caught.exception))
+
+        self.write('config.yaml', 'model:\n  provider: old\n')
+        with mock.patch.object(
+                b, '_run_hermes',
+                side_effect=b.BridgeError('Hermes profile operation failed: ' + secret)):
+            with self.assertRaises(b.BridgeError) as caught:
+                self.audit()
+        self.assertNotIn(secret, str(caught.exception))
+
+        (self.home / 'config.yaml').unlink()
+        result = self.audit()
+        sources = {row['name']: row for row in result['sources']}
+        self.assertFalse(sources['config.yaml']['present'])
+
+    def test_world_writable_profile_files_and_directories_are_refused(self):
+        self.write('SOUL.md', 'Helpful identity text.\n')
+        os.chmod(self.home / 'SOUL.md', 0o666)
+        with self.assertRaises(b.BridgeError):
+            self.audit()
+
+        os.chmod(self.home / 'SOUL.md', 0o644)
+        self.skill('flat', 'name: Flat', '\n')
+        os.chmod(self.home / 'skills', 0o777)
+        with self.assertRaises(b.BridgeError):
+            self.audit()
+
+    def test_skill_auxiliary_and_task_inputs_are_bounded(self):
+        self.skill('one', 'name: One', '\n')
+        self.skill('two', 'name: Two', '\n')
+        with mock.patch.object(context_audit, 'MAX_SKILLS_WALK', 1):
+            with self.assertRaises(b.BridgeError):
+                self.audit()
+        with mock.patch.object(context_audit, 'MAX_SKILLS_TOTAL_BYTES', 1):
+            with self.assertRaises(b.BridgeError):
+                self.audit()
+
+        self.write('hooks/one.md', 'one\n')
+        self.write('hooks/two.md', 'two\n')
+        with mock.patch.object(context_audit, 'MAX_AUX_ENTRIES', 1):
+            with self.assertRaises(b.BridgeError):
+                self.audit()
+
+        for task in ('\ud800', '\udc80', 'ok\ud800ok'):
+            with self.subTest(task=task):
+                result = self.audit(task=task)
+                self.assertEqual(result['task']['chars'], len(task))
+                self.assertRegex(result['task']['digest'], r'^[0-9a-f]{64}$')
+                self.assertNotIn(task, self.blob(result))
 
     # --------------------------------------------------- 5. MCP catalog contract
 

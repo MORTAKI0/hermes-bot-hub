@@ -5,10 +5,13 @@ tool only reads owned, non-symlinked regular profile files with bounded sizes
 and never changes skills, profiles, or audit state.
 """
 import hashlib
+import hmac
+import json
 import math
 import os
 import re
 import stat
+from contextlib import contextmanager
 
 import wave1 as w
 import wave6
@@ -16,16 +19,29 @@ import wave6
 b = None
 
 MAX_TASK_CHARS = 2000
+MAX_CONFIG_FILE_BYTES = 1024 * 1024
 MAX_CONTEXT_FILE_BYTES = 2 * 1024 * 1024
 MAX_SKILL_FILE_BYTES = 2 * 1024 * 1024
 MAX_AUX_FILE_BYTES = 2 * 1024 * 1024
 MAX_AUX_FILES = 200
+MAX_AUX_ENTRIES = 1000
+MAX_SKILLS_WALK = 2000
+MAX_SKILLS_TOTAL_BYTES = 16 * 1024 * 1024
 MAX_ITEMS = 20
 MAX_LINES_PER_SOURCE = 2000
 MAX_LINES_TOTAL = 20000
+MAX_DESCRIPTION_CHARS = 65536
+MAX_LIST_ITEMS = 100
+MAX_LIST_ITEM_CHARS = 200
+MAX_SEARCH_CHARS = 65536
+MAX_FRONTMATTER_FIELDS = 256
+MAX_FRONTMATTER_VALUES = 1000
 DEFAULT_INDEX_DESC_LIMIT = 200
 MIN_INDEX_DESC_LIMIT = 60
 MAX_INDEX_DESC_LIMIT = 1024
+# Private instruction lines are hashed with a per-process secret so the
+# published identifiers cannot be used as an offline dictionary of the text.
+_HASH_KEY = os.urandom(32)
 VERSION_RE = re.compile(r'[A-Za-z0-9][A-Za-z0-9._+-]{0,31}\Z')
 FRONTMATTER_KEY_RE = re.compile(r'[A-Za-z0-9][A-Za-z0-9_-]{0,63}\Z')
 SENSITIVE_KEY_RE = re.compile(
@@ -72,12 +88,30 @@ NOTE = (
 )
 
 
+def _utf8_bytes(value):
+    """Encode text deterministically, tolerating lone surrogates."""
+    try:
+        return value.encode('utf-8', 'surrogateescape')
+    except UnicodeEncodeError:
+        chunks = []
+        for char in value:
+            try:
+                chunks.append(char.encode('utf-8', 'surrogateescape'))
+            except UnicodeEncodeError:
+                chunks.append(char.encode('utf-8', 'surrogatepass'))
+        return b''.join(chunks)
+
+
 def _sha256_text(value):
-    return hashlib.sha256(value.encode('utf-8', 'surrogateescape')).hexdigest()
+    return hashlib.sha256(_utf8_bytes(value)).hexdigest()
 
 
-def _sha256_short(value):
-    return _sha256_text(value)[:16]
+def _opaque_digest(value):
+    return hmac.new(_HASH_KEY, _utf8_bytes(value), hashlib.sha256).hexdigest()
+
+
+def _opaque_short(value):
+    return _opaque_digest(value)[:16]
 
 
 def _tokens_for_chars(chars):
@@ -108,6 +142,17 @@ def _row_provenance():
     }
 
 
+@contextmanager
+def _trusted_directory(root, *parts):
+    """Open a pinned directory and reject one another user can modify."""
+    with wave6.directory(root, *parts) as parent:
+        if parent is not None:
+            info = os.fstat(int(parent.name))
+            if stat.S_IMODE(info.st_mode) & 0o002:
+                raise b.BridgeError('Refusing untrusted profile directory')
+        yield parent
+
+
 def _read_trusted_text(parent, filename, max_bytes):
     """Read one owned, single-link regular file below a pinned directory."""
     if parent is None:
@@ -122,7 +167,7 @@ def _read_trusted_text(parent, filename, max_bytes):
     try:
         info = os.fstat(fd)
         if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
-                or info.st_nlink != 1):
+                or info.st_nlink != 1 or stat.S_IMODE(info.st_mode) & 0o002):
             raise b.BridgeError('Refusing untrusted profile file')
         if info.st_size > max_bytes:
             raise b.BridgeError('Profile file is too large')
@@ -139,6 +184,23 @@ def _read_trusted_text(parent, filename, max_bytes):
     finally:
         os.close(fd)
     return b''.join(chunks).decode('utf-8', 'surrogateescape')
+
+
+def _parse_profile_config(content):
+    """Parse profile config, preferring the in-process JSON subset."""
+    text = content or '{}'
+    try:
+        try:
+            config = json.loads(text)
+        except ValueError:
+            config = w.parse_config(text)
+    except Exception:
+        # Parser errors can quote the private config; keep them opaque.
+        raise b.BridgeError('Cannot read profile config') from None
+    config = config or {}
+    if not isinstance(config, dict):
+        raise b.BridgeError('Invalid profile config')
+    return config
 
 
 def _config_strings(value, depth=0):
@@ -198,6 +260,19 @@ def _extract_terms(text):
     return terms
 
 
+def _strip_yaml_comment(value):
+    quote = None
+    for index, char in enumerate(value):
+        if quote:
+            if char == quote:
+                quote = None
+        elif char in ('"', "'"):
+            quote = char
+        elif char == '#' and (index == 0 or value[index - 1].isspace()):
+            return value[:index].rstrip()
+    return value
+
+
 def _parse_frontmatter(content):
     """Return (fields, body) for simple safe YAML-like frontmatter."""
     lines = content.splitlines()
@@ -216,15 +291,20 @@ def _parse_frontmatter(content):
                     match = FRONTMATTER_KEY_RE.fullmatch(raw.split(':', 1)[0].strip())
                 if match and ':' in raw:
                     key = raw.split(':', 1)[0].strip().lower()
+                    if key not in fields:
+                        if len(fields) >= MAX_FRONTMATTER_FIELDS:
+                            current = None
+                            continue
+                        fields[key] = []
                     current = key
-                    fields.setdefault(key, [])
-                    value = raw.split(':', 1)[1].strip()
-                    if value and not re.fullmatch(r'[|>][+-]?', value):
+                    value = _strip_yaml_comment(raw.split(':', 1)[1].strip())
+                    if (value and not re.fullmatch(r'[|>][+-]?', value)
+                            and len(fields[current]) < MAX_FRONTMATTER_VALUES):
                         fields[current].append(value)
                 elif current is not None and (
                         raw.startswith((' ', '\t')) or raw.lstrip().startswith('- ')):
-                    stripped = raw.strip()
-                    if stripped:
+                    stripped = _strip_yaml_comment(raw.strip())
+                    if stripped and len(fields[current]) < MAX_FRONTMATTER_VALUES:
                         fields[current].append(stripped)
                 elif raw.strip():
                     current = None
@@ -240,23 +320,23 @@ def _clean_scalar(parts):
 
 def _split_inline_list(value):
     parts = []
-    current = ''
+    current = []
     quote = None
     for ch in value:
         if quote:
-            current += ch
+            current.append(ch)
             if ch == quote:
                 quote = None
         elif ch in ('"', "'"):
             quote = ch
-            current += ch
+            current.append(ch)
         elif ch == ',':
-            parts.append(current)
-            current = ''
+            parts.append(''.join(current))
+            current = []
         else:
-            current += ch
+            current.append(ch)
     if current or value.endswith(','):
-        parts.append(current)
+        parts.append(''.join(current))
     return parts
 
 
@@ -275,11 +355,13 @@ def _parse_list_field(parts):
         else:
             pieces = _split_inline_list(item)
         for piece in pieces:
-            value = piece.strip()
+            value = piece.strip()[:MAX_LIST_ITEM_CHARS]
             if len(value) >= 2 and value[0] in ('"', "'") and value[-1] == value[0]:
                 value = value[1:-1].strip()
             if value:
                 values.append(value)
+            if len(values) >= MAX_LIST_ITEMS:
+                return values
     return values
 
 
@@ -293,7 +375,7 @@ def _parse_skill_metadata(content):
              for line in body.splitlines() if re.match(r'^#{1,6}\s+', line)),
             '')
         display_name = _bounded_label(heading, 120)
-    description = _clean_scalar(fields.get('description', []))[:65536]
+    description = _clean_scalar(fields.get('description', []))[:MAX_DESCRIPTION_CHARS]
     keywords = _parse_list_field(fields.get('keywords', []))
     tags = _parse_list_field(fields.get('tags', []))
     raw_version = _clean_scalar(fields.get('version', []))
@@ -344,9 +426,11 @@ def _polarity_and_core(normalized):
     return 'neutral', normalized
 
 
-def _instruction_lines(text, limit=MAX_LINES_PER_SOURCE):
+def _instruction_lines(text, limit=None):
     """Extract ordered guidance lines without retaining raw text in output."""
     lines = []
+    if limit is None:
+        limit = MAX_LINES_PER_SOURCE
     if not isinstance(text, str):
         return lines
     # Skip YAML frontmatter when present.
@@ -372,11 +456,11 @@ def _instruction_lines(text, limit=MAX_LINES_PER_SOURCE):
         polarity, core = _polarity_and_core(normalized)
         required = bool(REQUIRED_GUIDANCE_RE.search(normalized))
         lines.append({
-            'line_hash': _sha256_short(normalized),
+            'line_hash': _opaque_short(normalized),
             'core': core,
             'polarity': polarity,
             'required': required,
-            'raw_bytes': len(stripped.encode('utf-8', 'surrogateescape')),
+            'raw_bytes': len(_utf8_bytes(stripped)),
             'raw_chars': len(stripped),
         })
         if len(lines) >= limit:
@@ -390,10 +474,13 @@ def _read_auxiliary(root):
     for group in ('hooks', 'plans'):
         present = False
         try:
-            with wave6.directory(int(root.name), group) as parent:
+            with _trusted_directory(int(root.name), group) as parent:
                 if parent is not None:
                     present = True
                     names = sorted(os.listdir(parent))
+                    if len(names) > MAX_AUX_ENTRIES:
+                        raise b.BridgeError(
+                            'Too many auxiliary context files to inspect safely')
                     for filename in names:
                         if len(rows) >= MAX_AUX_FILES:
                             break
@@ -412,7 +499,7 @@ def _read_auxiliary(root):
                         content = _read_trusted_text(parent, filename, MAX_AUX_FILE_BYTES)
                         if content is None:
                             continue
-                        size_bytes = len(content.encode('utf-8', 'surrogateescape'))
+                        size_bytes = len(_utf8_bytes(content))
                         tokens = _token_estimate(content)
                         rows.append({
                             'id': f'{group}/' + _bounded_label(filename, 120),
@@ -449,7 +536,7 @@ def _context_source_row(source_id, name, kind, content, loaded, reason):
             'digest': None,
             'provenance': _row_provenance(),
         }
-    size_bytes = len(content.encode('utf-8', 'surrogateescape'))
+    size_bytes = len(_utf8_bytes(content))
     return {
         'id': source_id,
         'name': name,
@@ -467,11 +554,14 @@ def _context_source_row(source_id, name, kind, content, loaded, reason):
 def _discover_skills(home):
     """Safely collect one- and two-level skill documents in sorted order."""
     rows = []
-    with wave6.directory(home, 'skills') as root:
+    seen = 0
+    used_bytes = 0
+    with _trusted_directory(home, 'skills') as root:
         if root is None:
             return rows, False
 
         def visit(parent, prefix=''):
+            nonlocal seen, used_bytes
             try:
                 names = sorted(os.listdir(parent))
             except OSError:
@@ -480,6 +570,9 @@ def _discover_skills(home):
                 skill = prefix + entry
                 if not wave6.SKILL_PATH_RE.fullmatch(skill):
                     continue
+                seen += 1
+                if seen > MAX_SKILLS_WALK:
+                    raise b.BridgeError('Too many profile skills to inspect safely')
                 try:
                     info = (parent / entry).lstat()
                 except FileNotFoundError:
@@ -490,9 +583,16 @@ def _discover_skills(home):
                     raise b.BridgeError('Refusing untrusted skill path')
                 if not stat.S_ISDIR(info.st_mode):
                     continue
-                with wave6.directory(int(parent.name), entry) as skill_parent:
-                    content = _read_trusted_text(skill_parent, 'SKILL.md', MAX_SKILL_FILE_BYTES)
+                with _trusted_directory(int(parent.name), entry) as skill_parent:
+                    remaining = MAX_SKILLS_TOTAL_BYTES - used_bytes
+                    if remaining <= 0:
+                        raise b.BridgeError(
+                            'Profile skills are too large to inspect safely')
+                    content = _read_trusted_text(
+                        skill_parent, 'SKILL.md', min(MAX_SKILL_FILE_BYTES, remaining))
                     if content is not None:
+                        size_bytes = len(_utf8_bytes(content))
+                        used_bytes += size_bytes
                         rows.append((skill, content))
                     if skill_parent is not None and not prefix:
                         visit(skill_parent, skill + '/')
@@ -541,12 +641,16 @@ def _build_skills(discovered, config, task_terms, task_provided, max_skills):
     desc_limit = _index_description_limit(skills_cfg)
     enabled_toolsets = wave6.toolset_names(config.get('enabled_toolsets'))
     disabled_toolsets = wave6.disabled_toolsets_summary(config)
+    api_toolsets = wave6.platform_toolsets_summary(config).get('api_server')
     toolset_available = not (
         (bool(enabled_toolsets) and 'skills' not in enabled_toolsets)
         or 'skills' in disabled_toolsets
+        or (isinstance(api_toolsets, list) and 'skills' not in api_toolsets)
     )
     records = []
+    remaining_lines = MAX_LINES_TOTAL
     for skill_path, content in discovered:
+        selected = len(records) < max_skills
         meta = _parse_skill_metadata(content)
         name = meta['name'] or _bounded_label(skill_path.split('/')[-1], 120)
         path = f'skills/{skill_path}/SKILL.md'
@@ -558,24 +662,32 @@ def _build_skills(discovered, config, task_terms, task_provided, max_skills):
         disabled = _matches_config(disabled_values, candidates)
         auto_configured = _matches_config(auto_load_values, candidates)
         always_load = bool(meta['always_load'])
-        size_bytes = len(content.encode('utf-8', 'surrogateescape'))
+        size_bytes = len(_utf8_bytes(content))
         revision = wave6.skill_revision(content)
         desc_truncated = meta['description'][:desc_limit]
         index_chars = len(name) + len(desc_truncated)
         index_bytes = (
-            len(name.encode('utf-8', 'surrogateescape'))
-            + len(desc_truncated.encode('utf-8', 'surrogateescape'))
+            len(_utf8_bytes(name))
+            + len(_utf8_bytes(desc_truncated))
         )
-        lines = _instruction_lines(meta['body'])
-        required_count = sum(1 for line in lines if line['required'])
-        searchable = ' '.join(filter(None, [
-            meta['raw_name'] or name,
-            meta['description'],
-            ' '.join(meta['keywords']),
-            ' '.join(meta['tags']),
-        ]))
+        # Only returned skills need guidance analysis; bound retained lines
+        # across the whole report to keep large profiles predictable.
+        lines = []
+        required_count = 0
+        if selected:
+            parsed_lines = _instruction_lines(meta['body'])
+            required_count = sum(1 for line in parsed_lines if line['required'])
+            if remaining_lines > 0:
+                lines = parsed_lines[:remaining_lines]
+                remaining_lines -= len(lines)
         score = 0
-        if task_provided:
+        if selected and task_provided:
+            searchable = ' '.join(filter(None, [
+                meta['raw_name'] or name,
+                meta['description'],
+                ' '.join(meta['keywords']),
+                ' '.join(meta['tags']),
+            ]))[:MAX_SEARCH_CHARS]
             score = len(task_terms & _extract_terms(searchable))
         record = {
             'skill': skill_path,
@@ -683,21 +795,22 @@ def _analyze_evidence(evidence_sources):
             optional_internal.append((group, info))
 
     conflicts = []
-    conflict_internal = []
     for core in sorted(core_groups):
         entries = core_groups[core]
         positives = [item for item in entries if item['polarity'] == 'positive']
         negatives = [item for item in entries if item['polarity'] == 'negative']
         if not positives or not negatives:
             continue
-        if not any(p['source'] != n['source'] for p in positives for n in negatives):
+        positive_sources = {item['source'] for item in positives}
+        negative_sources = {item['source'] for item in negatives}
+        # A conflict requires opposite polarity in different sources. Checking
+        # source sets keeps detection linear even for many repeated lines.
+        if len(positive_sources | negative_sources) < 2:
             continue
-        sources = sorted({item['source'] for item in entries})
-        if len(sources) < 2:
-            continue
+        sources = sorted(positive_sources | negative_sources)
         line_hashes = sorted({item['line_hash'] for item in entries})
         required = any(item['required'] for item in entries)
-        core_hash = _sha256_short(core)
+        core_hash = _opaque_short(core)
         group = {
             'id': 'conflict-' + core_hash[:12],
             'kind': 'conflict_guidance',
@@ -711,7 +824,6 @@ def _analyze_evidence(evidence_sources):
             'applied': False,
         }
         conflicts.append(group)
-        conflict_internal.append(group)
 
     duplicates = duplicates[:MAX_ITEMS]
     conflicts = conflicts[:MAX_ITEMS]
@@ -767,7 +879,7 @@ def _analyze_evidence(evidence_sources):
     for key in sorted(buckets):
         bucket = buckets[key]
         hashes = sorted(bucket['line_hashes'])
-        digest = _sha256_short('\n'.join(list(key) + hashes))
+        digest = _opaque_short('\n'.join(list(key) + hashes))
         trimming_suggestions.append({
             'id': 'trim-' + digest[:12],
             'action': 'deduplicate_optional_guidance',
@@ -813,11 +925,13 @@ def audit_bot_context(bot: str, task: str = '', max_skills: int = 100) -> dict:
         'terms_count': len(task_terms),
     }
 
-    config = wave6.load_config(home)
-    with wave6.directory(home) as root:
+    with _trusted_directory(home) as root:
+        config_content = _read_trusted_text(root, 'config.yaml', MAX_CONFIG_FILE_BYTES)
+        config = _parse_profile_config(config_content)
         soul_content = _read_trusted_text(root, 'SOUL.md', MAX_CONTEXT_FILE_BYTES)
         agents_content = _read_trusted_text(root, 'AGENTS.md', MAX_CONTEXT_FILE_BYTES)
         aux_rows, aux_present = _read_auxiliary(root)
+        discovered, skills_dir_present = _discover_skills(int(root.name))
 
     context_sources = [
         _context_source_row('SOUL.md', 'SOUL.md', 'identity', soul_content,
@@ -833,11 +947,11 @@ def audit_bot_context(bot: str, task: str = '', max_skills: int = 100) -> dict:
     if agents_content is not None:
         evidence_sources.append(('AGENTS.md', _instruction_lines(agents_content)))
 
-    discovered, skills_dir_present = _discover_skills(home)
     all_records, selected_records = _build_skills(
         discovered, config, task_terms, task_provided, max_skills)
     for record in selected_records:
-        if record['available'] and not record['disabled']:
+        if (record['available'] and not record['disabled']
+                and (record['indexed'] or record['content_loaded'])):
             evidence_sources.append((record['path'], record['lines']))
 
     # Bound total evidence lines deterministically.
@@ -924,7 +1038,8 @@ def audit_bot_context(bot: str, task: str = '', max_skills: int = 100) -> dict:
     sources = [
         {'name': 'SOUL.md', 'kind': 'identity', 'present': soul_content is not None},
         {'name': 'AGENTS.md', 'kind': 'context', 'present': agents_content is not None},
-        {'name': 'config.yaml', 'kind': 'profile_config', 'present': True},
+        {'name': 'config.yaml', 'kind': 'profile_config',
+         'present': config_content is not None},
         {'name': 'skills', 'kind': 'profile_skills', 'present': skills_dir_present},
         {'name': 'hooks', 'kind': 'auxiliary', 'present': aux_present.get('hooks', False)},
         {'name': 'plans', 'kind': 'auxiliary', 'present': aux_present.get('plans', False)},
@@ -938,7 +1053,7 @@ def audit_bot_context(bot: str, task: str = '', max_skills: int = 100) -> dict:
         'estimated_tokens': 'estimated:ceil(chars/4)',
         'index_size': 'estimated:name+truncated_description',
         'skill_revision': 'sha256(SKILL.md content)',
-        'line_hash': 'sha256(normalized_guidance)[:16]',
+        'line_hash': 'keyed-hmac-sha256(normalized_guidance)[:16]',
         'policy': 'read tier via bridge governance',
         'review_only': True,
         'applied': False,
