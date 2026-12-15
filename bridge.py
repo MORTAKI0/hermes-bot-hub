@@ -64,6 +64,8 @@ import delivery_canary
 delivery_canary.b = sys.modules[__name__]
 import external_heartbeat
 external_heartbeat.b = sys.modules[__name__]
+import mcp_connectors
+mcp_connectors.b = sys.modules[__name__]
 wave4.b = sys.modules[__name__]
 wave3.b = sys.modules[__name__]
 wave2.b = sys.modules[__name__]
@@ -1829,6 +1831,12 @@ globals()['ingest_gateway_heartbeat_observation'] = mcp.tool()(
     _govern('operate')(getattr(external_heartbeat, 'ingest_gateway_heartbeat_observation')))
 globals()['get_external_heartbeat_status'] = mcp.tool()(
     _govern('read')(getattr(external_heartbeat, 'get_external_heartbeat_status')))
+for _tool_name, _tier in (
+    ('list_mcp_connectors', 'read'),
+    ('configure_mcp_connector', 'operate'),
+    ('discover_mcp_connector', 'operate'),
+):
+    globals()[_tool_name] = mcp.tool()(_govern(_tier)(getattr(mcp_connectors, _tool_name)))
 
 if __name__ == "__main__":
     if len(sys.argv) == 2 and sys.argv[1] == "--check":
