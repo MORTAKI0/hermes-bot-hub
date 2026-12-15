@@ -1777,6 +1777,48 @@ class ReplayLabTests(unittest.TestCase):
             forbidden=(secret,),
         )
 
+    def test_default_runner_rejects_hardlinked_oversized_and_nonregular_profile_env(self):
+        secret = 'sk-synthetic-linked-key-0123456789'
+        self.configure_alpha_model(env={'OPENAI_API_KEY': secret})
+
+        def assert_rejected(label):
+            before = self.tree(self.alpha)
+            with self.subTest(label=label), \
+                    mock.patch.object(rl.httpx, 'Client',
+                                      side_effect=AssertionError('no network')) as client:
+                result = b.run_replay_experiment(
+                    'alpha', self.fixture(), self.variants())
+                client.assert_not_called()
+            for item in result['variants']:
+                self.assertEqual(item['status'], 'error')
+                self.assertEqual(item['code'], 'provider_auth_unavailable')
+            encoded = json.dumps(result, ensure_ascii=True)
+            audit_raw = (b.BASE / 'audit.jsonl').read_text()
+            self.assertNotIn(secret, encoded)
+            self.assertNotIn(secret, audit_raw)
+            self.assertEqual(self.tree(self.alpha), before)
+            self.hermes_mock.assert_not_called()
+
+        env_path = self.alpha / '.env'
+        env_path.unlink()
+        outside = self.root / 'outside-linked-env'
+        outside.write_text('OPENAI_API_KEY=' + secret + '\n')
+        os.link(outside, env_path)
+        assert_rejected('hardlink-env')
+        self.assertEqual(outside.read_text(),
+                         'OPENAI_API_KEY=' + secret + '\n')
+        env_path.unlink()
+
+        with open(env_path, 'wb') as handle:
+            handle.write(('OPENAI_API_KEY=' + secret + '\n').encode())
+            handle.truncate(rl.MAX_PROFILE_ENV_BYTES + 1)
+        assert_rejected('oversized-env')
+        env_path.unlink()
+
+        env_path.mkdir()
+        assert_rejected('directory-env')
+        env_path.rmdir()
+
     def test_runner_timeout_bounded_no_retry_and_sigalarm_cleaned(self):
         calls = []
 

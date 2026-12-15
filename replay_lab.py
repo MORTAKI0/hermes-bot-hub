@@ -73,6 +73,7 @@ MAX_HTTP_RESPONSE_BYTES = 2 * 1024 * 1024
 MAX_MODEL_SYSTEM_CHARS = 60000
 MAX_MODEL_TOTAL_CHARS = 72000
 MAX_PROVIDER_KEY_CHARS = 8192
+MAX_PROFILE_ENV_BYTES = 1024 * 1024
 
 # Providers whose configured endpoint speaks the OpenAI chat-completions profile.
 # Native Anthropic/Gemini protocols are deliberately excluded and fail closed.
@@ -960,6 +961,50 @@ def _request_chat_completion(base_url, api_key, payload, timeout_seconds):
     return _parse_chat_completion_body(bytes(body), latency_ms)
 
 
+def _read_replay_env(home):
+    """Read a profile's .env through a pinned directory without trusting links."""
+    dir_flags = os.O_RDONLY | getattr(os, 'O_DIRECTORY', 0) | getattr(os, 'O_NOFOLLOW', 0)
+    try:
+        dir_fd = os.open(home, dir_flags)
+    except OSError:
+        raise b.BridgeError('Cannot open trusted profile directory') from None
+    try:
+        dir_info = os.fstat(dir_fd)
+        if (not stat.S_ISDIR(dir_info.st_mode)
+                or dir_info.st_uid != os.getuid()):
+            raise b.BridgeError('Untrusted profile directory')
+        file_flags = (os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0)
+                      | getattr(os, 'O_NONBLOCK', 0))
+        try:
+            fd = os.open('.env', file_flags, dir_fd=dir_fd)
+        except FileNotFoundError:
+            return {}
+        except OSError:
+            raise b.BridgeError('Cannot open trusted profile .env') from None
+    finally:
+        os.close(dir_fd)
+    try:
+        info = os.fstat(fd)
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
+                or info.st_nlink != 1):
+            raise b.BridgeError('Expected an owned regular profile .env')
+        if info.st_size > MAX_PROFILE_ENV_BYTES:
+            raise b.BridgeError('Profile .env is too large')
+        chunks = []
+        total = 0
+        while True:
+            data = os.read(fd, 65536)
+            if not data:
+                break
+            total += len(data)
+            if total > MAX_PROFILE_ENV_BYTES:
+                raise b.BridgeError('Profile .env is too large')
+            chunks.append(data)
+    finally:
+        os.close(fd)
+    return b._parse_env_bytes(b''.join(chunks))
+
+
 def _run_openai_compatible_variant(bot, variant, sanitized_fixture, skills_content,
                                    timeout_seconds):
     route = variant.get('route') if isinstance(variant, dict) else None
@@ -987,7 +1032,7 @@ def _run_openai_compatible_variant(bot, variant, sanitized_fixture, skills_conte
     except Exception:
         return _runner_error('route_unavailable', 'Bot profile is unavailable for replay')
     try:
-        env_vars = b._read_env_vars(home)
+        env_vars = _read_replay_env(home)
     except Exception:
         return _runner_error(
             'provider_auth_unavailable',
