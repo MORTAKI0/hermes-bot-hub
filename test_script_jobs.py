@@ -1557,5 +1557,399 @@ class ScriptJobsTests(unittest.TestCase):
         self.assertIn('operate', str(caught.exception))
 
 
+    # ------------------------------------------------------------------
+    # 6. Security regression coverage
+    # ------------------------------------------------------------------
+    def test_collector_rejects_lone_surrogates_and_weird_unicode_everywhere(self):
+        self.policy(allowed_bots=['alpha'], allowed_tiers=['read', 'operate'],
+                    allowed_models=['old/*', 'new/*'])
+        bad_rows = [
+            [{'repo': 'bad\ud800name', 'stars': 1, 'stars_today': 1}],
+            [{'repo': 'bad\u202ename', 'stars': 1, 'stars_today': 1}],
+            [{'repo': 'bad\u200bname', 'stars': 1, 'stars_today': 1}],
+            [{'repo': 'bad\u0085name', 'stars': 1, 'stars_today': 1}],
+            [{'repo': 'bad\u2028name', 'stars': 1, 'stars_today': 1}],
+            [{'repo': 'ok/repo\n', 'stars': 1, 'stars_today': 1}],
+            [{'repo': '\u00a0ok/repo', 'stars': 1, 'stars_today': 1}],
+        ]
+        self.input_path().parent.mkdir(parents=True, exist_ok=True)
+        path = self.input_path('bad.json')
+        for rows in bad_rows:
+            with self.subTest(rows=repr(rows)):
+                raw = json.dumps(rows, ensure_ascii=True).encode('ascii')
+                path.write_bytes(raw)
+                with self.assertRaises(b.BridgeError) as caught:
+                    sj.run_approved_collector('alpha', 'github_trending_rank', 'bad.json')
+                self.assertEqual(str(caught.exception), 'Invalid collector input row')
+                with self.assertRaises(b.BridgeError):
+                    sj.create_collector_job(
+                        'alpha', 'Trending', '0 9 * * *', 'github_trending_rank',
+                        'bad.json')
+
+        # The generated script must also reject escaped lone surrogates and
+        # weird Unicode without echoing the row.
+        rows = [{'repo': 'bad\ud800secret', 'stars': 1, 'stars_today': 1}]
+        path.write_bytes(json.dumps(rows, ensure_ascii=True).encode('ascii'))
+        script_path = self.root / 'script-surrogate.py'
+        script_path.write_text(sj._render_script(
+            'github_trending_rank', 'bad.json', 'd' * 64, 10))
+        env = os.environ.copy()
+        env['HERMES_HOME'] = str(self.home)
+        proc = subprocess.run(
+            [self.script_python(), '-B', str(script_path)],
+            cwd=str(self.root), env=env, capture_output=True, text=True, timeout=20)
+        self.assertEqual(proc.returncode, 1)
+        self.assertEqual(json.loads(proc.stdout)['error'], 'Invalid collector row')
+        self.assertNotIn('secret', proc.stdout)
+        self.assertNotIn('d800', proc.stdout.lower())
+
+        self.write_rows()
+        invalid_fields = [
+            {'name': 'bad\ud800name'},
+            {'name': 'bad\nname'},
+            {'schedule': '0 9 * * *\n'},
+            {'schedule': '0 9 * * *\u202e'},
+            {'timezone': 'UTC\n'},
+            {'deliver': 'local\ud800'},
+            {'deliver': 'local\u200b'},
+            {'provider': 'new', 'model': 'm1\ud800'},
+            {'provider': 'new\u202e', 'model': 'm1'},
+            {'stage': 'two_stage', 'prompt': 'bad\ud800prompt'},
+            {'stage': 'two_stage', 'prompt': 'bad\u0000prompt'},
+            {'stage': 'two_stage', 'prompt': 'bad\u200bprompt'},
+            {'stage': 'two_stage', 'prompt': 'bad\ud800prompt'},
+        ]
+        for overrides in invalid_fields:
+            kwargs = dict(
+                bot='alpha', name='Trending', schedule='0 9 * * *',
+                collector='github_trending_rank', collector_input='trending.json',
+            )
+            kwargs.update(overrides)
+            with self.subTest(overrides=overrides):
+                with self.assertRaises(b.BridgeError):
+                    sj.create_collector_job(**kwargs)
+        with self.assertRaises(b.BridgeError):
+            sj.create_collector_job(
+                'alpha', 'Trending', '0 9 * * *', 'github_trending_rank',
+                'trending.json', stage='script_only', provider='new', model='m1')
+        self.assert_no_side_effects()
+        self.assert_no_api_or_model()
+
+    def test_script_placeholder_names_and_runtime_input_digest(self):
+        self.policy(allowed_bots=['alpha'], allowed_tiers=['read', 'operate'],
+                    allowed_models=['old/*'])
+        name = 'x__LIMIT__INPUT_DIGEST__.json'
+        raw = self.write_rows(name=name)
+        digest = hashlib.sha256(raw).hexdigest()
+        result = sj.create_collector_job(
+            'alpha', 'Trending', '0 9 * * *', 'github_trending_rank', name,
+            limit=7, dry_run=False)
+        self.assertTrue(result['applied'])
+        script_path = self.home / 'scripts' / result['script_filename']
+        content = script_path.read_text()
+        self.assertIn('COLLECTOR_INPUT = "%s"' % name, content)
+        self.assertIn('LIMIT = 7', content)
+        self.assertNotIn('COLLECTOR_INPUT = "x7INPUT_DIGEST__.json"', content)
+        self.assertIn(digest, content)
+
+        env = os.environ.copy()
+        env['HERMES_HOME'] = str(self.home)
+        proc = subprocess.run(
+            [self.script_python(), '-B', str(script_path)],
+            cwd=str(self.root), env=env, capture_output=True, text=True, timeout=20)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        value = json.loads(proc.stdout)
+        self.assertEqual(value['input_digest'], digest)
+        self.assertEqual(value['limit'], 7)
+
+        # Runtime provenance reflects the bytes actually read, even if the
+        # owner updates the collector input after job creation.
+        updated_rows = [
+            {'repo': 'fresh/repo', 'stars': 5, 'stars_today': 9},
+        ]
+        updated_raw = self.write_rows(updated_rows, name=name)
+        updated_digest = hashlib.sha256(updated_raw).hexdigest()
+        self.assertNotEqual(updated_digest, digest)
+        proc = subprocess.run(
+            [self.script_python(), '-B', str(script_path)],
+            cwd=str(self.root), env=env, capture_output=True, text=True, timeout=20)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        value = json.loads(proc.stdout)
+        self.assertEqual(value['input_digest'], updated_digest)
+        self.assertEqual(value['provenance']['input_digest'], updated_digest)
+        self.assertEqual([row['repo'] for row in value['rows']], ['fresh/repo'])
+
+    def test_template_redaction_parity_with_bridge_contract(self):
+        self.policy(allowed_bots=['alpha'], allowed_tiers=['read', 'operate'],
+                    allowed_models=['old/*'])
+        secrets = {
+            'urlpass': 'urlpasssecret999',
+            'query': 'querysecret999',
+            'bearer': 'bearersecret999',
+            'key': 'apikeysecret999',
+            'sk': 'sk-live-secret999',
+            'jwt': 'eyJabc.def.ghi',
+            'aws': 'AKIAABCDEF123456',
+            'private': 'privatekeysecret999',
+        }
+        rows = [
+            {'repo': 'https://user:%s@example.invalid/r?token=%s'
+                     % (secrets['urlpass'], secrets['query']),
+             'stars': 8, 'stars_today': 8},
+            {'repo': 'repo Bearer ' + secrets['bearer'], 'stars': 7, 'stars_today': 7},
+            {'repo': 'api_key=' + secrets['key'], 'stars': 6, 'stars_today': 6},
+            {'repo': 'repo ' + secrets['sk'], 'stars': 5, 'stars_today': 5},
+            {'repo': 'jwt ' + secrets['jwt'], 'stars': 4, 'stars_today': 4},
+            {'repo': 'aws ' + secrets['aws'], 'stars': 3, 'stars_today': 3},
+            {'repo': '-----BEGIN PRIVATE KEY----- ' + secrets['private'],
+             'stars': 2, 'stars_today': 2},
+            {'repo': 'plain/repo', 'stars': 1, 'stars_today': 1},
+        ]
+        self.write_rows(rows, name='secret.json')
+        bridge_contract = sj.run_approved_collector(
+            'alpha', 'github_trending_rank', 'secret.json')
+        preview = sj.create_collector_job(
+            'alpha', 'Trending', '0 9 * * *', 'github_trending_rank', 'secret.json',
+            dry_run=False)
+        self.assertTrue(preview['applied'])
+        serialized_preview = json.dumps(preview, ensure_ascii=True)
+        script_path = self.home / 'scripts' / preview['script_filename']
+        script_content = script_path.read_text()
+        for label, secret in secrets.items():
+            with self.subTest(where='preview', secret=label):
+                self.assertNotIn(secret, serialized_preview)
+                self.assertNotIn(secret, script_content)
+        env = os.environ.copy()
+        env['HERMES_HOME'] = str(self.home)
+        proc = subprocess.run(
+            [self.script_python(), '-B', str(script_path)],
+            cwd=str(self.root), env=env, capture_output=True, text=True, timeout=20)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        script_contract = json.loads(proc.stdout)
+        self.assertEqual(script_contract['rows'], bridge_contract['rows'])
+        self.assertEqual(script_contract['input_digest'], bridge_contract['input_digest'])
+        for label, secret in secrets.items():
+            with self.subTest(where='script', secret=label):
+                self.assertNotIn(secret, proc.stdout)
+        audit_text = (b.BASE / 'audit.jsonl').read_text()
+        for label, secret in secrets.items():
+            with self.subTest(where='audit', secret=label):
+                self.assertNotIn(secret, audit_text)
+
+    def test_input_json_duplicate_keys_depth_huge_ints_and_floats_rejected(self):
+        self.policy(allowed_bots=['alpha'], allowed_tiers=['read'])
+        self.input_path().parent.mkdir(parents=True, exist_ok=True)
+        path = self.input_path('bad.json')
+        nested = {'repo': 'a/b', 'stars': 1, 'stars_today': 1, 'x': None}
+        cursor = nested
+        for _ in range(40):
+            cursor['x'] = {'x': None}
+            cursor = cursor['x']
+        payloads = [
+            b'{"rows": [{"repo": "a/b", "repo": "c/d", "stars": 1, "stars_today": 1}]}',
+            b'{"rows": [{"repo": "a/b", "stars": 1, "stars_today": 1}], "rows": []}',
+            json.dumps({'rows': [nested]}).encode(),
+            b'[{"repo": "a/b", "stars": 1' + b'0' * 5000 + b', "stars_today": 1}]',
+            b'[{"repo": "a/b", "stars": 1e2, "stars_today": 1}]',
+            b'[{"repo": "a/b", "stars": 1, "stars_today": 1, "extra": NaN}]',
+        ]
+        for payload in payloads:
+            with self.subTest(payload=payload[:60]):
+                path.write_bytes(payload)
+                with self.assertRaises(b.BridgeError):
+                    sj.run_approved_collector('alpha', 'github_trending_rank', 'bad.json')
+        script_path = self.root / 'script-json.py'
+        script_path.write_text(sj._render_script(
+            'github_trending_rank', 'bad.json', 'e' * 64, 10))
+        env = os.environ.copy()
+        env['HERMES_HOME'] = str(self.home)
+        for payload in payloads[:4]:
+            with self.subTest(script_payload=payload[:60]):
+                path.write_bytes(payload)
+                proc = subprocess.run(
+                    [self.script_python(), '-B', str(script_path)],
+                    cwd=str(self.root), env=env, capture_output=True, text=True, timeout=20)
+                self.assertEqual(proc.returncode, 1)
+                self.assertEqual(json.loads(proc.stdout)['error'], 'Collector input is invalid')
+                self.assertNotIn('c/d', proc.stdout)
+                self.assertNotIn('a/b', proc.stdout)
+
+    def test_trusted_filesystem_modes_for_home_cron_inputs_scripts_and_jobs(self):
+        self.policy(allowed_bots=['alpha'], allowed_tiers=['read', 'operate'])
+        self.write_rows()
+        cron = self.home / 'cron'
+        inputs = cron / 'collector_inputs'
+        original_cron = stat.S_IMODE(cron.stat().st_mode)
+        original_input = stat.S_IMODE((inputs / 'trending.json').stat().st_mode)
+        original_home = stat.S_IMODE(self.home.stat().st_mode)
+        try:
+            os.chmod(cron, 0o777)
+            with self.assertRaises(b.BridgeError) as caught:
+                sj.run_approved_collector('alpha', 'github_trending_rank', 'trending.json')
+            self.assertIn('untrusted', str(caught.exception).lower())
+        finally:
+            os.chmod(cron, original_cron)
+        try:
+            os.chmod(inputs / 'trending.json', 0o666)
+            with self.assertRaises(b.BridgeError) as caught:
+                sj.run_approved_collector('alpha', 'github_trending_rank', 'trending.json')
+            self.assertIn('untrusted', str(caught.exception).lower())
+        finally:
+            os.chmod(inputs / 'trending.json', original_input)
+        try:
+            os.chmod(self.home, 0o777)
+            with self.assertRaises(b.BridgeError) as caught:
+                sj.run_approved_collector('alpha', 'github_trending_rank', 'trending.json')
+            self.assertIn('untrusted', str(caught.exception).lower())
+        finally:
+            os.chmod(self.home, original_home)
+
+        scripts = self.home / 'scripts'
+        scripts.mkdir(mode=0o700)
+        script_name = 'bot-hub-collector-github_trending_rank-aaaa1111bbbb.py'
+        script_bytes = sj._render_script(
+            'github_trending_rank', 'trending.json', 'c' * 64, 10).encode('utf-8')
+        (scripts / script_name).write_bytes(script_bytes)
+        os.chmod(scripts / script_name, 0o600)
+        job = dict(
+            id='job-1', name='Job', prompt='', schedule='0 9 * * *', timezone='UTC',
+            deliver='local', script=script_name, no_agent=True, enabled=True)
+        self.seed_jobs(job)
+        before = self.snapshot()
+        original_jobs = stat.S_IMODE((cron / 'jobs.json').stat().st_mode)
+        original_scripts = stat.S_IMODE(scripts.stat().st_mode)
+        try:
+            os.chmod(cron, 0o777)
+            with self.assertRaises(b.BridgeError):
+                sj.get_collector_job('alpha', 'job-1')
+        finally:
+            os.chmod(cron, original_cron)
+        try:
+            os.chmod(cron / 'jobs.json', 0o666)
+            with self.assertRaises(b.BridgeError) as caught:
+                sj.get_collector_job('alpha', 'job-1')
+            self.assertIn('untrusted', str(caught.exception).lower())
+        finally:
+            os.chmod(cron / 'jobs.json', original_jobs)
+        summary = sj.get_collector_job('alpha', 'job-1')
+        self.assertTrue(summary['script_installed'])
+        try:
+            os.chmod(scripts, 0o777)
+            tampered = sj.get_collector_job('alpha', 'job-1')
+            self.assertFalse(tampered['script_installed'])
+            self.assertEqual(tampered['script_digest'], '')
+        finally:
+            os.chmod(scripts, original_scripts)
+        self.assert_no_api_or_model()
+        self.assert_no_side_effects()
+        self.assertEqual(self.snapshot(), before)
+
+    def test_model_preview_redacts_base_url_and_errors_redact_short_prompt(self):
+        self.policy(allowed_bots=['alpha'], allowed_tiers=['operate'],
+                    allowed_models=['old/*'], allowed_destinations=['local'])
+        self.write_rows()
+        (self.home / 'config.yaml').write_text(json.dumps({
+            'model': {
+                'provider': 'old', 'default': 'm0',
+                'base_url': 'https://user:urlsecret999@example.invalid/v1?api_key=querysecret999',
+            },
+        }))
+        preview = sj.create_collector_job(
+            'alpha', 'Digest', '0 9 * * *', 'github_trending_rank', 'trending.json',
+            stage='two_stage', prompt='Summarize rows')
+        serialized = json.dumps(preview, ensure_ascii=True)
+        self.assertNotIn('urlsecret999', serialized)
+        self.assertNotIn('querysecret999', serialized)
+        base_url = preview['model_preview']['effective_model']['base_url']
+        self.assertEqual(
+            base_url,
+            'https://[REDACTED]@example.invalid/v1?api_key=[REDACTED]')
+        self.assertFalse((self.home / 'scripts').exists())
+
+        self.create_job_failure = b.BridgeError(
+            'native failed xy for SecretNameXYZ with api_key=leaksecret999')
+        failed = sj.create_collector_job(
+            'alpha', 'SecretNameXYZ', '0 9 * * *', 'github_trending_rank',
+            'trending.json', stage='two_stage', prompt='xy', dry_run=False)
+        self.assertFalse(failed['applied'])
+        serialized_failed = json.dumps(failed, ensure_ascii=True)
+        audit_text = (b.BASE / 'audit.jsonl').read_text()
+        for secret in ('SecretNameXYZ', 'leaksecret999', ' xy '):
+            self.assertNotIn(secret, serialized_failed)
+            self.assertNotIn(secret, audit_text)
+        self.assertIn('[REDACTED]', failed['error'])
+        self.assertFalse((self.home / 'scripts').exists())
+        self.assertEqual(self.read_jobs(self.home), [])
+        self.assert_no_api_or_model()
+
+    def test_native_validation_protects_pins_conflicts_and_existing_jobs(self):
+        self.policy(allowed_bots=['alpha'], allowed_tiers=['read', 'operate'],
+                    allowed_destinations=['local'], allowed_models=['new/*'])
+        self.write_rows()
+        existing = dict(
+            id='existing01', name='Existing job', prompt='Existing prompt',
+            schedule='0 8 * * *', timezone='UTC', deliver='local', enabled=True)
+        self.seed_jobs(existing)
+
+        base = dict(
+            bot='alpha', name='Digest', schedule='0 9 * * *',
+            collector='github_trending_rank', collector_input='trending.json',
+            stage='two_stage', prompt='Summarize rows', provider='new', model='m1',
+            dry_run=False,
+        )
+
+        def drop_pin(job, kwargs):
+            job.pop('provider', None)
+            job.pop('model', None)
+        self.create_job_transform = drop_pin
+        failed = sj.create_collector_job(**base)
+        self.assertFalse(failed['applied'])
+        self.assertIn('model pin', failed['error'])
+        self.assertEqual([row['id'] for row in self.read_jobs(self.home)], ['existing01'])
+        self.assertFalse((self.home / 'scripts').exists())
+
+        self.create_job_transform = lambda job, kwargs: job.update(workdir='/tmp')
+        failed = sj.create_collector_job(**base)
+        self.assertFalse(failed['applied'])
+        self.assertIn('unsupported execution fields', failed['error'])
+        self.assertEqual([row['id'] for row in self.read_jobs(self.home)], ['existing01'])
+        self.assertFalse((self.home / 'scripts').exists())
+
+        # A native boundary that stores a job then fails must have the new job
+        # rolled back without touching pre-existing jobs.
+        self.create_job_transform = None
+        original_write = self.write_jobs
+
+        def store_then_raise(payload):
+            kwargs = dict(payload['kwargs'])
+            jobs = self.read_jobs(Path(payload['home']))
+            jobs.append(dict(
+                id='newjob99', name=kwargs['name'], prompt=kwargs['prompt'],
+                schedule={'kind': 'cron', 'expr': kwargs['schedule']},
+                timezone=kwargs['timezone'], deliver=kwargs['deliver'],
+                script=kwargs['script'], no_agent=kwargs['no_agent'],
+                enabled=not kwargs['paused'], provider=None, model=None,
+            ))
+            original_write(Path(payload['home']), *jobs)
+            raise b.BridgeError('native failed after store token=aftersecret999')
+
+        with mock.patch.object(self, 'native_create', side_effect=store_then_raise):
+            failed = sj.create_collector_job(**base)
+        self.assertFalse(failed['applied'])
+        self.assertNotIn('aftersecret999', json.dumps(failed))
+        self.assertEqual([row['id'] for row in self.read_jobs(self.home)], ['existing01'])
+        self.assertFalse((self.home / 'scripts').exists())
+
+        # Previously stored job id returned by a broken native boundary is not
+        # deleted during rollback.
+        self.create_job_failure = None
+        stale_job = dict(existing)
+        with mock.patch.object(self, 'native_create', return_value={'job': stale_job}):
+            failed = sj.create_collector_job(**base)
+        self.assertFalse(failed['applied'])
+        self.assertNotIn('existing01', self.native_remove_calls)
+        self.assertEqual([row['id'] for row in self.read_jobs(self.home)], ['existing01'])
+
+
 if __name__ == '__main__':
     unittest.main()
