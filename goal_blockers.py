@@ -175,8 +175,10 @@ def _native_gate_failed(summary):
             continue
         code = gate.get('last_exit_code')
         attempts = gate.get('attempts')
-        if type(code) is int and not isinstance(code, bool) and code != 0:
-            return True
+        if type(code) is int and not isinstance(code, bool):
+            if code != 0:
+                return True
+            continue
         if type(attempts) is int and not isinstance(attempts, bool) and attempts > 0:
             return True
     return False
@@ -197,8 +199,7 @@ def _sanitize_quality_reason(raw, summary):
     text = raw or ''
     text = COMMAND_MARKER_RE.split(text, maxsplit=1)[0]
     text = COMMAND_FIELD_RE.sub(r'\1 [REDACTED]', text).strip()
-    if '[REDACTED]' not in text:
-        text = SHELL_COMMAND_RE.sub('[REDACTED]', text).strip()
+    text = SHELL_COMMAND_RE.sub('[REDACTED]', text).strip()
     text = text.rstrip(':; ').strip()
     text = _strip_reason_prefix(text)
     if not text and _native_gate_failed(summary):
@@ -206,14 +207,19 @@ def _sanitize_quality_reason(raw, summary):
     return _safe_text(text, MAX_REASON)
 
 
-def _public_summary(summary):
+def _public_summary(summary, *, quality_gate=False):
     """Copy the public goal summary, removing raw shell commands from gate reasons."""
     if not isinstance(summary, dict):
         return summary
     public = dict(summary)
     for key in ('paused_reason', 'last_reason'):
         value = public.get(key)
-        if isinstance(value, str) and QUALITY_GATE_RE.search(value):
+        if not isinstance(value, str):
+            continue
+        if (QUALITY_GATE_RE.search(value)
+                or (quality_gate and (
+                    key == 'paused_reason'
+                    or (key == 'last_reason' and not summary.get('paused_reason'))))):
             public[key] = _sanitize_quality_reason(value, summary)
     return public
 
@@ -222,6 +228,8 @@ def _blocker_identity(summary, state, now_ts, run_state=None):
     """Classify whether a goal is blocked and derive a concise blocker summary."""
     if not isinstance(summary, dict):
         raise b.BridgeError('Goal state is unavailable or malformed')
+    if not isinstance(state, dict):
+        state = {}
     status = summary.get('status')
     if status not in goals.GOAL_STATUSES and status != 'blocked':
         raise b.BridgeError('Goal state is unavailable or malformed')
@@ -920,7 +928,8 @@ def get_bot_goal_blocker(bot: str, session_id: str) -> dict:
     now_ts = time.time()
     matched_run_state = _match_run_state(run_states, session_id)
     derived = _blocker_identity(summary, state, now_ts, matched_run_state)
-    public_summary = _public_summary(summary)
+    kind = (derived.get('blocker') or {}).get('kind')
+    public_summary = _public_summary(summary, quality_gate=kind == 'quality_gate')
     checkpoint, _matched = _build_checkpoint(
         name, session_id, public_summary, run_states)
     blocked = bool(derived['blocked'])
@@ -978,7 +987,9 @@ def list_bot_goal_blockers(bot: str, limit: int = 50) -> dict:
         total_blocked += 1
         if len(blockers) >= limit:
             continue
-        public_summary = _public_summary(summary)
+        kind = (identity.get('blocker') or {}).get('kind')
+        public_summary = _public_summary(
+            summary, quality_gate=kind == 'quality_gate')
         checkpoint, _matched = _build_checkpoint(
             name, session_id, public_summary, run_states)
         blockers.append(dict(

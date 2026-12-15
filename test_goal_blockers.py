@@ -1017,6 +1017,79 @@ class GoalBlockerGetTests(GoalBlockerTests):
         self.assertIn('verification failed', failed['blocker']['reason'])
         self.assertIn('/goal resume', failed['resume_condition'])
 
+        # A prior secret redaction must not disable shell-command redaction.
+        self.seed_goal('gate-secret-then-command', {
+            'goal': 'Gate mixed redaction goal',
+            'status': 'paused',
+            'turns_used': 1,
+            'max_turns': 4,
+            'paused_reason': (
+                'quality gate failed: password=combo-gate-secret '
+                'pytest --flag combo-command-secret'),
+            'gates': [{
+                'command': 'pytest --flag combo-command-secret',
+                'attempts': 1,
+                'last_exit_code': 1,
+            }],
+        })
+        with self.read_only_boundary():
+            combo = b.get_bot_goal_blocker('alpha', 'gate-secret-then-command')
+        self.assertEqual(combo['blocker']['kind'], 'quality_gate')
+        self.assertIn('[REDACTED]', combo['blocker']['reason'])
+        self.assertNotIn('pytest', combo['blocker']['reason'])
+        self.assert_no_secrets(
+            combo, ('combo-gate-secret', 'combo-command-secret'))
+        self.assertNotIn('pytest', json.dumps(combo))
+
+        # A gate that ran and exited 0 is not a failed quality gate.
+        self.seed_goal('gate-passed', {
+            'goal': 'Passed gate goal',
+            'status': 'paused',
+            'turns_used': 1,
+            'max_turns': 4,
+            'paused_reason': 'Awaiting manual operator decision',
+            'gates': [{
+                'command': 'passed-gate-command-secret',
+                'attempts': 1,
+                'last_exit_code': 0,
+            }],
+        })
+        with self.read_only_boundary():
+            passed_gate = b.get_bot_goal_blocker('alpha', 'gate-passed')
+        self.assertEqual(passed_gate['blocker']['kind'], 'paused')
+        self.assertEqual(passed_gate['blocker']['reason'],
+                         'Awaiting manual operator decision')
+        self.assertEqual(passed_gate['goal']['gates'][0]['command'], '[REDACTED]')
+        self.assertNotIn('passed-gate-command-secret', json.dumps(passed_gate))
+        self.assertNotIn('Quality gate verification failed',
+                         json.dumps(passed_gate))
+
+        # Gate failure evidence alone identifies a quality gate even when the
+        # reason text does not contain a gate keyword; commands are still hidden.
+        self.seed_goal('gate-state-command', {
+            'goal': 'Gate state command goal',
+            'status': 'paused',
+            'turns_used': 1,
+            'max_turns': 4,
+            'paused_reason': (
+                'Blocked while checking: pytest --hidden state-command-secret'),
+            'gates': [{
+                'command': 'pytest --hidden state-command-secret',
+                'attempts': 1,
+                'last_exit_code': 1,
+            }],
+        })
+        with self.read_only_boundary():
+            state_gate = b.get_bot_goal_blocker('alpha', 'gate-state-command')
+        self.assertEqual(state_gate['blocker']['kind'], 'quality_gate')
+        self.assertIn('Blocked while checking', state_gate['blocker']['reason'])
+        self.assertIn('[REDACTED]', state_gate['blocker']['reason'])
+        self.assertIn('[REDACTED]', state_gate['goal']['paused_reason'])
+        self.assertNotIn('pytest', json.dumps(state_gate))
+        self.assertNotIn('state-command-secret', json.dumps(state_gate))
+        self.assertNotIn('state-command-secret',
+                         json.dumps(b.list_bot_goal_blockers('alpha')))
+
     # ------------------------------------------------------------------ missing/malformed/validation
 
     def test_missing_and_malformed_goal_states_fail_closed_safely(self):
