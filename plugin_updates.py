@@ -34,7 +34,8 @@ SAFE_NAME_RE = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z')
 MAX_PLUGINS = 500
 MAX_MANIFEST_BYTES = 256 * 1024
 MAX_SIDECAR_BYTES = 1024 * 1024
-MAX_CATALOG_BYTES = 2 * 1024 * 1024
+# Hermes publishes and caches one JSON catalog document; its own live cap is 16 MiB.
+MAX_CATALOG_BYTES = 16 * 1024 * 1024
 MAX_CATALOG_ENTRIES = 5000
 MAX_LIST_ITEMS = 200
 MAX_TEXT = 500
