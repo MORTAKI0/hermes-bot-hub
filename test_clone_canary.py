@@ -902,17 +902,21 @@ class CloneCanaryTests(Wave1Tests):
         self.assertEqual(snapshot_tree(self.home), source_before)
 
         # Audit failure after manifest write removes the manifest row and parks.
+        audit_path = b.BASE / 'audit.jsonl'
+        audit_before = audit_path.read_bytes() if audit_path.exists() else None
         with mock.patch.object(w, 'record_audit',
                                side_effect=RuntimeError('audit secret sk-audit-secret')):
             result = self.apply_clone('canary-auditfail')
         self.assertFalse(result['applied'])
         self.assertEqual(result['code'], 'clone_partial_failure')
         self.assertTrue(result['clone_parked'])
+        self.assertIsNone(result['audit'])
         self.assertNotIn('sk-audit-secret', json.dumps(result))
         self.assertTrue((b.PROFILES / 'canary-auditfail' / 'gateway.parked').is_file())
         self.assertNotIn('canary-auditfail',
                          [row['canary_id'] for row in self.store_rows()])
-        self.assertFalse((b.BASE / 'audit.jsonl').exists())
+        self.assertEqual(audit_path.read_bytes() if audit_path.exists() else None,
+                         audit_before)
         self.assertEqual(snapshot_tree(self.home), source_before)
 
     def test_apply_existing_profile_tombstone_no_overwrite_and_concurrent_target_safe(self):
@@ -1148,6 +1152,16 @@ class CloneCanaryTests(Wave1Tests):
         self.assertEqual(got['jobs']['enabled'], 1)
         self.assertIs(got['isolated'], False)
         jobs_path.write_bytes(jobs_bytes)
+
+        # Disabled routine with a copied destination is not isolated.
+        jobs = json.loads(jobs_bytes)
+        jobs['jobs'][0]['deliver'] = 'discord:get-dest-secret'
+        jobs_path.write_text(json.dumps(jobs))
+        got = b.get_bot_canary_clone('alpha', 'canary-one')
+        self.assertIs(got['isolated'], False)
+        self.assertNotIn('get-dest-secret', json.dumps(got))
+        jobs_path.write_bytes(jobs_bytes)
+        self.assertTrue(b.get_bot_canary_clone('alpha', 'canary-one')['isolated'])
 
         # Credential/state files.
         for filename, key in (('.env', 'env'), ('auth.json', 'auth_json'),
@@ -1468,6 +1482,142 @@ class CloneCanaryTests(Wave1Tests):
         self.assertIs(got['isolated'], False)
         self.assertIs(got['jobs'].get('unavailable'), True)
         self.assertEqual(snapshot_tree(self.root), before)
+
+    def test_partial_failure_scrubs_config_jobs_and_records_redacted_receipt(self):
+        self.seed_source()
+        def create_with_state(payload):
+            result = self._native_create(payload)
+            home = b.PROFILES / payload['name']
+            cfg = json.loads((home / 'config.yaml').read_text())
+            cfg.update({
+                'credentials': {'token': 'rollback-cred-secret'},
+                'mcpServers': {'x': {'url': 'https://x.invalid?token=rollback-mcp-secret'}},
+                'customEndpoint': 'https://x.invalid?token=rollback-endpoint-secret',
+                'baseUrl': 'https://x.invalid/rollback-base-secret',
+            })
+            (home / 'config.yaml').write_text(json.dumps(cfg))
+            (home / 'cron' / 'jobs.json').write_text(json.dumps({'jobs': [dict(
+                id='partial', enabled=True, paused=False,
+                deliver='discord:rollback-dest-secret',
+                failure_deliver='telegram:rollback-fail-secret',
+                webhook_url='https://hook.invalid/rollback-hook-secret',
+                prompt='partial prompt')]}))
+            (home / 'cron' / 'deliveries.db').write_text('rollback-delivery-db-secret')
+            (home / 'cron' / 'executions.db').write_text('rollback-exec-db-secret')
+            return result
+        self.create_hook = create_with_state
+        source_before = snapshot_tree(self.home)
+        with mock.patch.object(cc, '_apply_config',
+                               side_effect=RuntimeError('config failed rollback-fail-secret')):
+            result = self.apply_clone('canary-partial-scrub')
+        self.assertFalse(result['applied'])
+        self.assertTrue(result['clone_parked'])
+        self.assertEqual(result['audit']['outcome'], 'partial_failure')
+        self.assertNotIn('rollback-fail-secret', json.dumps(result))
+        home = b.PROFILES / 'canary-partial-scrub'
+        for path in home.rglob('*'):
+            if path.is_file():
+                text = path.read_bytes().decode('utf-8', 'replace')
+                for secret in (
+                        'rollback-cred-secret', 'rollback-mcp-secret',
+                        'rollback-endpoint-secret', 'rollback-base-secret',
+                        'rollback-dest-secret', 'rollback-fail-secret',
+                        'rollback-hook-secret', 'rollback-delivery-db-secret',
+                        'rollback-exec-db-secret') + SOURCE_SECRETS:
+                    self.assertNotIn(secret, text, str(path))
+        config = self.load(home / 'config.yaml')
+        for key in ('model', 'credentials', 'mcpServers', 'customEndpoint', 'baseUrl',
+                    'mcp_servers', 'mcp'):
+            self.assertNotIn(key, config)
+        jobs = json.loads((home / 'cron' / 'jobs.json').read_text())['jobs']
+        self.assertTrue(all(j['enabled'] is False and j['paused'] is True for j in jobs))
+        self.assertEqual(jobs[0].get('deliver'), 'local')
+        self.assertNotIn('failure_deliver', jobs[0])
+        self.assertNotIn('webhook_url', jobs[0])
+        for name in ('deliveries.db', 'executions.db'):
+            self.assertFalse((home / 'cron' / name).exists())
+        rows = [r for r in self.audit_rows()
+                if r['action'] == 'clone_bot_to_canary'
+                and r['bot'] == 'canary-partial-scrub'
+                and r['outcome'] == 'partial_failure']
+        self.assertEqual(len(rows), 1)
+        self.assertNotIn('rollback-fail-secret', json.dumps(rows))
+        self.assertEqual(snapshot_tree(self.home), source_before)
+
+    def test_success_scrubs_camel_case_config_and_cron_ledgers_and_job_destinations(self):
+        self.seed_source()
+        def create_with_defaults(payload):
+            result = self._native_create(payload)
+            home = b.PROFILES / payload['name']
+            cfg = json.loads((home / 'config.yaml').read_text())
+            cfg.update({
+                'mcpServers': {'x': {'url': 'https://mcp.invalid?token=camel-mcp-secret'}},
+                'customEndpoint': 'https://e.invalid?token=camel-endpoint-secret',
+                'baseUrl': 'https://b.invalid/camel-base-secret',
+                'apiKey': 'camel-api-secret',
+                'harmlessCamel': {'nested': 1},
+            })
+            (home / 'config.yaml').write_text(json.dumps(cfg))
+            (home / 'cron' / 'jobs.json').write_text(json.dumps({'jobs': [dict(
+                id='native-placeholder', name='Native placeholder',
+                enabled=True, paused=False, deliver='discord:camel-dest-secret',
+                failure_deliver='telegram:camel-fail-secret',
+                webhook_url='https://hook.invalid/camel-hook-secret')]}))
+            (home / 'cron' / 'deliveries.db').write_text('camel-deliveries-db-secret')
+            return result
+        self.create_hook = create_with_defaults
+        result = self.apply_clone('canary-camel')
+        self.assertTrue(result['applied'])
+        home = b.PROFILES / 'canary-camel'
+        config = self.load(home / 'config.yaml')
+        self.assertEqual(config.get('harmlessCamel'), {'nested': 1})
+        for key in ('mcpServers', 'customEndpoint', 'baseUrl', 'apiKey'):
+            self.assertNotIn(key, config)
+        jobs = json.loads((home / 'cron' / 'jobs.json').read_text())['jobs']
+        self.assertTrue(all(j['enabled'] is False and j['paused'] is True for j in jobs))
+        self.assertEqual(jobs[0].get('deliver'), 'local')
+        self.assertNotIn('failure_deliver', jobs[0])
+        self.assertNotIn('webhook_url', jobs[0])
+        self.assertFalse((home / 'cron' / 'deliveries.db').exists())
+        dump = json.dumps(result)
+        for secret in ('camel-mcp-secret', 'camel-endpoint-secret', 'camel-base-secret',
+                       'camel-api-secret', 'camel-dest-secret', 'camel-fail-secret',
+                       'camel-hook-secret', 'camel-deliveries-db-secret'):
+            self.assertNotIn(secret, dump)
+            for path in home.rglob('*'):
+                if path.is_file():
+                    self.assertNotIn(secret, path.read_bytes().decode('utf-8', 'replace'))
+
+    def test_get_malformed_clone_config_degrades_safe_and_marks_not_isolated(self):
+        self.seed_source()
+        self.apply_clone()
+        home = b.PROFILES / 'canary-one'
+        config = self.load(home / 'config.yaml')
+        config['platform_toolsets'] = ['not', 'a', 'map']
+        config['model'] = ['not-a-route']
+        (home / 'config.yaml').write_text(json.dumps(config))
+        before = snapshot_tree(self.root)
+        got = b.get_bot_canary_clone('alpha', 'canary-one')
+        self.assertTrue(got['found'])
+        self.assertIs(got['isolated'], False)
+        self.assertIs(got['config_valid'], False)
+        self.assertEqual(got['config']['toolsets'], {
+            'enabled_toolsets': [], 'platform_toolsets': {},
+            'disabled_toolsets': [], 'agent_disabled_toolsets': []})
+        self.assertIsNone(got['config']['model'])
+        self.assertEqual(got['config']['provider'], '')
+        self.assertEqual(snapshot_tree(self.root), before)
+
+    def test_core_denied_source_does_not_disclose_creation_policy(self):
+        self.seed_source()
+        self.policy(allowed_bots=['other'], allowed_tiers=['read'],
+                    bot_creation=dict(enabled=False))
+        before = snapshot_tree(self.root)
+        with self.assertRaisesRegex(b.BridgeError, 'Policy denies access to this bot'):
+            cc.clone_bot_to_canary('alpha', 'canary-one')
+        self.assertEqual(snapshot_tree(self.root), before)
+        self.assertEqual(self.create_calls, [])
+        self.assertFalse((b.BASE / 'audit.jsonl').exists())
 
     def test_manifest_poisoned_timestamp_degrades_fail_closed(self):
         self.seed_source()

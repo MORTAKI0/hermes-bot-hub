@@ -36,12 +36,17 @@ CLONED_AT_RE = re.compile(
 UNSAFE_TOOLSET_NAME_RE = re.compile(
     r'(?i)(^|[._:-])(mcp|credential|credentials|secret|secrets|token|tokens|'
     r'api[_-]?key|apikey|password|passwd|auth|authorization)([._:-]|$)')
+_LEDGER_FILES = (
+    'executions.db', 'executions.db-wal', 'executions.db-shm', 'executions.db-journal',
+    'deliveries.db', 'deliveries.db-wal', 'deliveries.db-shm', 'deliveries.db-journal',
+)
 FORBIDDEN_CLONE_FILES = (
     '.env', 'auth.json', 'state.db', 'state.db-wal', 'state.db-shm', 'state.db-journal',
     'hermes_state.db', 'hermes_state.db-wal', 'hermes_state.db-shm', 'hermes_state.db-journal',
     'gateway.pid', 'gateway_state.json', 'processes.json', 'gateway.lock',
-)
+) + _LEDGER_FILES
 FORBIDDEN_CLONE_DIRS = ('sessions', 'skills', 'memories', 'plugins')
+FORBIDDEN_CRON_FILES = _LEDGER_FILES
 _SENSITIVE_CONFIG_KEY_EXACT = frozenset({
     'platforms', 'gateway', 'channels', 'mcp', 'mcp_servers', 'credentials',
     'secrets', 'tokens', 'auth', 'providers', 'custom_endpoints',
@@ -722,6 +727,17 @@ def _remove_forbidden_clone_files(home):
         path = home / name
         if path.exists() or path.is_symlink():
             _remove_trusted_tree(path)
+    cron_path = home / 'cron'
+    try:
+        cron_info = cron_path.lstat()
+    except FileNotFoundError:
+        cron_info = None
+    except OSError:
+        raise b.BridgeError('Cannot inspect clone cron directory') from None
+    if (cron_info is not None and not stat.S_ISLNK(cron_info.st_mode)
+            and stat.S_ISDIR(cron_info.st_mode) and cron_info.st_uid == os.getuid()):
+        for name in FORBIDDEN_CRON_FILES:
+            _unlink_trusted_file(cron_path / name)
 
 
 def _forbidden_clone_entries(home):
@@ -731,6 +747,21 @@ def _forbidden_clone_entries(home):
     for name in FORBIDDEN_CLONE_DIRS:
         path = home / name
         found[name] = _present(path)
+    cron_path = home / 'cron'
+    try:
+        cron_info = cron_path.lstat()
+    except FileNotFoundError:
+        cron_info = None
+    except OSError:
+        found['cron'] = True
+        cron_info = None
+    if cron_info is not None:
+        if (stat.S_ISLNK(cron_info.st_mode) or not stat.S_ISDIR(cron_info.st_mode)
+                or cron_info.st_uid != os.getuid()):
+            found['cron'] = True
+        else:
+            for name in FORBIDDEN_CRON_FILES:
+                found['cron/' + name] = _present(cron_path / name)
     return found
 
 
@@ -763,8 +794,7 @@ def _disable_jobs(home):
         raise b.BridgeError('Invalid jobs file')
     total = len(rows)
     for row in rows:
-        row['enabled'] = False
-        row['paused'] = True
+        _sanitize_disabled_job(row)
     if wrapper:
         data['jobs'] = rows
         output = data
@@ -772,6 +802,45 @@ def _disable_jobs(home):
         output = rows
     b._atomic_write_text(jobs_path, json.dumps(output), 0o600)
     return dict(total=total, enabled=0, disabled=total), total
+
+
+_JOB_DESTINATION_KEYS = frozenset({
+    'deliver', 'failure_deliver', 'destination', 'destinations', 'webhook',
+    'webhook_url', 'url', 'base_url', 'channel', 'chat_id', 'recipient',
+    'target', 'to',
+})
+
+
+def _safe_job_destinations(home):
+    try:
+        rows = w.jobs_raw(home)
+    except Exception:
+        return False
+    for row in rows:
+        for key, value in row.items():
+            raw = re.sub(r'(?<=[a-z0-9])(?=[A-Z])', '_', key.strip()) if isinstance(key, str) else ''
+            normalized = raw.lower().replace('-', '_')
+            if normalized == 'deliver':
+                if value != 'local':
+                    return False
+            elif normalized in _JOB_DESTINATION_KEYS:
+                if value not in (None, '', 'local'):
+                    return False
+    return True
+
+
+def _sanitize_disabled_job(row):
+    row['enabled'] = False
+    row['paused'] = True
+    for key in list(row):
+        raw = re.sub(r'(?<=[a-z0-9])(?=[A-Z])', '_', key.strip()) if isinstance(key, str) else ''
+        normalized = raw.lower().replace('-', '_')
+        if key == 'deliver':
+            row[key] = 'local'
+        elif key == 'failure_deliver' or normalized in _JOB_DESTINATION_KEYS:
+            row.pop(key, None)
+        elif normalized not in ('id', 'name', 'prompt', 'schedule', 'timezone', 'skills', 'repeat', 'model', 'provider') and _sensitive_config_key(key):
+            row.pop(key, None)
 
 
 def _jobs_summary(home):
@@ -785,6 +854,47 @@ def _jobs_summary(home):
         if flag and not paused and state not in ('paused', 'disabled', 'stopped'):
             enabled += 1
     return dict(total=total, enabled=enabled, disabled=total - enabled)
+
+
+def _has_forbidden_clone_entries(home):
+    try:
+        return any(_forbidden_clone_entries(home).values())
+    except Exception:
+        return True
+
+
+def _sanitize_parked_config(home):
+    path = home / 'config.yaml'
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+    if (stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode)
+            or info.st_uid != os.getuid() or info.st_nlink != 1):
+        return False
+    try:
+        config = wave6.load_config(home)
+    except Exception:
+        return False
+    if not isinstance(config, dict):
+        return False
+    cleaned = _scrub_config_value(config)
+    changed = cleaned != config
+    config = cleaned
+    for key in ('model', 'mcp_servers', 'mcp'):
+        if key in config:
+            config.pop(key, None)
+            changed = True
+    if not changed:
+        return True
+    try:
+        yaml_text = wave3.dump_yaml(config)
+        b._atomic_write_text(path, yaml_text, 0o600)
+    except Exception:
+        return False
+    return True
 
 
 def _safe_park_and_disable(home, *, protected_home=None):
@@ -804,6 +914,11 @@ def _safe_park_and_disable(home, *, protected_home=None):
         parked = False
     try:
         _remove_forbidden_clone_files(home)
+    except Exception:
+        parked = False
+    try:
+        if not _sanitize_parked_config(home):
+            parked = False
     except Exception:
         parked = False
     try:
@@ -835,7 +950,7 @@ def _safe_park_and_disable(home, *, protected_home=None):
         except Exception:
             pass
     try:
-        if any(_forbidden_clone_entries(home).values()):
+        if _has_forbidden_clone_entries(home):
             parked = False
     except Exception:
         parked = False
@@ -924,9 +1039,10 @@ def _apply_profile_fields(home, ctx):
 def _sensitive_config_key(key):
     if not isinstance(key, str):
         return False
-    if key in ('enabled_toolsets', 'platform_toolsets', 'disabled_toolsets', 'agent', 'model'):
+    raw = re.sub(r'(?<=[a-z0-9])(?=[A-Z])', '_', key.strip())
+    normalized = raw.lower().replace('-', '_')
+    if normalized in ('enabled_toolsets', 'platform_toolsets', 'disabled_toolsets', 'agent', 'model'):
         return False
-    normalized = key.strip().lower().replace('-', '_')
     if normalized in _SENSITIVE_CONFIG_KEY_EXACT:
         return True
     return bool(_SENSITIVE_CONFIG_KEY_RE.search(normalized))
@@ -1046,8 +1162,8 @@ def _collect(bot, canary_id, fields, title):
         raise b.BridgeError(
             'Invalid bot name. Use a Hermes profile id: lowercase letters, digits, '
             "'-' or '_' (1-64 characters).")
-    creation_cfg = w.authorize_bot_creation(canary)
     w.authorize(source_name, 'admin')
+    creation_cfg = w.authorize_bot_creation(canary)
     if canary == source_name:
         raise b.BridgeError('Canary profile must differ from source bot')
     source_name, source_home = b._profile_home(source_name)
@@ -1106,6 +1222,21 @@ def _collect(bot, canary_id, fields, title):
 
 
 def _partial_failure(ctx, message, clone_parked):
+    audit = None
+    try:
+        w.record_audit(
+            ctx['canary_id'], 'clone_bot_to_canary', 'admin',
+            revision='', before_hash=ctx.get('source_revision') or '',
+            after_hash='', outcome='partial_failure', error=message)
+        audit = dict(
+            action='clone_bot_to_canary',
+            outcome='partial_failure',
+            revision='',
+            before_hash=ctx.get('source_revision') or '',
+            after_hash='',
+        )
+    except Exception:
+        audit = None
     return dict(
         applied=False,
         code='clone_partial_failure',
@@ -1128,6 +1259,7 @@ def _partial_failure(ctx, message, clone_parked):
         schedules_copied=False,
         mcp_servers_copied=False,
         base_url_copied=False,
+        audit=audit,
     )
 
 
@@ -1392,14 +1524,23 @@ def get_bot_canary_clone(bot: str, canary_id: str) -> dict:
         raise
     try:
         title, description, soul, model = b._profile_fields(home)
-        route = w.route(home)
         config = wave6.load_config(home)
     except b.BridgeError:
         raise b.BridgeError('Cannot read canary clone profile safely') from None
     except Exception:
         raise b.BridgeError('Cannot read canary clone profile safely') from None
     warnings = []
-    toolsets, _ = _extract_toolsets(config, warnings)
+    config_valid = True
+    try:
+        toolsets, _ = _extract_toolsets(config, warnings)
+    except b.BridgeError:
+        toolsets = _empty_toolsets()
+        config_valid = False
+    try:
+        route = w.config_route(config)
+    except Exception:
+        route = {}
+        config_valid = False
     clone_revision = w.profile_revision(home)
     jobs_unavailable = False
     try:
@@ -1443,8 +1584,10 @@ def get_bot_canary_clone(bot: str, canary_id: str) -> dict:
         and manifest.get('clone_revision') == clone_revision)
     isolated = bool(
         parked
+        and config_valid
         and not jobs_unavailable
         and jobs_info.get('enabled') == 0
+        and _safe_job_destinations(home)
         and not any(secret_files_present.values())
         and not sessions_present
         and not any(forbidden.values())
@@ -1477,5 +1620,7 @@ def get_bot_canary_clone(bot: str, canary_id: str) -> dict:
         manifest=_manifest_public(manifest) if manifest is not None else None,
         manifest_status=manifest_status,
         source_revision_matches=source_revision_matches,
+        config_valid=config_valid,
+        warnings=list(warnings),
         observed_at=observed,
     )
