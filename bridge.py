@@ -80,6 +80,8 @@ import event_triggers
 event_triggers.b = sys.modules[__name__]
 import goals
 goals.b = sys.modules[__name__]
+import goal_blockers
+goal_blockers.b = sys.modules[__name__]
 import clone_canary
 clone_canary.b = sys.modules[__name__]
 import plugin_updates
@@ -1890,6 +1892,13 @@ for _tool_name, _tier in (
     ('list_bot_goals', 'read'),
 ):
     globals()[_tool_name] = mcp.tool()(_govern(_tier)(getattr(goals, _tool_name)))
+
+for _tool_name, _tier in (
+    ('get_bot_goal_blocker', 'read'),
+    ('list_bot_goal_blockers', 'read'),
+):
+    globals()[_tool_name] = mcp.tool()(
+        _govern(_tier)(getattr(goal_blockers, _tool_name)))
 
 for _tool_name, _tier in (
     ('clone_bot_to_canary', 'admin'),
