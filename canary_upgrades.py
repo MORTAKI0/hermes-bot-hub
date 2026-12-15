@@ -39,6 +39,7 @@ MAX_MARKER_BYTES = 65536
 MAX_EXPECTED_REVISION = 256
 MAX_REASON = 500
 MAX_STORED_JSON = 32768
+MAX_STORED_ROWS = 512
 
 ACTIVE_STATES = frozenset({
     'staged', 'verified_healthy', 'blocked_unhealthy', 'blocked_missing_receipt',
@@ -169,16 +170,18 @@ def _authorize_pair(bot, canary_id, source_tier):
     if not isinstance(bot, str):
         raise b.BridgeError('Bot name must be a string')
     source = bot.strip().lower()
-    if not b.PROFILE_ID.fullmatch(source) or source == 'default':
+    reserved = getattr(b, '_RESERVED_PROFILE_NAMES', frozenset())
+    if (not b.PROFILE_ID.fullmatch(source) or source == 'default'
+            or source in reserved):
         raise b.BridgeError(
             "Invalid bot name. Use a Hermes profile id: lowercase letters, digits, "
             "'-' or '_' (1-64 characters).")
     canary = b._new_profile_id(canary_id)
     if canary == source:
         raise b.BridgeError('Canary profile must differ from source bot')
-    # Policy is checked before any profile or store lookup.
+    # Policy is checked before any profile or store lookup, for both source and canary.
     w.authorize(source, source_tier)
-    w.authorize(canary, 'read')
+    w.authorize(canary, source_tier)
     return source, canary
 
 
@@ -394,6 +397,22 @@ def _row_from_db(row):
             raise ValueError()
         if not isinstance(blocked, list) or not all(isinstance(x, dict) for x in blocked):
             raise ValueError()
+        verified_at_raw = data.get('verified_at')
+        if not isinstance(verified_at_raw, str) or len(verified_at_raw) > 64:
+            raise ValueError()
+        if state == 'verified_healthy':
+            if (healthy is not True or not verified_at_raw or blocked
+                    or not isinstance(inference, dict) or inference.get('ready') is not True
+                    or not isinstance(receipt, dict) or receipt.get('verified') is not True):
+                raise ValueError()
+        elif state in ('blocked_unhealthy', 'blocked_missing_receipt'):
+            if healthy is True or not blocked:
+                raise ValueError()
+        elif state == 'staged':
+            if healthy is not None or inference is not None or receipt is not None or blocked:
+                raise ValueError()
+        elif state == 'rolled_back' and healthy is True:
+            raise ValueError()
         def stamp(name):
             value = data.get(name)
             if not isinstance(value, str) or len(value) > 64:
@@ -448,8 +467,11 @@ def _read_store_rows(bot, canary_id, plan_id=''):
             if plan_id:
                 sql += ' AND plan_id=?'
                 params.append(plan_id)
-            sql += ' ORDER BY updated_at DESC, revision DESC, plan_id ASC'
+            sql += ' ORDER BY updated_at DESC, revision DESC, plan_id ASC LIMIT ?'
+            params.append(MAX_STORED_ROWS + 1)
             rows = [dict(r) for r in db.execute(sql, params).fetchall()]
+            if len(rows) > MAX_STORED_ROWS:
+                raise b.BridgeError('Canary upgrade store is unavailable')
     except b.BridgeError as exc:
         if str(exc) == 'Canary upgrade store is unavailable':
             raise
@@ -709,7 +731,13 @@ def _marker_matches_row(marker, row):
     if data.get('state') != 'staged':
         return False
     revision = data.get('rollout_revision')
-    if type(revision) is not int or revision < 1:
+    row_revision = row.get('revision')
+    if type(revision) is not int or revision < 1 or type(row_revision) is not int:
+        return False
+    if row.get('state') == 'staged':
+        if revision != row_revision:
+            return False
+    elif revision >= row_revision:
         return False
     return True
 
@@ -887,7 +915,10 @@ def _sanitize_value(value, depth=0):
             clean_key = _safe_text(key, 64)
             if not clean_key:
                 continue
-            out[clean_key] = _sanitize_value(item, depth + 1)
+            if w._redact_mapping_key(key) and clean_key != 'api_credential_state':
+                out[clean_key] = '[REDACTED]'
+            else:
+                out[clean_key] = _sanitize_value(item, depth + 1)
         return out
     if isinstance(value, list):
         return [_sanitize_value(item, depth + 1) for item in value[:32]]
@@ -912,7 +943,17 @@ def _row_public(row):
     state = row['state']
     healthy = row['healthy']
     blocked = _sanitize_blocked_list(row.get('blocked_reasons'))
-    allowed = bool(state == 'verified_healthy' and healthy is True)
+    inference = row.get('inference')
+    receipt = row.get('receipt')
+    evidence_ok = bool(
+        isinstance(inference, dict) and inference.get('ready') is True
+        and isinstance(receipt, dict) and receipt.get('verified') is True)
+    if healthy is True:
+        reported_healthy = bool(state == 'verified_healthy' and evidence_ok)
+    else:
+        reported_healthy = healthy
+    allowed = bool(
+        state == 'verified_healthy' and reported_healthy is True and evidence_ok)
     block_reason = ''
     if not allowed:
         if state == 'staged':
@@ -921,17 +962,17 @@ def _row_public(row):
             block_reason = 'rolled_back'
         elif state in ('blocked_unhealthy', 'blocked_missing_receipt'):
             block_reason = blocked[0]['code'] if blocked else state
+        elif state == 'verified_healthy' and healthy is True and not evidence_ok:
+            block_reason = 'evidence_invalid'
         else:
             block_reason = 'canary_unhealthy'
-    inference = row.get('inference')
-    receipt = row.get('receipt')
     return {
         'rollout_id': _rollout_id(row['bot'], row['canary_id'], row['plan_id']),
         'plan_id': row['plan_id'],
         'candidate_sha': row['candidate_sha'],
         'state': state,
         'revision': row['revision'],
-        'healthy': healthy,
+        'healthy': reported_healthy,
         'broad_rollout_allowed': allowed,
         'broad_rollout_block_reason': block_reason,
         'staged_at': _safe_text(row.get('staged_at'), 64),
@@ -1119,6 +1160,17 @@ def _delivery_receipt(canary_id, receipt_canary_id=''):
                 'delivery_verified': False,
                 'verified': False,
             }, 'receipt_canary_not_found', 'Delivery canary receipt not found'
+        if _safe_text(got.get('canary_id'), 255) != receipt_canary_id:
+            return {
+                'source': 'delivery_canary',
+                'canary_id': _safe_text(receipt_canary_id, 255),
+                'receipt_id': '',
+                'status': 'mismatch',
+                'delivered': False,
+                'reconciled': False,
+                'delivery_verified': False,
+                'verified': False,
+            }, 'receipt_canary_mismatch', 'Delivery canary receipt does not match receipt_canary_id'
         summary, ok = _delivery_view_summary(got)
         if ok:
             return summary, None, None
@@ -1903,6 +1955,29 @@ def verify_canary_upgrade(plan_id: str, bot: str, canary_id: str,
         if 'not found' in message or 'not a hermes profile' in message:
             raise b.BridgeError('Canary profile not found or not trusted') from None
         raise
+    if source_home == canary_home:
+        raise b.BridgeError('Canary profile must differ from source bot')
+
+    def marker_mismatch_payload(error='Canary upgrade marker does not match the rollout'):
+        return {
+            'bot': source,
+            'source_bot': source,
+            'canary_id': canary,
+            'plan_id': plan_id,
+            'code': 'marker_mismatch',
+            'error': error,
+            'applied': False,
+            'dry_run': dry_run,
+            'healthy': False,
+            'broad_rollout_allowed': False,
+            'plan': plan_summary,
+            'plan_summary': plan_summary,
+            'production_restart_required': False,
+            'production_restart_performed': False,
+            'fleet_rollout_performed': False,
+            'automatic_rollout_supported': False,
+            'observed_at': w.now(),
+        }
 
     def base_rollout_missing(code, error):
         return {
@@ -1934,23 +2009,8 @@ def verify_canary_upgrade(plan_id: str, bot: str, canary_id: str,
     try:
         marker = _read_marker(canary_home)
     except b.BridgeError:
-        return {
-            'bot': source,
-            'source_bot': source,
-            'canary_id': canary,
-            'plan_id': plan_id,
-            'code': 'marker_mismatch',
-            'error': 'Canary upgrade marker is unavailable or invalid',
-            'applied': False,
-            'dry_run': dry_run,
-            'healthy': False,
-            'broad_rollout_allowed': False,
-            'production_restart_required': False,
-            'production_restart_performed': False,
-            'fleet_rollout_performed': False,
-            'automatic_rollout_supported': False,
-            'observed_at': w.now(),
-        }
+        return marker_mismatch_payload(
+            'Canary upgrade marker is unavailable or invalid')
     with _read_store_rows(source, canary, plan_id) as rows:
         row = rows[0] if rows else None
     if row is None:
@@ -1962,33 +2022,24 @@ def verify_canary_upgrade(plan_id: str, bot: str, canary_id: str,
     if row['state'] not in ACTIVE_STATES or row['candidate_sha'] != candidate_sha:
         raise b.BridgeError('Canary upgrade rollout is inconsistent')
     if not _marker_matches_row(marker, row):
-        return {
-            'bot': source,
-            'source_bot': source,
-            'canary_id': canary,
-            'plan_id': plan_id,
-            'code': 'marker_mismatch',
-            'error': 'Canary upgrade marker does not match the rollout',
-            'applied': False,
-            'dry_run': dry_run,
-            'healthy': False,
-            'broad_rollout_allowed': False,
-            'plan': plan_summary,
-            'plan_summary': plan_summary,
-            'production_restart_required': False,
-            'production_restart_performed': False,
-            'fleet_rollout_performed': False,
-            'automatic_rollout_supported': False,
-            'observed_at': w.now(),
-        }
+        return marker_mismatch_payload()
 
     precheck = _static_precheck(canary_home)
     preview_receipt, preview_receipt_error, preview_receipt_message = _find_receipt(
         canary, receipt_canary_id)
     public_row = _row_public(row)
+    preview_receipt_safe = (
+        _sanitize_value(preview_receipt)
+        if isinstance(preview_receipt, dict) else preview_receipt)
     observed = w.now()
 
     if dry_run:
+        preview_allowed = bool(
+            public_row['broad_rollout_allowed']
+            and not isolation_problems
+            and precheck.get('static_inference_ready') is True
+            and isinstance(preview_receipt, dict)
+            and preview_receipt.get('verified') is True)
         return {
             'bot': source,
             'source_bot': source,
@@ -2011,13 +2062,12 @@ def verify_canary_upgrade(plan_id: str, bot: str, canary_id: str,
             'source_revision': source_rev,
             'source_unchanged': True,
             'precheck': precheck,
-            'latest_receipt': preview_receipt,
-            'receipt': preview_receipt,
+            'latest_receipt': preview_receipt_safe,
+            'receipt': preview_receipt_safe,
             'receipt_error': preview_receipt_error or '',
             'receipt_error_message': preview_receipt_message or '',
             'would_run_inference': True,
-            'broad_rollout_allowed': bool(
-                public_row['broad_rollout_allowed'] and not isolation_problems),
+            'broad_rollout_allowed': preview_allowed,
             'rollout': public_row,
             'production_restart_required': False,
             'production_restart_performed': False,
@@ -2077,39 +2127,10 @@ def verify_canary_upgrade(plan_id: str, bot: str, canary_id: str,
         try:
             marker_lock = _read_marker(canary_home)
         except b.BridgeError:
-            return {
-                'bot': source,
-                'source_bot': source,
-                'canary_id': canary,
-                'plan_id': plan_id,
-                'code': 'marker_mismatch',
-                'error': 'Canary upgrade marker is unavailable or invalid',
-                'applied': False,
-                'dry_run': False,
-                'healthy': False,
-                'broad_rollout_allowed': False,
-                'production_restart_required': False,
-                'production_restart_performed': False,
-                'fleet_rollout_performed': False,
-                'observed_at': w.now(),
-            }
+            return marker_mismatch_payload(
+                'Canary upgrade marker is unavailable or invalid')
         if not _marker_matches_row(marker_lock, current):
-            return {
-                'bot': source,
-                'source_bot': source,
-                'canary_id': canary,
-                'plan_id': plan_id,
-                'code': 'marker_mismatch',
-                'error': 'Canary upgrade marker does not match the rollout',
-                'applied': False,
-                'dry_run': False,
-                'healthy': False,
-                'broad_rollout_allowed': False,
-                'production_restart_required': False,
-                'production_restart_performed': False,
-                'fleet_rollout_performed': False,
-                'observed_at': w.now(),
-            }
+            return marker_mismatch_payload()
         isolation_lock, problems_lock = _isolation(
             source, source_home, canary, canary_home)
         precheck_lock = _static_precheck(canary_home)
@@ -2164,6 +2185,15 @@ def verify_canary_upgrade(plan_id: str, bot: str, canary_id: str,
             add_reason(receipt_error, receipt_message)
         elif not receipt_summary or not receipt_summary.get('verified'):
             add_reason('missing_receipt', 'No verified canary delivery receipt was found')
+
+        try:
+            marker_final = _read_marker(canary_home)
+        except b.BridgeError:
+            return marker_mismatch_payload(
+                'Canary upgrade marker is unavailable or invalid')
+        if not _marker_matches_row(marker_final, current):
+            return marker_mismatch_payload(
+                'Canary upgrade marker changed during verification')
 
         if _source_revision(source_home) != source_rev:
             return {
@@ -2438,7 +2468,8 @@ def rollback_canary_upgrade(bot: str, canary_id: str, plan_id: str = '',
     if not _marker_matches_row(marker, row):
         raise b.BridgeError('Canary upgrade marker does not match the rollout')
     try:
-        isolation, _problems = _isolation(source, source_home, canary, canary_home)
+        isolation, isolation_problems = _isolation(
+            source, source_home, canary, canary_home)
     except b.BridgeError:
         raise
     public_row = _row_public(row)
@@ -2472,7 +2503,8 @@ def rollback_canary_upgrade(bot: str, canary_id: str, plan_id: str = '',
             'before_state': row['state'],
             'state': row['state'],
             'healthy': row['healthy'],
-            'broad_rollout_allowed': public_row['broad_rollout_allowed'],
+            'broad_rollout_allowed': bool(
+                public_row['broad_rollout_allowed'] and not isolation_problems),
             'dry_run': True,
             'applied': False,
             'would_apply': True,
@@ -2731,6 +2763,8 @@ def get_canary_upgrade_status(bot: str, canary_id: str) -> dict:
         if 'not found' in message or 'not a hermes profile' in message:
             raise b.BridgeError('Canary profile not found or not trusted') from None
         raise
+    if source_home == canary_home:
+        raise b.BridgeError('Canary profile must differ from source bot')
     observed = w.now()
     source_rev_before = _source_revision(source_home)
 

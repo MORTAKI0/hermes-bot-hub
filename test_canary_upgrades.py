@@ -2174,6 +2174,321 @@ class CanaryUpgradeTests(CloneCanaryTests):
         self.assert_no_markers(self.audit_rows())
         self.assert_no_markers(SOURCE_SECRETS)
 
+    # ------------------------------------------------------------------ security review regressions
+    def test_policy_reserved_source_and_per_bot_canary_tier(self):
+        plan_id, canary_id = self.setup_rollout()
+        for reserved in ('default', 'hermes', 'test', 'tmp', 'root', 'sudo'):
+            with self.subTest(reserved=reserved):
+                self.upgrade_policy(allowed_bots=[reserved, canary_id])
+                with self.assertRaisesRegex(b.BridgeError, 'Invalid bot name'):
+                    cu.stage_canary_upgrade(plan_id, reserved, canary_id)
+        self.assertFalse((b.BASE / cu.STORE_NAME).exists())
+        self.assertFalse(self.marker_path().exists())
+        self.assertEqual(self.audit_rows(), [])
+        self.upgrade_policy(allowed_bots=['alpha', canary_id])
+
+        staged = self.stage(plan_id)
+        self.assertIs(staged['applied'], True)
+        self.seed_delivery_receipt(canary_id)
+        # Per-bot policy allowing only read on the canary denies stage/verify/rollback
+        # at their requested tier while read-only status remains allowed.
+        self.upgrade_policy(
+            allowed_bots=['alpha', canary_id],
+            allowed_tiers=['read', 'operate', 'admin'],
+            bots={canary_id: {'allowed_tiers': ['read']}})
+        before_denied = snapshot_tree(self.root)
+        with self.assertRaisesRegex(b.BridgeError, 'Policy denies the requested tier: admin'):
+            b.stage_canary_upgrade(plan_id, 'alpha', canary_id, approved=True, dry_run=False)
+        with self.assertRaisesRegex(b.BridgeError, 'Policy denies the requested tier: operate'):
+            b.verify_canary_upgrade(plan_id, 'alpha', canary_id, dry_run=False)
+        with self.assertRaisesRegex(b.BridgeError, 'Policy denies the requested tier: operate'):
+            b.rollback_canary_upgrade('alpha', canary_id, plan_id, dry_run=False)
+        with self.no_live():
+            allowed_status = b.get_canary_upgrade_status('alpha', canary_id)
+        self.assertIs(allowed_status['found'], True)
+        self.assertIs(allowed_status['read_only'], True)
+        rows = self.upgrade_rows(canary_id)
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]['state'], 'staged')
+        self.assertEqual(rows[0]['revision'], 1)
+        self.assertEqual(self.audit_rows()[-3]['action'], 'stage_canary_upgrade')
+        self.assertEqual(self.audit_rows()[-2]['action'], 'verify_canary_upgrade')
+        self.assertEqual(self.audit_rows()[-1]['action'], 'rollback_canary_upgrade')
+        for row in self.audit_rows()[-3:]:
+            self.assertEqual(row['outcome'], 'error')
+            self.assert_no_markers(row)
+        # Only the governed denial audit rows were added; state and marker are unchanged.
+        self.assertEqual(snapshot_tree(self.root)['profiles'], before_denied['profiles'])
+
+    def test_stage_marker_mismatch_no_writes_audit(self):
+        plan_id, canary_id = self.setup_rollout()
+        staged = self.stage(plan_id)
+        self.assertIs(staged['applied'], True)
+        marker = self.marker_path()
+        altered = json.loads(marker.read_bytes())
+        altered['state'] = 'tampered'
+        marker.write_text(json.dumps(altered))
+        os.chmod(marker, 0o600)
+        before = snapshot_tree(self.root)
+        audit_before = len(self.audit_rows())
+        with self.no_live():
+            mismatch = self.stage(plan_id)
+        self.assertEqual(mismatch['code'], 'marker_mismatch')
+        self.assertIs(mismatch['applied'], False)
+        self.assertIs(mismatch['would_apply'], False)
+        self.assertIs(mismatch['broad_rollout_allowed'], False)
+        self.assertEqual(snapshot_tree(self.root), before)
+        self.assertEqual(len(self.audit_rows()), audit_before)
+
+    def test_verify_preview_rechecks_current_static_and_receipt_health(self):
+        plan_id, canary_id = self.setup_rollout()
+        self.stage(plan_id)
+        self.seed_delivery_receipt(canary_id)
+        with self.no_live(), self.inference_patch():
+            healthy = b.verify_canary_upgrade(plan_id, 'alpha', canary_id, dry_run=False)
+        self.assertIs(healthy['healthy'], True)
+        with self.no_live():
+            preview_healthy = b.verify_canary_upgrade(plan_id, 'alpha', canary_id)
+        self.assertIs(preview_healthy['broad_rollout_allowed'], True)
+        self.assertIs(preview_healthy['applied'], False)
+
+        canary_home = b.PROFILES / canary_id
+        env_path = canary_home / '.env'
+        original_env = env_path.read_bytes()
+        env_path.write_text('API_SERVER_KEY=synthetic-valid-canary-key-0123456789\n')
+        os.chmod(env_path, 0o600)
+        before_static = snapshot_tree(self.root)
+        with self.no_live(), \
+                mock.patch.object(wave5, 'test_bot_inference',
+                                  side_effect=AssertionError('inference called')):
+            degraded = b.verify_canary_upgrade(plan_id, 'alpha', canary_id)
+        self.assertIs(degraded['broad_rollout_allowed'], False)
+        self.assertIs(degraded['applied'], False)
+        self.assertIs(degraded['precheck']['static_inference_ready'], False)
+        self.assertEqual(snapshot_tree(self.root), before_static)
+        env_path.write_bytes(original_env)
+        os.chmod(env_path, 0o600)
+
+        (b.BASE / dc.STORE_NAME).unlink()
+        before_receipt = snapshot_tree(self.root)
+        with self.no_live(), \
+                mock.patch.object(wave5, 'test_bot_inference',
+                                  side_effect=AssertionError('inference called')):
+            missing = b.verify_canary_upgrade(plan_id, 'alpha', canary_id)
+        self.assertIs(missing['broad_rollout_allowed'], False)
+        self.assertIs(missing['applied'], False)
+        self.assertEqual(missing['receipt_error'], 'missing_receipt')
+        self.assertEqual(snapshot_tree(self.root), before_receipt)
+
+    def test_verify_marker_tamper_during_probe_fails_closed_no_writes_audit(self):
+        plan_id, canary_id = self.setup_rollout()
+        self.stage(plan_id)
+        self.seed_delivery_receipt(canary_id)
+        rows_before = self.upgrade_rows(canary_id)
+        audit_before = len(self.audit_rows())
+        marker = self.marker_path()
+
+        async def mutate_marker(*args, **kwargs):
+            altered = json.loads(marker.read_bytes())
+            altered['state'] = 'tampered'
+            marker.write_text(json.dumps(altered))
+            os.chmod(marker, 0o600)
+            return self.inference_result()
+
+        with self.no_live(), \
+                mock.patch.object(wave5, 'test_bot_inference',
+                                  new=mock.AsyncMock(side_effect=mutate_marker)) as probe:
+            result = b.verify_canary_upgrade(plan_id, 'alpha', canary_id, dry_run=False)
+        probe.assert_awaited_once()
+        self.assertEqual(result['code'], 'marker_mismatch')
+        self.assertIs(result['applied'], False)
+        self.assertIs(result['dry_run'], False)
+        self.assertIs(result['healthy'], False)
+        self.assertIs(result['broad_rollout_allowed'], False)
+        self.assertEqual(self.upgrade_rows(canary_id), rows_before)
+        self.assertEqual(len(self.audit_rows()), audit_before)
+        self.assertEqual(self.audit_rows()[-1]['action'], 'stage_canary_upgrade')
+
+    def test_tampered_store_rows_fail_closed_and_redact_sensitive_keys(self):
+        plan_id, canary_id = self.setup_rollout()
+        self.stage(plan_id)
+        self.seed_delivery_receipt(canary_id)
+        with self.no_live(), self.inference_patch():
+            verified = b.verify_canary_upgrade(plan_id, 'alpha', canary_id, dry_run=False)
+        self.assertIs(verified['healthy'], True)
+
+        store = b.BASE / cu.STORE_NAME
+        def update_row(**fields):
+            db = sqlite3.connect(str(store))
+            try:
+                sets = ', '.join(f'{key}=?' for key in fields)
+                db.execute(
+                    f'UPDATE rollouts SET {sets} WHERE bot=? AND canary_id=? AND plan_id=?',
+                    (*fields.values(), 'alpha', canary_id, plan_id))
+                db.commit()
+            finally:
+                db.close()
+            os.chmod(store, 0o600)
+
+        # Valid evidence with sensitive-looking keys is redacted in status output.
+        update_row(
+            state='verified_healthy', healthy=1, verified_at='2026-01-01T00:00:00Z',
+            inference_json=json.dumps({
+                'executed': True, 'ready': True, 'api_credential_state': 'configured',
+                'api_key': 'tamper-super-secret-value',
+            }),
+            receipt_json=json.dumps({
+                'verified': True, 'secret_token': 'tamper-super-secret-value',
+            }),
+            blocked_reasons_json='[]')
+        before_status = snapshot_tree(self.root)
+        with self.no_live():
+            status = b.get_canary_upgrade_status('alpha', canary_id)
+        self.assertIs(status['found'], True)
+        self.assertIs(status['read_only'], True)
+        self.assertNotIn('tamper-super-secret-value', json.dumps(status))
+        self.assertEqual(status['rollout']['inference']['api_key'], '[REDACTED]')
+        self.assertEqual(status['rollout']['receipt']['secret_token'], '[REDACTED]')
+        self.assertEqual(status['rollout']['inference']['api_credential_state'], 'configured')
+        self.assertEqual(snapshot_tree(self.root), before_status)
+
+        # Tampered verified_healthy rows without receipt/inference evidence fail closed.
+        for label, fields in (
+                ('missing_evidence', dict(
+                    state='verified_healthy', healthy=1, verified_at='',
+                    inference_json='', receipt_json='', blocked_reasons_json='[]')),
+                ('empty_evidence', dict(
+                    state='verified_healthy', healthy=1, verified_at='2026-01-01T00:00:00Z',
+                    inference_json='{}', receipt_json='{}', blocked_reasons_json='[]')),
+                ('blocked_without_reason', dict(
+                    state='blocked_unhealthy', healthy=0, verified_at='2026-01-01T00:00:00Z',
+                    inference_json='', receipt_json='', blocked_reasons_json='[]'))):
+            with self.subTest(case=label):
+                # Directly write the tampered row.
+                db = sqlite3.connect(str(store))
+                try:
+                    db.execute(
+                        'UPDATE rollouts SET state=?, healthy=?, verified_at=?, '
+                        'inference_json=?, receipt_json=?, blocked_reasons_json=? '
+                        'WHERE bot=? AND canary_id=? AND plan_id=?',
+                        (fields['state'], fields['healthy'], fields['verified_at'],
+                         fields['inference_json'], fields['receipt_json'],
+                         fields['blocked_reasons_json'], 'alpha', canary_id, plan_id))
+                    db.commit()
+                finally:
+                    db.close()
+                os.chmod(store, 0o600)
+                before_tamper = snapshot_tree(self.root)
+                with self.no_live():
+                    degraded = b.get_canary_upgrade_status('alpha', canary_id)
+                self.assertIs(degraded['found'], False)
+                self.assertEqual(degraded['code'], 'store_unavailable')
+                self.assertIsNone(degraded['rollout'])
+                with self.assertRaisesRegex(
+                        b.BridgeError, 'Canary upgrade store is unavailable'):
+                    cu.verify_canary_upgrade(plan_id, 'alpha', canary_id)
+                self.assertEqual(snapshot_tree(self.root), before_tamper)
+
+    def test_untrusted_store_file_metrics_sidecar_and_base_rejected(self):
+        plan_id, canary_id = self.setup_rollout()
+        self.stage(plan_id)
+        store = b.BASE / cu.STORE_NAME
+
+        os.chmod(store, 0o644)
+        before_mode = snapshot_tree(self.root)
+        with self.no_live():
+            bad_mode = b.get_canary_upgrade_status('alpha', canary_id)
+        self.assertEqual(bad_mode['code'], 'store_unavailable')
+        with self.assertRaisesRegex(
+                b.BridgeError, 'Refusing canary upgrade store: untrusted file'):
+            cu.verify_canary_upgrade(plan_id, 'alpha', canary_id)
+        self.assertEqual(snapshot_tree(self.root), before_mode)
+        os.chmod(store, 0o600)
+
+        extra_link = self.root / 'store-hardlink'
+        os.link(store, extra_link)
+        before_link = snapshot_tree(self.root)
+        with self.no_live():
+            linked = b.get_canary_upgrade_status('alpha', canary_id)
+        self.assertEqual(linked['code'], 'store_unavailable')
+        with self.assertRaisesRegex(
+                b.BridgeError, 'Refusing canary upgrade store: untrusted file'):
+            cu.stage_canary_upgrade(plan_id, 'alpha', canary_id)
+        self.assertEqual(snapshot_tree(self.root), before_link)
+        extra_link.unlink()
+
+        sidecar = Path(str(store) + '-wal')
+        target = self.root / 'wal-secret-target'
+        target.write_text('sidecar-secret-value')
+        sidecar.symlink_to(target)
+        before_sidecar = snapshot_tree(self.root)
+        with self.no_live():
+            bad_sidecar = b.get_canary_upgrade_status('alpha', canary_id)
+        self.assertEqual(bad_sidecar['code'], 'store_unavailable')
+        self.assertNotIn('sidecar-secret-value', json.dumps(bad_sidecar))
+        with self.assertRaisesRegex(
+                b.BridgeError, 'Refusing canary upgrade store: untrusted file'):
+            cu.verify_canary_upgrade(plan_id, 'alpha', canary_id)
+        self.assertEqual(snapshot_tree(self.root), before_sidecar)
+        sidecar.unlink()
+
+        os.chmod(b.BASE, 0o770)
+        before_base = snapshot_tree(self.root)
+        with self.no_live():
+            bad_base = b.get_canary_upgrade_status('alpha', canary_id)
+        self.assertEqual(bad_base['code'], 'store_unavailable')
+        with self.assertRaises(b.BridgeError):
+            cu.stage_canary_upgrade(plan_id, 'alpha', canary_id)
+        self.assertEqual(snapshot_tree(self.root), before_base)
+        os.chmod(b.BASE, 0o700)
+
+    def test_receipt_canary_id_mismatch_blocks_broad_rollout(self):
+        plan_id, canary_id = self.setup_rollout()
+        self.stage(plan_id)
+        self.seed_delivery_receipt(canary_id)
+        real = dc.get_delivery_canary(canary_id, canary_id)
+        mismatched = dict(
+            real, found=True, canary_id='other-canary',
+            receipts=[dict(item, canary_id='other-canary')
+                      for item in real.get('receipts', [])],
+            reconciled_receipt=(
+                dict(real['reconciled_receipt'], canary_id='other-canary')
+                if isinstance(real.get('reconciled_receipt'), dict) else None))
+        with self.no_live(), self.inference_patch(), \
+                mock.patch.object(dc, 'get_delivery_canary', return_value=mismatched):
+            result = b.verify_canary_upgrade(
+                plan_id, 'alpha', canary_id, receipt_canary_id=canary_id,
+                dry_run=False)
+        self.assertEqual(result['state'], 'blocked_unhealthy')
+        self.assertIs(result['healthy'], False)
+        self.assertIs(result['broad_rollout_allowed'], False)
+        self.assertEqual(result['blocked_reason_codes'], ['receipt_canary_mismatch'])
+        self.assertEqual(result['broad_rollout_block_reason'], 'receipt_canary_mismatch')
+        self.assertIs(result['receipt']['verified'], False)
+        self.assertEqual(self.audit_rows()[-1]['outcome'], 'receipt_canary_mismatch')
+        self.assertEqual(
+            json.loads(self.upgrade_rows(canary_id)[0]['blocked_reasons_json'])[0]['code'],
+            'receipt_canary_mismatch')
+
+    def test_rollback_preview_blocks_broad_when_canary_drifts(self):
+        plan_id, canary_id = self.setup_rollout()
+        self.stage(plan_id)
+        self.seed_delivery_receipt(canary_id)
+        with self.no_live(), self.inference_patch():
+            self.assertIs(b.verify_canary_upgrade(
+                plan_id, 'alpha', canary_id, dry_run=False)['healthy'], True)
+        parked = b.PROFILES / canary_id / 'gateway.parked'
+        parked.unlink()
+        before = snapshot_tree(self.root)
+        with self.no_live():
+            preview = b.rollback_canary_upgrade('alpha', canary_id, plan_id)
+        self.assertIs(preview['dry_run'], True)
+        self.assertIs(preview['applied'], False)
+        self.assertIs(preview['canary_isolated'], False)
+        self.assertIs(preview['broad_rollout_allowed'], False)
+        self.assertEqual(preview['state'], 'verified_healthy')
+        self.assertEqual(snapshot_tree(self.root), before)
+
     # ------------------------------------------------------------------ MCP catalog
     def test_mcp_catalog_includes_canary_upgrade_tools_schemas_and_tiers(self):
         tools = {tool.name: tool for tool in asyncio.run(b.mcp.list_tools())}
