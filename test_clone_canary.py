@@ -1293,6 +1293,202 @@ class CloneCanaryTests(Wave1Tests):
         self.assertEqual(snapshot_tree(b.BASE), before)
         os.chmod(b.BASE, 0o700)
 
+    def test_rollback_partial_failure_removes_native_secrets_and_state(self):
+        self.seed_source()
+        source_before = snapshot_tree(self.home)
+        # Simulate a native create that published full placeholder/credential state
+        # before failing, including a state symlink and an enabled routine.
+        outside = self.root / 'outside-secret'
+        outside.write_text('outside-secret-value')
+        def create_then_fail(name, title, description, soul):
+            home = self.root / 'profiles' / name
+            self._native_create(dict(
+                name=name, title=title, description=description, soul=soul))
+            (home / 'jobs-extra').mkdir()
+            cron = home / 'cron'
+            (cron / 'jobs.json').write_text(json.dumps({'jobs': [dict(
+                id='partial-enabled', enabled=True, paused=False,
+                deliver='discord:secret-destination')]}))
+            (home / 'memories').mkdir()
+            (home / 'memories' / 'm.md').write_text('source-memory-secret-888')
+            (home / 'skills').mkdir()
+            (home / 'skills' / 's.md').write_text('source-skill-secret-777')
+            (home / 'plugins').mkdir()
+            (home / 'plugins' / 'p.txt').write_text('source-plugin-secret-999')
+            (home / 'gateway_state.json').write_text('{"served_profiles":["x"]}')
+            (home / 'state.db-wal').write_text('native-state-secret-fff')
+            (home / '.env').unlink()
+            (home / '.env').symlink_to(outside)
+            raise RuntimeError('partial create sk-partial-rollback-secret')
+        with mock.patch.object(b.create_bot, '__wrapped__', side_effect=create_then_fail):
+            result = self.apply_clone('canary-rollback')
+        self.assertFalse(result['applied'])
+        self.assertEqual(result['code'], 'clone_partial_failure')
+        self.assertTrue(result['clone_parked'])
+        self.assertNotIn('sk-partial-rollback-secret', json.dumps(result))
+        home = b.PROFILES / 'canary-rollback'
+        marker = home / 'gateway.parked'
+        self.assertTrue(marker.is_file())
+        self.assertEqual(stat.S_IMODE(marker.lstat().st_mode), 0o600)
+        for name in ('.env', 'auth.json', 'state.db', 'state.db-wal',
+                     'sessions', 'skills', 'memories', 'plugins',
+                     'gateway_state.json'):
+            self.assertFalse((home / name).exists() or (home / name).is_symlink(), name)
+        self.assertEqual(outside.read_text(), 'outside-secret-value')
+        jobs = json.loads((home / 'cron' / 'jobs.json').read_text())['jobs']
+        self.assertTrue(all(j['enabled'] is False and j['paused'] is True for j in jobs))
+        self.assertFalse(
+            [r for r in self.audit_rows()
+             if r['action'] == 'clone_bot_to_canary'
+             and r['bot'] == 'canary-rollback' and r['outcome'] == 'success'])
+        self.assertEqual(snapshot_tree(self.home), source_before)
+
+    def test_success_removes_native_state_dirs_and_scrubs_inherited_config_secrets(self):
+        self.seed_source()
+        def create_with_defaults(payload):
+            result = self._native_create(payload)
+            home = b.PROFILES / payload['name']
+            cfg = json.loads((home / 'config.yaml').read_text())
+            cfg.update({
+                'credentials': {'token': 'native-credential-secret'},
+                'providers': {'old': {'base_url': 'https://x.invalid?token=u'}},
+                'custom_endpoint': 'https://x.invalid?token=e',
+                'platforms': {'telegram': {'token': 'native-channel-secret'}},
+                'harmless': {'nested': 1},
+            })
+            (home / 'config.yaml').write_text(json.dumps(cfg))
+            for directory in ('skills', 'memories', 'plugins'):
+                folder = home / directory
+                folder.mkdir(exist_ok=True)
+                (folder / 'secret.txt').write_text('source-skill-secret-777')
+            (home / 'gateway_state.json').write_text('{"served_profiles":["x"]}')
+            return result
+        self.create_hook = create_with_defaults
+        result = self.apply_clone('canary-scrub')
+        self.assertTrue(result['applied'])
+        home = b.PROFILES / 'canary-scrub'
+        for name in ('skills', 'memories', 'plugins', 'sessions',
+                     'gateway_state.json', '.env', 'auth.json', 'state.db'):
+            self.assertFalse((home / name).exists() or (home / name).is_symlink(), name)
+        config = self.load(home / 'config.yaml')
+        self.assertEqual(config.get('harmless'), {'nested': 1})
+        self.assertEqual(config.get('other'), 42)
+        for key in ('credentials', 'providers', 'custom_endpoint', 'platforms',
+                    'mcp_servers', 'mcp', 'base_url'):
+            self.assertNotIn(key, config)
+        dump = json.dumps(result) + json.dumps(config)
+        for secret in ('native-credential-secret', 'native-channel-secret',
+                       'native-base-url-secret-iii'):
+            self.assertNotIn(secret, dump)
+        self.assert_no_secrets(result)
+
+    def test_copy_rejects_control_surrogate_and_unicode_unsafe_values(self):
+        self.seed_source()
+        core = cc.clone_bot_to_canary
+        before = snapshot_tree(self.root)
+        for title in ('bad\x00title', 'bad\x1ftitle', 'bad\ud800title', 'bad\ntitle'):
+            with self.subTest(title=title):
+                with self.assertRaises(b.BridgeError):
+                    core('alpha', 'canary-one', title=title)
+        self.assertEqual(snapshot_tree(self.root), before)
+        invalid_sources = (
+            dict(title='bad\x00title'),
+            dict(description='bad\x01description'),
+            dict(config={'model': {'provider': 'old', 'default': 'bad\rmodel'}}),
+            dict(config={'model': {'provider': 'old', 'default': 'bad\ud800model'}}),
+        )
+        for kwargs in invalid_sources:
+            with self.subTest(kwargs=kwargs):
+                self.seed_source(**kwargs)
+                before = snapshot_tree(self.root)
+                with self.assertRaises(b.BridgeError):
+                    core('alpha', 'canary-one')
+                self.assertEqual(snapshot_tree(self.root), before)
+                self.assertFalse(b.BASE.exists())
+                self.assertFalse((b.PROFILES / 'canary-one').exists())
+        # Invalid UTF-8 in SOUL is decoded with surrogateescape and must fail closed.
+        self.seed_source()
+        (self.home / 'SOUL.md').write_bytes(b'bad \xff soul')
+        before = snapshot_tree(self.root)
+        with self.assertRaises(b.BridgeError):
+            core('alpha', 'canary-one')
+        self.assertEqual(snapshot_tree(self.root), before)
+        self.assertFalse(b.BASE.exists())
+        self.assertFalse((b.PROFILES / 'canary-one').exists())
+        # Valid Unicode remains accepted and round-trips safely.
+        self.seed_source(title='Ünicode 😀', description='desc line1\nline2')
+        preview = core('alpha', 'canary-one')
+        self.assertEqual(preview['preview']['title'], 'Ünicode 😀')
+        self.assertFalse(b.BASE.exists())
+
+    def test_model_policy_checks_source_and_canary_and_tombstone_race_is_safe(self):
+        self.seed_source()
+        self.clone_policy(allowed_models={'alpha': [], 'canary-one': ['old/*']})
+        before = snapshot_tree(self.root)
+        with self.assertRaisesRegex(b.BridgeError, 'Policy denies this provider/model'):
+            cc.clone_bot_to_canary('alpha', 'canary-one')
+        self.assertEqual(snapshot_tree(self.root), before)
+        self.assertFalse((b.BASE / 'audit.jsonl').exists())
+        # A concurrent duplicate error must not park or modify another profile.
+        self.policy()
+        self.clone_policy(allowed_models=['old/*'])
+        def create_other_then_duplicate(name, title, description, soul):
+            other = b.PROFILES / name
+            other.mkdir()
+            (other / 'profile.yaml').write_text('{}')
+            (other / 'config.yaml').write_text(json.dumps({'other': 7}))
+            (other / 'SOUL.md').write_text('other soul')
+            raise b.BridgeError(f'Hermes profile already exists: {name}')
+        with mock.patch.object(b.create_bot, '__wrapped__',
+                               side_effect=create_other_then_duplicate):
+            with self.assertRaisesRegex(b.BridgeError, 'already exists'):
+                self.apply_clone('canary-race-dup')
+        other = b.PROFILES / 'canary-race-dup'
+        self.assertFalse((other / 'gateway.parked').exists())
+        self.assertEqual(self.load(other / 'config.yaml'), {'other': 7})
+        self.assertEqual((other / 'SOUL.md').read_text(), 'other soul')
+
+    def test_parked_marker_permissions_and_jobs_degrade_get_safely(self):
+        self.seed_source()
+        self.apply_clone()
+        home = b.PROFILES / 'canary-one'
+        marker = home / 'gateway.parked'
+        os.chmod(marker, 0o644)
+        got = b.get_bot_canary_clone('alpha', 'canary-one')
+        self.assertIs(got['parked'], False)
+        self.assertIs(got['isolated'], False)
+        os.chmod(marker, 0o600)
+        self.assertTrue(b.get_bot_canary_clone('alpha', 'canary-one')['isolated'])
+        # Malformed jobs degrade to isolated False without raising or leaking secrets.
+        jobs_path = home / 'cron' / 'jobs.json'
+        jobs_path.write_text('{not-json')
+        before = snapshot_tree(self.root)
+        got = b.get_bot_canary_clone('alpha', 'canary-one')
+        self.assertTrue(got['found'])
+        self.assertIs(got['isolated'], False)
+        self.assertIs(got['jobs'].get('unavailable'), True)
+        self.assertEqual(snapshot_tree(self.root), before)
+
+    def test_manifest_poisoned_timestamp_degrades_fail_closed(self):
+        self.seed_source()
+        self.apply_clone()
+        store = b.BASE / cc.STORE_NAME
+        db = sqlite3.connect(str(store))
+        try:
+            db.execute("UPDATE canary_clones SET cloned_at=? WHERE canary_id='canary-one'",
+                       ('sk-poisoned-timestamp-secret',))
+            db.commit()
+        finally:
+            db.close()
+        before = snapshot_tree(self.root)
+        got = b.get_bot_canary_clone('alpha', 'canary-one')
+        self.assertTrue(got['found'])
+        self.assertIs(got['isolated'], False)
+        self.assertIsNone(got['manifest'])
+        self.assertEqual(got['manifest_status'], 'unavailable')
+        self.assertNotIn('sk-poisoned-timestamp-secret', json.dumps(got))
+        self.assertEqual(snapshot_tree(self.root), before)
+
     # ------------------------------------------------------------------ catalog
     def test_mcp_catalog_includes_clone_tools_schemas_and_tiers(self):
         tools = {tool.name: tool for tool in asyncio.run(b.mcp.list_tools())}

@@ -12,6 +12,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import sqlite3
 import stat
 
@@ -28,7 +29,28 @@ MAX_TOOLSET_NAME_CHARS = 128
 MAX_PLATFORM_ITEMS = 64
 MAX_PROVIDER_CHARS = 200
 STORE_NAME = 'canary_clones.db'
-HEX64_RE = __import__('re').compile(r'[0-9a-f]{64}\Z')
+HEX64_RE = re.compile(r'[0-9a-f]{64}\Z')
+CLONED_AT_RE = re.compile(
+    r'[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}'
+    r'(?:\.[0-9]+)?(?:Z|[+-][0-9]{2}:[0-9]{2})\Z')
+UNSAFE_TOOLSET_NAME_RE = re.compile(
+    r'(?i)(^|[._:-])(mcp|credential|credentials|secret|secrets|token|tokens|'
+    r'api[_-]?key|apikey|password|passwd|auth|authorization)([._:-]|$)')
+FORBIDDEN_CLONE_FILES = (
+    '.env', 'auth.json', 'state.db', 'state.db-wal', 'state.db-shm', 'state.db-journal',
+    'hermes_state.db', 'hermes_state.db-wal', 'hermes_state.db-shm', 'hermes_state.db-journal',
+    'gateway.pid', 'gateway_state.json', 'processes.json', 'gateway.lock',
+)
+FORBIDDEN_CLONE_DIRS = ('sessions', 'skills', 'memories', 'plugins')
+_SENSITIVE_CONFIG_KEY_EXACT = frozenset({
+    'platforms', 'gateway', 'channels', 'mcp', 'mcp_servers', 'credentials',
+    'secrets', 'tokens', 'auth', 'providers', 'custom_endpoints',
+})
+_SENSITIVE_CONFIG_KEY_RE = re.compile(
+    r'(?i)(^|[_-])(mcp|credential|credentials|secret|secrets|token|tokens|'
+    r'api[_-]?key|apikey|password|passwd|auth|authorization|bearer|base[_-]?url|'
+    r'endpoints?|urls?|uris?|webhooks?|destinations?|deliver|delivery|'
+    r'providers?|channels?|gateway)([_-]|$)')
 
 STORE_SCHEMA = '''
 CREATE TABLE IF NOT EXISTS canary_clones (
@@ -83,10 +105,27 @@ def _validate_fields(fields):
     return selected
 
 
+def _validate_safe_text(value, label, *, multiline=False):
+    if not isinstance(value, str):
+        raise b.BridgeError(f'{label} must be a string')
+    try:
+        value.encode('utf-8')
+    except UnicodeEncodeError:
+        raise b.BridgeError(f'Invalid characters in {label}') from None
+    for char in value:
+        code = ord(char)
+        if code == 0 or 0xD800 <= code <= 0xDFFF or 0x7F <= code <= 0x9F:
+            raise b.BridgeError(f'Invalid characters in {label}')
+        if code < 32 and not (multiline and char in '\n\r\t'):
+            raise b.BridgeError(f'Invalid characters in {label}')
+    return value
+
+
 def _validate_title(title):
     if not isinstance(title, str):
         raise b.BridgeError('title must be a string')
     b._validate_profile_fields(title, None, None, None)
+    _validate_safe_text(title, 'title', multiline=False)
     return title.strip()
 
 
@@ -125,7 +164,8 @@ def _sanitize_names(value, label, warnings):
             truncated = True
             break
         if (not isinstance(item, str) or not item or len(item) > MAX_TOOLSET_NAME_CHARS
-                or not wave6.identifier(item) or w.redact(item) != item):
+                or not wave6.identifier(item) or w.redact(item) != item
+                or UNSAFE_TOOLSET_NAME_RE.search(item)):
             dropped += 1
             continue
         if item in seen:
@@ -209,7 +249,7 @@ def _empty_toolsets():
     )
 
 
-def _resolve_route(route, selected, canary_id, warnings):
+def _resolve_route(route, selected, canary_id, source_name, warnings):
     src_provider = route.get('provider') if isinstance(route.get('provider'), str) else ''
     src_model = route.get('model') if isinstance(route.get('model'), str) else ''
     include_model = 'model' in selected
@@ -223,9 +263,12 @@ def _resolve_route(route, selected, canary_id, warnings):
                 or any(char in chosen_provider for char in '\r\n\x00')
                 or not wave6.identifier(chosen_provider)):
             raise b.BridgeError('Invalid provider')
+        _validate_safe_text(chosen_provider, 'provider', multiline=False)
     if chosen_model:
         b._validate_profile_fields(None, None, None, chosen_model)
-        if not w.model_allowed(canary_id, chosen_provider, chosen_model):
+        _validate_safe_text(chosen_model, 'model', multiline=False)
+        if (not w.model_allowed(source_name, chosen_provider, chosen_model)
+                or not w.model_allowed(canary_id, chosen_provider, chosen_model)):
             raise b.BridgeError('Policy denies this provider/model')
         if include_model and not include_provider and src_provider.strip():
             warnings.append(
@@ -424,7 +467,7 @@ def _manifest_from_row(row):
                 or not isinstance(source_revision, str) or not HEX64_RE.fullmatch(source_revision)
                 or not isinstance(clone_revision, str) or not HEX64_RE.fullmatch(clone_revision)):
             raise ValueError()
-        if (not isinstance(cloned_at, str) or not 1 <= len(cloned_at) <= 64
+        if (not isinstance(cloned_at, str) or not CLONED_AT_RE.fullmatch(cloned_at)
                 or not isinstance(revision, int) or isinstance(revision, bool) or revision < 1):
             raise ValueError()
         return dict(
@@ -615,6 +658,7 @@ def _parked_present(home):
         stat.S_ISREG(info.st_mode)
         and info.st_uid == os.getuid()
         and info.st_nlink == 1
+        and stat.S_IMODE(info.st_mode) == 0o600
     )
 
 
@@ -633,8 +677,12 @@ def _unlink_trusted_file(path):
         info = path.lstat()
     except FileNotFoundError:
         return False
-    if (stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode)
-            or info.st_uid != os.getuid() or info.st_nlink != 1):
+    if info.st_uid != os.getuid():
+        raise b.BridgeError('Refusing untrusted clone file')
+    if stat.S_ISLNK(info.st_mode):
+        path.unlink()
+        return True
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
         raise b.BridgeError('Refusing untrusted clone file')
     path.unlink()
     return True
@@ -645,8 +693,11 @@ def _remove_trusted_tree(path):
         info = path.lstat()
     except FileNotFoundError:
         return
-    if stat.S_ISLNK(info.st_mode) or info.st_uid != os.getuid():
+    if info.st_uid != os.getuid():
         raise b.BridgeError('Refusing untrusted clone directory')
+    if stat.S_ISLNK(info.st_mode):
+        path.unlink()
+        return
     if stat.S_ISDIR(info.st_mode):
         for child in list(path.iterdir()):
             _remove_trusted_tree(child)
@@ -658,12 +709,29 @@ def _remove_trusted_tree(path):
 
 
 def _remove_forbidden_clone_files(home):
-    for name in ('.env', 'auth.json', 'state.db', 'state.db-wal', 'state.db-shm',
-                 'hermes_state.db'):
+    try:
+        info = home.lstat()
+    except OSError:
+        raise b.BridgeError('Cannot inspect clone profile') from None
+    if (stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode)
+            or info.st_uid != os.getuid()):
+        raise b.BridgeError('Refusing untrusted clone directory')
+    for name in FORBIDDEN_CLONE_FILES:
         _unlink_trusted_file(home / name)
-    sessions = home / 'sessions'
-    if sessions.exists() or sessions.is_symlink():
-        _remove_trusted_tree(sessions)
+    for name in FORBIDDEN_CLONE_DIRS:
+        path = home / name
+        if path.exists() or path.is_symlink():
+            _remove_trusted_tree(path)
+
+
+def _forbidden_clone_entries(home):
+    found = {}
+    for name in FORBIDDEN_CLONE_FILES:
+        found[name] = _present(home / name)
+    for name in FORBIDDEN_CLONE_DIRS:
+        path = home / name
+        found[name] = _present(path)
+    return found
 
 
 def _disable_jobs(home):
@@ -719,7 +787,9 @@ def _jobs_summary(home):
     return dict(total=total, enabled=enabled, disabled=total - enabled)
 
 
-def _safe_park_and_disable(home):
+def _safe_park_and_disable(home, *, protected_home=None):
+    if protected_home is not None and home == protected_home:
+        return False
     try:
         info = home.lstat()
     except OSError:
@@ -733,18 +803,48 @@ def _safe_park_and_disable(home):
     except Exception:
         parked = False
     try:
+        _remove_forbidden_clone_files(home)
+    except Exception:
+        parked = False
+    try:
+        cron_path = home / 'cron'
+        try:
+            cron_info = cron_path.lstat()
+        except FileNotFoundError:
+            cron_info = None
+        if (cron_info is not None and stat.S_ISLNK(cron_info.st_mode)
+                and cron_info.st_uid == os.getuid()):
+            cron_path.unlink()
+    except Exception:
+        parked = False
+    try:
         _disable_jobs(home)
     except Exception:
         try:
             cron = w.cron_home(home)
             path = cron / 'jobs.json'
-            if path.exists() or path.is_symlink():
+            if path.is_symlink():
+                link_info = path.lstat()
+                if link_info.st_uid == os.getuid():
+                    path.unlink()
+            elif path.exists():
                 info = path.lstat()
-                if (stat.S_ISREG(info.st_mode) and not stat.S_ISLNK(info.st_mode)
-                        and info.st_uid == os.getuid() and info.st_nlink == 1):
+                if (stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid()
+                        and info.st_nlink == 1):
                     b._atomic_write_text(path, '[]\n', 0o600)
         except Exception:
             pass
+    try:
+        if any(_forbidden_clone_entries(home).values()):
+            parked = False
+    except Exception:
+        parked = False
+    try:
+        jobs = _jobs_summary(home)
+        if jobs.get('enabled') != 0:
+            parked = False
+    except Exception:
+        parked = False
     return parked
 
 
@@ -803,6 +903,9 @@ def _apply_profile_fields(home, ctx):
         elif 'description' in meta:
             meta.pop('description', None)
             changed = True
+    elif 'description' in meta:
+        meta.pop('description', None)
+        changed = True
     if changed or not meta_path.exists():
         yaml_text = wave3.dump_yaml(meta)
         b._atomic_write_text(meta_path, yaml_text, 0o600)
@@ -818,12 +921,40 @@ def _apply_profile_fields(home, ctx):
         _unlink_trusted_file(soul_path)
 
 
+def _sensitive_config_key(key):
+    if not isinstance(key, str):
+        return False
+    if key in ('enabled_toolsets', 'platform_toolsets', 'disabled_toolsets', 'agent', 'model'):
+        return False
+    normalized = key.strip().lower().replace('-', '_')
+    if normalized in _SENSITIVE_CONFIG_KEY_EXACT:
+        return True
+    return bool(_SENSITIVE_CONFIG_KEY_RE.search(normalized))
+
+
+def _scrub_config_value(value, depth=0):
+    if depth > 32:
+        raise _PostFailure('Invalid clone configuration')
+    if isinstance(value, dict):
+        cleaned = {}
+        for key, item in value.items():
+            if _sensitive_config_key(key):
+                continue
+            cleaned[key] = _scrub_config_value(item, depth + 1)
+        return cleaned
+    if isinstance(value, list):
+        return [_scrub_config_value(item, depth + 1) for item in value]
+    return value
+
+
 def _apply_config(home, ctx):
     selected = ctx['selected_fields']
     config = wave6.load_config(home)
     if not isinstance(config, dict):
         raise _PostFailure('Invalid clone configuration')
-    changed = False
+    cleaned = _scrub_config_value(config)
+    changed = cleaned != config
+    config = cleaned
     for forbidden in ('mcp_servers', 'mcp'):
         if forbidden in config:
             config.pop(forbidden, None)
@@ -850,14 +981,29 @@ def _apply_config(home, ctx):
         if present['enabled']:
             config['enabled_toolsets'] = list(toolsets['enabled_toolsets'])
             changed = True
+        elif 'enabled_toolsets' in config:
+            config.pop('enabled_toolsets', None)
+            changed = True
         if present['platform']:
             config['platform_toolsets'] = {
                 platform: list(items)
                 for platform, items in toolsets['platform_toolsets'].items()
             }
             changed = True
+        elif 'platform_toolsets' in config:
+            config.pop('platform_toolsets', None)
+            changed = True
         if present['disabled']:
             config['disabled_toolsets'] = list(toolsets['disabled_toolsets'])
+            changed = True
+        elif 'disabled_toolsets' in config:
+            config.pop('disabled_toolsets', None)
+            changed = True
+        agent_cfg = config.get('agent')
+        if isinstance(agent_cfg, dict) and 'disabled_toolsets' in agent_cfg:
+            agent_cfg = dict(agent_cfg)
+            agent_cfg.pop('disabled_toolsets', None)
+            config['agent'] = agent_cfg
             changed = True
         if present['agent_disabled']:
             agent_cfg = config.get('agent')
@@ -893,11 +1039,18 @@ def _collect(bot, canary_id, fields, title):
     selected = _validate_fields(fields)
     title_override = _validate_title(title) or None
     canary = b._new_profile_id(canary_id)
-    source_name, source_home = b._profile_home(bot)
-    if canary == source_name:
-        raise b.BridgeError('Canary profile must differ from source bot')
+    if not isinstance(bot, str):
+        raise b.BridgeError('Bot name must be a string')
+    source_name = bot.strip().lower()
+    if not b.PROFILE_ID.fullmatch(source_name) or source_name == 'default':
+        raise b.BridgeError(
+            'Invalid bot name. Use a Hermes profile id: lowercase letters, digits, '
+            "'-' or '_' (1-64 characters).")
     creation_cfg = w.authorize_bot_creation(canary)
     w.authorize(source_name, 'admin')
+    if canary == source_name:
+        raise b.BridgeError('Canary profile must differ from source bot')
+    source_name, source_home = b._profile_home(source_name)
     target_home = b.PROFILES / canary
     if target_home.exists() or target_home.is_symlink():
         raise b.BridgeError(f'Hermes profile already exists: {canary}')
@@ -916,12 +1069,15 @@ def _collect(bot, canary_id, fields, title):
     toolsets, present = _extract_toolsets(config, warnings)
     if 'title' in selected and src_title is not None:
         b._validate_profile_fields(src_title, None, None, None)
+        _validate_safe_text(src_title, 'title', multiline=False)
     if 'description' in selected and src_desc is not None:
         b._validate_profile_fields(None, src_desc, None, None)
+        _validate_safe_text(src_desc, 'description', multiline=True)
     if 'soul' in selected and src_soul is not None:
         b._validate_profile_fields(None, None, src_soul, None)
+        _validate_safe_text(src_soul, 'soul', multiline=True)
     target_model, target_provider = _resolve_route(
-        route, selected, canary, warnings)
+        route, selected, canary, source_name, warnings)
     if w.profile_revision(source_home) != source_revision:
         raise b.BridgeError('Source profile changed while reading; retry')
     effective_title = title_override
@@ -1000,8 +1156,10 @@ def _apply(ctx):
                     source_revision=current_rev,
                 )
             if (ctx['target_model'] is not None
-                    and not w.model_allowed(
-                        canary, ctx['target_provider'], ctx['target_model'])):
+                    and (not w.model_allowed(
+                        source_name, ctx['target_provider'], ctx['target_model'])
+                         or not w.model_allowed(
+                             canary, ctx['target_provider'], ctx['target_model']))):
                 raise b.BridgeError('Policy denies this provider/model')
             create_title = ctx['effective_title'] or canary
             create_description = (
@@ -1010,15 +1168,35 @@ def _apply(ctx):
             try:
                 created = b.create_bot.__wrapped__(
                     canary, create_title, create_description, create_soul)
-            except Exception:
+            except Exception as exc:
+                message = str(exc).lower()
+                if 'already exists' in message or 'profile was deleted' in message:
+                    if 'profile was deleted' in message:
+                        raise b.BridgeError(
+                            f'Refusing {canary}: the profile was deleted') from None
+                    raise b.BridgeError(
+                        f'Hermes profile already exists: {canary}') from None
                 if target_home.exists() or target_home.is_symlink():
-                    parked = _safe_park_and_disable(target_home)
+                    parked = _safe_park_and_disable(
+                        target_home, protected_home=source_home)
                     return _partial_failure(
                         ctx, 'Clone creation was incomplete; the clone is parked', parked)
                 raise b.BridgeError('Hermes profile creation failed') from None
             if not isinstance(created, dict) or not created.get('created'):
+                created_text = ''
+                if isinstance(created, dict):
+                    created_text = (str(created.get('error', '')) + ' '
+                                    + ' '.join(str(x) for x in (created.get('errors') or [])
+                                               if x is not None)).lower()
+                if 'already exists' in created_text or 'profile was deleted' in created_text:
+                    if 'profile was deleted' in created_text:
+                        raise b.BridgeError(
+                            f'Refusing {canary}: the profile was deleted') from None
+                    raise b.BridgeError(
+                        f'Hermes profile already exists: {canary}') from None
                 if target_home.exists() or target_home.is_symlink():
-                    parked = _safe_park_and_disable(target_home)
+                    parked = _safe_park_and_disable(
+                        target_home, protected_home=source_home)
                     return _partial_failure(
                         ctx, 'Clone creation was incomplete; the clone is parked', parked)
                 raise b.BridgeError('Hermes profile creation failed')
@@ -1029,13 +1207,14 @@ def _apply(ctx):
                 else:
                     policy_registered = bool(w.register_bot_in_policy(canary))
             except Exception:
-                parked = _safe_park_and_disable(target_home)
+                parked = _safe_park_and_disable(
+                    target_home, protected_home=source_home)
                 return _partial_failure(
                     ctx, 'Clone policy registration failed; the clone is parked', parked)
             manifest = None
             try:
                 _, clone_home = b._profile_home(canary)
-                if clone_home != target_home:
+                if clone_home != target_home or clone_home == source_home:
                     raise _PostFailure('Clone path mismatch')
                 with b._profile_write_lock(clone_home):
                     b._atomic_write_text(
@@ -1049,14 +1228,11 @@ def _apply(ctx):
                     raise _PostFailure('Source profile changed during clone')
                 if not _parked_present(clone_home):
                     raise _PostFailure('Clone parking marker is missing')
-                secret_flags = dict(
-                    env=_present(clone_home / '.env'),
-                    auth_json=_present(clone_home / 'auth.json'),
-                    state_db=_present(clone_home / 'state.db'),
-                )
-                if any(secret_flags.values()):
+                forbidden = _forbidden_clone_entries(clone_home)
+                if any(forbidden.values()):
                     raise _PostFailure('Clone contains disallowed credential or state files')
-                if jobs_info.get('enabled') != 0:
+                jobs_summary = _jobs_summary(clone_home)
+                if jobs_info.get('enabled') != 0 or jobs_summary.get('enabled') != 0:
                     raise _PostFailure('Clone routines are not all disabled')
                 toolsets_digest = _toolsets_digest(
                     selected, ctx['toolsets'], ctx['toolsets_present'])
@@ -1077,7 +1253,8 @@ def _apply(ctx):
                     _delete_manifest(canary)
                     raise
             except Exception:
-                parked = _safe_park_and_disable(target_home)
+                parked = _safe_park_and_disable(
+                    target_home, protected_home=source_home)
                 return _partial_failure(
                     ctx, 'Clone post-creation configuration failed; the clone is parked',
                     parked)
@@ -1224,7 +1401,12 @@ def get_bot_canary_clone(bot: str, canary_id: str) -> dict:
     warnings = []
     toolsets, _ = _extract_toolsets(config, warnings)
     clone_revision = w.profile_revision(home)
-    jobs_info = _jobs_summary(home)
+    jobs_unavailable = False
+    try:
+        jobs_info = _jobs_summary(home)
+    except b.BridgeError:
+        jobs_info = dict(total=0, enabled=0, disabled=0, unavailable=True)
+        jobs_unavailable = True
     parked = _parked_present(home)
     secret_files_present = dict(
         env=_present(home / '.env'),
@@ -1235,12 +1417,10 @@ def get_bot_canary_clone(bot: str, canary_id: str) -> dict:
     sessions_present = False
     try:
         if sessions_dir.exists() or sessions_dir.is_symlink():
-            if sessions_dir.is_dir() and not sessions_dir.is_symlink():
-                sessions_present = any(sessions_dir.iterdir())
-            else:
-                sessions_present = True
+            sessions_present = True
     except OSError:
         sessions_present = True
+    forbidden = _forbidden_clone_entries(home)
 
     try:
         manifest, manifest_status = _read_manifest(canary)
@@ -1263,9 +1443,11 @@ def get_bot_canary_clone(bot: str, canary_id: str) -> dict:
         and manifest.get('clone_revision') == clone_revision)
     isolated = bool(
         parked
+        and not jobs_unavailable
         and jobs_info.get('enabled') == 0
         and not any(secret_files_present.values())
         and not sessions_present
+        and not any(forbidden.values())
         and manifest_consistent)
     provider = route.get('provider') if isinstance(route.get('provider'), str) else ''
     soul_info = _soul_summary(soul)
