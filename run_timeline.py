@@ -244,7 +244,10 @@ def _match_usage_fire(cron_dir, rid):
             present=True, readable=True, matched=False, status='no_match',
             reason='No matching fire_id in cron/usage_audit.jsonl', row=None,
         )
-    if len({item['job_id'] for item in matches}) > 1:
+    if len({
+        (item['job_id'], item['stamp'], item['duration_ms'])
+        for item in matches
+    }) > 1:
         return dict(
             present=True, readable=True, matched=False, status='ambiguous_usage',
             reason='Conflicting cron/usage_audit.jsonl rows for fire_id', row=None,
@@ -771,7 +774,19 @@ def get_bot_run_timeline(bot: str, run_id: str) -> dict:
         ):
             note_ts(row.get(field))
 
-    effective_execution_id = resolved_execution_id or rid
+    usage_unresolved = bool(
+        usage_evidence is not None and usage_evidence.get('matched')
+        and resolved_execution_id is None
+    )
+    if resolved_execution_id:
+        effective_execution_id = resolved_execution_id
+    elif usage_unresolved:
+        # A matched usage fire_id is not an execution ID. Do not fall back to
+        # querying delivery/retry records by fire_id when no unique execution
+        # could be resolved, to avoid attaching unrelated evidence.
+        effective_execution_id = None
+    else:
+        effective_execution_id = rid
 
     # delivery_retries.db
     retries_path = b.BASE / 'delivery_retries.db'
@@ -784,6 +799,8 @@ def get_bot_run_timeline(bot: str, run_id: str) -> dict:
         selected = [_text_expr(col) for col in RETRY_COLUMNS if col in cols]
         if not selected:
             return None
+        if effective_execution_id is None:
+            return []
         sql = (
             'SELECT ' + ', '.join(selected)
             + ' FROM delivery_retries WHERE bot=? AND execution_id=?'
@@ -848,6 +865,9 @@ def get_bot_run_timeline(bot: str, run_id: str) -> dict:
                 selected = [_text_expr(col) for col in wanted if col in cols]
                 if not selected:
                     tables[table] = None
+                    continue
+                if effective_execution_id is None:
+                    tables[table] = []
                     continue
                 sql = (
                     'SELECT ' + ', '.join(selected) + ' FROM ' + table
@@ -1047,9 +1067,12 @@ def get_bot_run_timeline(bot: str, run_id: str) -> dict:
         count=len(approvals),
     )
 
-    effective_exec_display = (
-        _clean(resolved_execution_id, 200) if resolved_execution_id else rid
-    )
+    if resolved_execution_id:
+        effective_exec_display = _clean(resolved_execution_id, 200)
+    elif usage_unresolved:
+        effective_exec_display = 'unresolved'
+    else:
+        effective_exec_display = rid
     provenance_retries = _prov(
         'delivery_retries.db', 'delivery_retries', 'bot+execution_id',
         'bot=' + name + '; execution_id=' + effective_exec_display,
@@ -1215,6 +1238,32 @@ def get_bot_run_timeline(bot: str, run_id: str) -> dict:
                 'delivery_retries.db', 'delivery_retries', 'bot+execution_id',
                 'bot=' + name + '; execution_id=' + effective_exec_display
                 + '; fire_id=' + rid,
+            ),
+        ]
+    elif usage_unresolved:
+        usage_job_display = (
+            _clean(usage_evidence.get('job_id'), 128) if usage_evidence else ''
+        )
+        unresolved_filter = (
+            'fire_id=' + rid + '; job_id=' + usage_job_display
+            + '; execution_id=unresolved'
+        )
+        provenance_delivery = [
+            _prov(
+                'cron executions.db', 'executions', 'job_id',
+                unresolved_filter,
+            ),
+            _prov(
+                'cron deliveries.db', 'deliveries', 'execution_id',
+                'execution_id=unresolved; fire_id=' + rid,
+            ),
+            _prov(
+                'cron deliveries.db', 'delivery_tombstones', 'execution_id',
+                'execution_id=unresolved; fire_id=' + rid,
+            ),
+            _prov(
+                'delivery_retries.db', 'delivery_retries', 'bot+execution_id',
+                'bot=' + name + '; execution_id=unresolved; fire_id=' + rid,
             ),
         ]
     else:

@@ -2021,6 +2021,22 @@ class RunTimelineTests(unittest.TestCase):
                 error='token=stale-delivery-secret',
                 destination='telegram:stale-dest', job_json='{}', content='stale',
             ),
+            dict(
+                execution_id='fire-stale-1', for_failure=0, status='delivered',
+                created_at='2026-12-02T15:00:02Z',
+                finished_at='2026-12-02T15:00:03Z',
+                error='token=fire-id-delivery-secret',
+                destination='telegram:false-fire-dest', job_json='{}',
+                content='FALSE_FIRE_CONTENT',
+            ),
+        ])
+        self.write_retries([
+            dict(
+                attempt_id='retry-false-fire', bot='alpha', job_id='job-stale',
+                execution_id='fire-stale-1', destination='telegram:false-retry-dest',
+                status='delivered', error='token=false-fire-retry-secret',
+                created_at='2026-12-02T15:00:04Z',
+            ),
         ])
 
         nearest = b.get_bot_run_timeline('alpha', 'fire-nearest-1')
@@ -2056,8 +2072,17 @@ class RunTimelineTests(unittest.TestCase):
         self.assertIsNone(stale['stages']['delivery']['execution'])
         self.assertIsNone(stale['stages']['delivery']['delivery'])
         self.assertEqual(stale['stages']['delivery']['status'], 'unknown')
+        self.assertEqual(stale['stages']['retries']['count'], 0)
+        self.assertEqual(stale['stages']['retries']['status'], 'unknown')
+        self.assertIn('execution_id=unresolved',
+                      stale['stages']['delivery']['provenance'][0]['filter'])
         self.assertNotIn('stale-delivery-secret', json.dumps(stale))
         self.assertNotIn('stale-dest', json.dumps(stale))
+        for false_evidence in (
+            'fire-id-delivery-secret', 'FALSE_FIRE_CONTENT',
+            'false-fire-dest', 'false-fire-retry-secret', 'false-retry-dest',
+        ):
+            self.assertNotIn(false_evidence, json.dumps(stale))
 
     def test_cron_usage_fire_id_degraded_malformed_duplicate_and_untrusted(self):
         # Usage evidence with no execution database still reports the usage
@@ -2133,6 +2158,31 @@ class RunTimelineTests(unittest.TestCase):
         self.assertFalse(conflict['found'])
         self.assertEqual(conflict['usage_evidence']['status'], 'ambiguous_usage')
         self.assertNotIn('conflict-secret', json.dumps(conflict))
+
+        # Same-job duplicate rows that disagree on timestamp/duration are also
+        # rejected instead of selecting one arbitrarily as evidence.
+        self.write_usage_audit(self.home, [
+            dict(ts='2026-12-03T12:30:00Z', job_id='job-dup',
+                 fire_id='fire-conflict-same-job', duration_ms=1000),
+            dict(ts='2026-12-03T12:35:00Z', job_id='job-dup',
+                 fire_id='fire-conflict-same-job', duration_ms=2000,
+                 secret='token=same-job-conflict-secret'),
+        ])
+        self.write_executions(self.home, [
+            dict(id='exec-conflict-same-job', job_id='job-dup',
+                 status='completed', finished_at='2026-12-03T12:35:02Z'),
+        ])
+        same_job_conflict = b.get_bot_run_timeline(
+            'alpha', 'fire-conflict-same-job')
+        self.assertFalse(same_job_conflict['found'])
+        self.assertFalse(same_job_conflict['usage_evidence']['matched'])
+        self.assertEqual(same_job_conflict['usage_evidence']['status'],
+                         'ambiguous_usage')
+        self.assertIsNone(same_job_conflict['stages']['delivery']['execution'])
+        self.assertEqual(same_job_conflict['stages']['delivery']['status'],
+                         'unknown')
+        self.assertNotIn('same-job-conflict-secret',
+                         json.dumps(same_job_conflict))
 
         # Oversized or untrusted usage audit files degrade with fixed reasons.
         self.write_usage_audit(self.home, [
