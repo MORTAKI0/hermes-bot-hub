@@ -88,6 +88,8 @@ import plugin_updates
 plugin_updates.b = sys.modules[__name__]
 import fleet_audit
 fleet_audit.b = sys.modules[__name__]
+import commitments
+commitments.b = sys.modules[__name__]
 wave4.b = sys.modules[__name__]
 wave3.b = sys.modules[__name__]
 wave2.b = sys.modules[__name__]
@@ -1915,6 +1917,9 @@ for _tool_name, _tier in (
 
 globals()['generate_fleet_audit_report'] = mcp.tool()(
     _govern('read')(getattr(fleet_audit, 'generate_fleet_audit_report')))
+
+globals()['reconcile_meeting_commitments'] = mcp.tool()(
+    _govern('read')(getattr(commitments, 'reconcile_meeting_commitments')))
 
 if __name__ == "__main__":
     if len(sys.argv) == 2 and sys.argv[1] == "--check":
