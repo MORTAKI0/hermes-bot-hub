@@ -161,6 +161,13 @@ class RunTimelineTests(unittest.TestCase):
         )
         (b.BASE / 'audit.jsonl').write_text(payload + ('\n' if payload else ''))
 
+    def write_usage_audit(self, home, lines):
+        path = home / 'cron' / 'usage_audit.jsonl'
+        payload = '\n'.join(
+            line if isinstance(line, str) else json.dumps(line) for line in lines
+        )
+        path.write_text(payload + ('\n' if payload else ''))
+
     def seed_radar(self):
         self.write_operations([
             self.ops(
@@ -1750,6 +1757,539 @@ class RunTimelineTests(unittest.TestCase):
         self.assertIsNone(b._trusted_read_text(self.root / 'absent.txt'))
         with self.assertRaises(b.BridgeError):
             b._trusted_read_text(self.root / 'absent.txt', allow_missing=False)
+
+    # ------------------------------------------------------------------
+    # 7. Cron usage fire_id fallback resolution (HBH-02)
+    # ------------------------------------------------------------------
+    def test_cron_usage_fire_id_host_shaped_example_resolves_delivered(self):
+        bot_name = 't3-code-nighty-updates'
+        home = self.profile(bot_name)
+        fire_id = '379d771053dc4fa3b71c3909454631e4'
+        job_id = '63e1a9341be7'
+        execution_id = 'e5fdaa5e9f244d799b491b711ca54d9a'
+        self.write_usage_audit(home, [
+            dict(
+                ts='2026-12-19T08:04:12.004Z', job_id=job_id, fire_id=fire_id,
+                prompt_tokens=1688508, completion_tokens=26269,
+                total_tokens=1714777, response_silent=False,
+                deliver_target='push', model='deepseek-v4.1-flash',
+                duration_ms=214939, error=None,
+                prompt='RAW_USAGE_PROMPT', secret='token=usage-row-secret',
+            ),
+            dict(
+                ts='2026-12-19T07:04:12.004Z', job_id='other-job',
+                fire_id='other-fire-id', duration_ms=1000,
+                secret='token=other-usage-secret',
+            ),
+        ])
+        self.write_executions(home, [
+            dict(
+                id=execution_id, job_id=job_id, source='builtin',
+                status='completed',
+                claimed_at='2026-12-19T08:00:31.684817+00:00',
+                started_at='2026-12-19T08:00:35.924152+00:00',
+                finished_at='2026-12-19T08:04:14.026470+00:00',
+                progress_at='2026-12-19T08:03:37.647298+00:00',
+                error='token=exec-secret', delivery_outcome='delivered',
+                scheduled_instant='2026-12-19T08:00:00+00:00',
+            ),
+            dict(
+                id='stale-execution-id', job_id=job_id, source='builtin',
+                status='failed',
+                claimed_at='2026-12-19T06:00:00+00:00',
+                started_at='2026-12-19T06:00:01+00:00',
+                finished_at='2026-12-19T06:04:00+00:00',
+                error='token=stale-exec-secret',
+            ),
+            dict(
+                id='wrong-job-execution-id', job_id='wrong-job',
+                source='builtin', status='completed',
+                finished_at='2026-12-19T08:04:14.000000+00:00',
+            ),
+        ])
+        self.write_deliveries(
+            home,
+            deliveries=[
+                dict(
+                    execution_id=execution_id, for_failure=0,
+                    status='delivered',
+                    created_at='2026-12-19T08:04:13.994359+00:00',
+                    finished_at='2026-12-19T08:04:14.920967+00:00',
+                    error=None, destination='telegram:nightly-dest',
+                    job_json='{"prompt":"token=job-json-secret"}',
+                    content='DELIVERY_CONTENT_SECRET sk-delivery-secret',
+                ),
+                dict(
+                    execution_id='stale-execution-id', for_failure=0,
+                    status='delivered',
+                    created_at='2026-12-19T06:04:01+00:00',
+                    finished_at='2026-12-19T06:04:02+00:00',
+                    error='token=stale-delivery-secret',
+                    destination='telegram:stale-dest', job_json='{}',
+                    content='STALE_DELIVERY_SECRET',
+                ),
+            ],
+        )
+        self.write_retries([
+            dict(
+                attempt_id='attempt-resolved', bot=bot_name, job_id=job_id,
+                execution_id=execution_id, destination='telegram:nightly-dest',
+                status='delivered', error='token=retry-secret',
+                created_at='2026-12-19T08:04:20+00:00',
+            ),
+            dict(
+                attempt_id='attempt-by-fire-id', bot=bot_name, job_id=job_id,
+                execution_id=fire_id, destination='telegram:wrong-dest',
+                status='failed', error='token=retry-by-fire-secret',
+                created_at='2026-12-19T08:04:21+00:00',
+            ),
+        ])
+        before = self.snapshot(self.root)
+        with (
+            mock.patch.object(b, '_api', side_effect=AssertionError('live API call')),
+            mock.patch.object(b.httpx, 'AsyncClient',
+                              side_effect=AssertionError('network client')),
+            mock.patch.object(b, '_run_hermes',
+                              side_effect=AssertionError('hermes subprocess')),
+            mock.patch.object(b.subprocess, 'run',
+                              side_effect=AssertionError('subprocess call')),
+            mock.patch.object(w, 'record_audit',
+                              side_effect=AssertionError('audit write')),
+        ):
+            result = b.get_bot_run_timeline(bot_name, fire_id)
+        self.assertEqual(before, self.snapshot(self.root))
+
+        self.assertTrue(result['found'])
+        self.assertEqual(result['bot'], bot_name)
+        self.assertEqual(result['run_id'], fire_id)
+        self.assertEqual(result['missing_stages'],
+                         ['approvals', 'queue', 'route', 'tools'])
+
+        usage = result['usage_evidence']
+        self.assertEqual(usage['source'], 'cron/usage_audit.jsonl')
+        self.assertEqual(usage['status'], 'matched')
+        self.assertTrue(usage['available'])
+        self.assertTrue(usage['matched'])
+        self.assertTrue(usage['execution_matched'])
+        self.assertIsNone(usage['reason'])
+        self.assertEqual(usage['fire_id'], fire_id)
+        self.assertEqual(usage['job_id'], job_id)
+        self.assertEqual(usage['ts'], '2026-12-19T08:04:12.004Z')
+        self.assertEqual(usage['duration_ms'], 214939)
+        self.assertEqual(usage['model'], 'deepseek-v4.1-flash')
+        self.assertEqual(usage['tokens'], {
+            'prompt_tokens': 1688508, 'completion_tokens': 26269,
+            'total_tokens': 1714777,
+        })
+        self.assertEqual(usage['execution_id'], execution_id)
+        self.assertEqual(usage['provenance'][0]['source'], 'cron/usage_audit.jsonl')
+        self.assertEqual(usage['provenance'][0]['table'], 'usage_audit.jsonl')
+        self.assertIn('fire_id=' + fire_id, usage['provenance'][0]['filter'])
+        self.assertIn('job_id=' + job_id, usage['provenance'][0]['filter'])
+        self.assertIn('execution_id=' + execution_id, usage['provenance'][0]['filter'])
+
+        sources = {item['name']: item for item in result['sources']}
+        self.assertEqual(sources['cron/usage_audit.jsonl'], {
+            'name': 'cron/usage_audit.jsonl', 'kind': 'profile-jsonl',
+            'present': True, 'matched': 1, 'unavailable': False, 'reason': None,
+        })
+        self.assertEqual(sources['cron executions.db']['matched'], 1)
+        self.assertEqual(sources['cron deliveries.db']['matched'], 1)
+
+        delivery = result['stages']['delivery']
+        self.assertEqual(delivery['status'], 'delivered')
+        self.assertEqual(delivery['final_status'], 'delivered')
+        self.assertTrue(delivery['available'])
+        self.assertIsNone(delivery['reason'])
+        self.assertEqual(delivery['destination'], 'telegram:nightly-dest')
+        self.assertEqual(delivery['execution']['id'], execution_id)
+        self.assertEqual(delivery['execution']['job_id'], job_id)
+        self.assertEqual(delivery['execution']['status'], 'completed')
+        self.assertEqual(delivery['execution']['delivery_outcome'], 'delivered')
+        self.assertEqual(delivery['execution']['error'], 'token=[REDACTED]')
+        self.assertEqual(delivery['delivery']['execution_id'], execution_id)
+        self.assertEqual(delivery['delivery']['status'], 'delivered')
+
+        retries = result['stages']['retries']
+        self.assertEqual(retries['status'], 'delivered')
+        self.assertEqual(retries['count'], 1)
+        self.assertEqual(retries['retries'][0]['attempt_id'], 'attempt-resolved')
+        self.assertEqual(retries['retries'][0]['execution_id'], execution_id)
+        self.assertEqual(
+            [item['table'] for item in delivery['provenance']],
+            ['executions', 'deliveries', 'delivery_tombstones',
+             'delivery_retries', 'usage_audit.jsonl'],
+        )
+        self.assertIn('execution_id=' + execution_id,
+                      delivery['provenance'][0]['filter'])
+        self.assertIn('fire_id=' + fire_id,
+                      delivery['provenance'][0]['filter'])
+        self.assertIn('execution_id=' + execution_id,
+                      result['stages']['retries']['provenance'][0]['filter'])
+
+        usage_events = [event for event in result['events']
+                        if event['stage'] == 'usage']
+        self.assertEqual(len(usage_events), 1)
+        self.assertEqual(usage_events[0]['status'], 'matched')
+        self.assertIn(fire_id, usage_events[0]['summary'])
+        self.assertIn(execution_id, usage_events[0]['summary'])
+        self.assertIn(job_id, usage_events[0]['summary'])
+        self.assertEqual(usage_events[0]['provenance']['source'],
+                         'cron/usage_audit.jsonl')
+        self.assertIn('Execution finished for execution ' + execution_id,
+                      [event['summary'] for event in result['events']])
+
+        serialized = json.dumps(result)
+        for secret in (
+            'RAW_USAGE_PROMPT', 'usage-row-secret', 'other-usage-secret',
+            'exec-secret', 'stale-exec-secret', 'job-json-secret',
+            'DELIVERY_CONTENT_SECRET', 'delivery-secret', 'stale-delivery-secret',
+            'STALE_DELIVERY_SECRET', 'retry-secret', 'retry-by-fire-secret',
+            'stale-dest', 'wrong-dest', 'other-fire-id',
+        ):
+            self.assertNotIn(secret, serialized, secret)
+
+    def test_cron_usage_fire_id_nearest_duration_tie_and_stale_matching(self):
+        self.write_usage_audit(self.home, [
+            dict(
+                ts='2026-12-02T12:00:00Z', job_id='job-nearest',
+                fire_id='fire-nearest-1', duration_ms=60000,
+            ),
+            dict(
+                ts='2026-12-02T13:00:00Z', job_id='job-tie',
+                fire_id='fire-tie-1',
+            ),
+            dict(
+                ts='2026-12-02T14:00:00Z', job_id='job-duration',
+                fire_id='fire-duration-1', duration_ms=120000,
+            ),
+            dict(
+                ts='2026-12-02T15:00:00Z', job_id='job-stale',
+                fire_id='fire-stale-1', duration_ms=5000,
+            ),
+        ])
+        self.write_executions(self.home, [
+            dict(
+                id='exec-near', job_id='job-nearest', status='completed',
+                claimed_at='2026-12-02T11:59:02Z',
+                started_at='2026-12-02T11:59:03Z',
+                finished_at='2026-12-02T12:00:02Z',
+            ),
+            dict(
+                id='exec-farther', job_id='job-nearest', status='completed',
+                started_at='2026-12-02T12:02:57Z',
+                finished_at='2026-12-02T12:03:00Z',
+            ),
+            dict(
+                id='exec-wrong-job', job_id='other-job', status='completed',
+                finished_at='2026-12-02T12:00:01Z',
+            ),
+            dict(
+                id='tie-a', job_id='job-tie', status='completed',
+                finished_at='2026-12-02T13:00:02Z',
+            ),
+            dict(
+                id='tie-b', job_id='job-tie', status='completed',
+                finished_at='2026-12-02T13:00:02Z',
+            ),
+            dict(
+                id='exec-duration', job_id='job-duration', status='completed',
+                started_at='2026-12-02T13:58:00Z', finished_at=None,
+            ),
+            dict(
+                id='exec-stale-wrong-job', job_id='job-other', status='completed',
+                finished_at='2026-12-02T15:00:01Z',
+            ),
+            dict(
+                id='exec-stale', job_id='job-stale', status='completed',
+                claimed_at='2026-12-02T13:00:00Z',
+                started_at='2026-12-02T13:00:01Z',
+                finished_at='2026-12-02T13:05:00Z',
+            ),
+        ])
+        self.write_deliveries(self.home, deliveries=[
+            dict(
+                execution_id='exec-near', for_failure=0, status='delivered',
+                created_at='2026-12-02T12:00:03Z',
+                finished_at='2026-12-02T12:00:04Z', error='',
+                destination='telegram:near-dest', job_json='{}', content='ok',
+            ),
+            dict(
+                execution_id='exec-stale', for_failure=0, status='delivered',
+                created_at='2026-12-02T13:05:01Z',
+                finished_at='2026-12-02T13:05:02Z',
+                error='token=stale-delivery-secret',
+                destination='telegram:stale-dest', job_json='{}', content='stale',
+            ),
+        ])
+
+        nearest = b.get_bot_run_timeline('alpha', 'fire-nearest-1')
+        self.assertTrue(nearest['found'])
+        self.assertEqual(nearest['usage_evidence']['execution_id'], 'exec-near')
+        self.assertEqual(nearest['stages']['delivery']['status'], 'delivered')
+        self.assertEqual(
+            nearest['stages']['delivery']['execution']['id'], 'exec-near')
+
+        tie = b.get_bot_run_timeline('alpha', 'fire-tie-1')
+        self.assertTrue(tie['found'])
+        self.assertTrue(tie['usage_evidence']['matched'])
+        self.assertFalse(tie['usage_evidence']['execution_matched'])
+        self.assertEqual(tie['usage_evidence']['status'], 'ambiguous_execution')
+        self.assertIn('Ambiguous', tie['usage_evidence']['reason'])
+        self.assertIsNone(tie['stages']['delivery']['execution'])
+        self.assertEqual(tie['stages']['delivery']['status'], 'unknown')
+        self.assertEqual(tie['stages']['delivery']['reason'],
+                         'No execution or delivery evidence for this run')
+
+        duration = b.get_bot_run_timeline('alpha', 'fire-duration-1')
+        self.assertTrue(duration['found'])
+        self.assertEqual(duration['usage_evidence']['execution_id'], 'exec-duration')
+        self.assertEqual(duration['stages']['delivery']['status'], 'unverified')
+
+        stale = b.get_bot_run_timeline('alpha', 'fire-stale-1')
+        self.assertTrue(stale['found'])
+        self.assertTrue(stale['usage_evidence']['matched'])
+        self.assertFalse(stale['usage_evidence']['execution_matched'])
+        self.assertEqual(stale['usage_evidence']['status'], 'execution_unresolved')
+        self.assertIn('No cron execution within time window',
+                      stale['usage_evidence']['reason'])
+        self.assertIsNone(stale['stages']['delivery']['execution'])
+        self.assertIsNone(stale['stages']['delivery']['delivery'])
+        self.assertEqual(stale['stages']['delivery']['status'], 'unknown')
+        self.assertNotIn('stale-delivery-secret', json.dumps(stale))
+        self.assertNotIn('stale-dest', json.dumps(stale))
+
+    def test_cron_usage_fire_id_degraded_malformed_duplicate_and_untrusted(self):
+        # Usage evidence with no execution database still reports the usage
+        # match without inventing execution or delivery evidence.
+        self.write_usage_audit(self.home, [
+            dict(
+                ts='2026-12-03T10:00:00Z', job_id='job-no-exec',
+                fire_id='fire-no-exec', duration_ms=5000,
+            ),
+        ])
+        missing_exec = b.get_bot_run_timeline('alpha', 'fire-no-exec')
+        self.assertTrue(missing_exec['found'])
+        self.assertTrue(missing_exec['usage_evidence']['matched'])
+        self.assertFalse(missing_exec['usage_evidence']['execution_matched'])
+        self.assertEqual(missing_exec['usage_evidence']['status'],
+                         'execution_unresolved')
+        self.assertIn('executions.db',
+                      missing_exec['usage_evidence']['reason'])
+        self.assertIsNone(missing_exec['stages']['delivery']['execution'])
+        self.assertEqual(missing_exec['stages']['delivery']['status'], 'unknown')
+
+        # Malformed matching usage rows degrade safely without exposing content.
+        self.write_usage_audit(self.home, [
+            'not json token=malformed-usage-secret',
+            dict(
+                fire_id='fire-malformed', job_id='job-mal', ts='not-a-timestamp',
+                secret='token=malformed-row-secret',
+            ),
+            dict(
+                fire_id='fire-malformed', job_id='', ts='2026-12-03T10:00:00Z',
+            ),
+        ])
+        malformed = b.get_bot_run_timeline('alpha', 'fire-malformed')
+        self.assertFalse(malformed['found'])
+        self.assertFalse(malformed['usage_evidence']['matched'])
+        self.assertEqual(malformed['usage_evidence']['status'], 'malformed_usage')
+        self.assertEqual(malformed['usage_evidence']['reason'],
+                         'Matching usage_audit.jsonl row is malformed')
+        self.assertEqual(malformed['sources'][-1]['name'],
+                         'cron/usage_audit.jsonl')
+        self.assertTrue(malformed['sources'][-1]['present'])
+        self.assertFalse(malformed['sources'][-1]['unavailable'])
+        serialized = json.dumps(malformed)
+        for secret in ('malformed-usage-secret', 'malformed-row-secret'):
+            self.assertNotIn(secret, serialized, secret)
+
+        # Duplicate identical usage rows resolve deterministically.
+        dup_row = dict(
+            ts='2026-12-03T11:00:00Z', job_id='job-dup',
+            fire_id='fire-dup', duration_ms=1000,
+        )
+        self.write_usage_audit(self.home, [dup_row, dup_row])
+        self.write_executions(self.home, [
+            dict(
+                id='exec-dup', job_id='job-dup', status='completed',
+                started_at='2026-12-03T10:59:59Z',
+                finished_at='2026-12-03T11:00:01Z',
+            ),
+        ])
+        duplicate = b.get_bot_run_timeline('alpha', 'fire-dup')
+        self.assertTrue(duplicate['usage_evidence']['matched'])
+        self.assertEqual(duplicate['usage_evidence']['execution_id'], 'exec-dup')
+        self.assertEqual(duplicate['stages']['delivery']['status'], 'unverified')
+
+        # Conflicting duplicate rows for one fire_id are rejected as ambiguous.
+        self.write_usage_audit(self.home, [
+            dict(ts='2026-12-03T12:00:00Z', job_id='job-dup',
+                 fire_id='fire-conflict'),
+            dict(ts='2026-12-03T12:00:01Z', job_id='job-other',
+                 fire_id='fire-conflict', secret='token=conflict-secret'),
+        ])
+        conflict = b.get_bot_run_timeline('alpha', 'fire-conflict')
+        self.assertFalse(conflict['found'])
+        self.assertEqual(conflict['usage_evidence']['status'], 'ambiguous_usage')
+        self.assertNotIn('conflict-secret', json.dumps(conflict))
+
+        # Oversized or untrusted usage audit files degrade with fixed reasons.
+        self.write_usage_audit(self.home, [
+            dict(ts='2026-12-03T13:00:00Z', job_id='job-huge',
+                 fire_id='fire-huge', secret='token=huge-usage-secret'),
+        ])
+        with mock.patch.object(b.run_timeline, 'MAX_USAGE_AUDIT_BYTES', 32):
+            huge = b.get_bot_run_timeline('alpha', 'fire-huge')
+        self.assertFalse(huge['found'])
+        self.assertEqual(huge['usage_evidence']['status'], 'unavailable')
+        self.assertEqual(huge['usage_evidence']['reason'],
+                         'cron/usage_audit.jsonl is unavailable or untrusted')
+        self.assertTrue(huge['sources'][-1]['unavailable'])
+        self.assertNotIn('huge-usage-secret', json.dumps(huge))
+
+        external = self.root / 'external'
+        external.mkdir()
+        external_usage = external / 'usage.jsonl'
+        external_usage.write_text(json.dumps(dict(
+            ts='2026-12-03T14:00:00Z', job_id='job-link',
+            fire_id='fire-link', secret='token=external-usage-secret',
+        )) + '\n')
+        usage_path = self.home / 'cron' / 'usage_audit.jsonl'
+        usage_path.unlink()
+        usage_path.symlink_to(external_usage)
+        before = self.snapshot(self.root)
+        linked = b.get_bot_run_timeline('alpha', 'fire-link')
+        self.assertEqual(before, self.snapshot(self.root))
+        self.assertFalse(linked['found'])
+        self.assertEqual(linked['usage_evidence']['status'], 'unavailable')
+        self.assertTrue(linked['sources'][-1]['present'])
+        self.assertTrue(linked['sources'][-1]['unavailable'])
+        self.assertNotIn('external-usage-secret', json.dumps(linked))
+
+        usage_path.unlink()
+        missing = b.get_bot_run_timeline('alpha', 'fire-missing')
+        self.assertFalse(missing['found'])
+        self.assertEqual(missing['usage_evidence']['status'], 'not_present')
+        self.assertEqual(missing['usage_evidence']['reason'],
+                         'cron/usage_audit.jsonl is not present')
+
+    def test_cron_usage_fire_id_precedence_policy_and_no_data_oracle(self):
+        # Direct operations run_id/request_id match takes precedence.
+        self.write_operations([
+            self.ops(
+                run_id='run-direct-1', request_id='req-direct-1',
+                session_id='sess-direct', status='completed', error='',
+            ),
+        ])
+        self.write_usage_audit(self.home, [
+            dict(ts='2026-12-04T10:00:00Z', job_id='job-usage-other',
+                 fire_id='run-direct-1', duration_ms=1000),
+        ])
+        self.write_executions(self.home, [
+            dict(id='exec-usage-other', job_id='job-usage-other',
+                 status='completed',
+                 finished_at='2026-12-04T10:00:01Z'),
+        ])
+        direct_ops = b.get_bot_run_timeline('alpha', 'run-direct-1')
+        self.assertTrue(direct_ops['found'])
+        self.assertEqual(direct_ops['stages']['queue']['request_id'], 'req-direct-1')
+        self.assertNotIn('usage_evidence', direct_ops)
+        self.assertIsNone(direct_ops['stages']['delivery']['execution'])
+        self.assertNotIn('cron/usage_audit.jsonl',
+                         [item['name'] for item in direct_ops['sources']])
+
+        # Missing usage audit must not break direct run_id timelines.
+        self.write_operations([
+            self.ops(
+                run_id='run-direct-2', request_id='req-direct-2',
+                session_id='sess-direct-2', status='completed', error='',
+            ),
+        ])
+        (self.home / 'cron' / 'usage_audit.jsonl').unlink()
+        direct_no_usage = b.get_bot_run_timeline('alpha', 'run-direct-2')
+        self.assertTrue(direct_no_usage['found'])
+        self.assertNotIn('usage_evidence', direct_no_usage)
+
+        # Direct executions.id match takes precedence over usage fallback.
+        self.write_usage_audit(self.home, [
+            dict(ts='2026-12-04T11:00:00Z', job_id='job-usage-other',
+                 fire_id='exec-direct-1', duration_ms=1000),
+        ])
+        self.write_executions(self.home, [
+            dict(id='exec-direct-1', job_id='direct-job', status='completed',
+                 claimed_at='2026-12-04T10:59:59Z',
+                 finished_at='2026-12-04T11:00:05Z'),
+            dict(id='exec-usage-other', job_id='job-usage-other',
+                 status='completed',
+                 finished_at='2026-12-04T11:00:01Z'),
+        ])
+        self.write_deliveries(self.home, deliveries=[
+            dict(execution_id='exec-direct-1', for_failure=0, status='delivered',
+                 created_at='2026-12-04T11:00:06Z',
+                 finished_at='2026-12-04T11:00:07Z', error='',
+                 destination='telegram:direct-dest', job_json='{}', content='ok'),
+        ])
+        direct_exec = b.get_bot_run_timeline('alpha', 'exec-direct-1')
+        self.assertTrue(direct_exec['found'])
+        self.assertEqual(direct_exec['stages']['delivery']['execution']['id'],
+                         'exec-direct-1')
+        self.assertEqual(direct_exec['stages']['delivery']['status'], 'delivered')
+        self.assertNotIn('usage_evidence', direct_exec)
+
+        # Policy denial happens before reading usage/execution/delivery data.
+        beta = self.beta_home
+        self.write_usage_audit(beta, [
+            dict(ts='2026-12-04T12:00:00Z', job_id='job-beta',
+                 fire_id='fire-beta', duration_ms=1000,
+                 secret='token=beta-usage-secret'),
+        ])
+        self.write_executions(beta, [
+            dict(id='exec-beta', job_id='job-beta', status='completed',
+                 finished_at='2026-12-04T12:00:01Z',
+                 error='token=beta-exec-secret'),
+        ])
+        self.write_deliveries(beta, deliveries=[
+            dict(execution_id='exec-beta', for_failure=0, status='delivered',
+                 created_at='2026-12-04T12:00:02Z',
+                 finished_at='2026-12-04T12:00:03Z',
+                 error='token=beta-delivery-secret',
+                 destination='telegram:beta-secret-dest',
+                 job_json='{}', content='BETA_SECRET_CONTENT'),
+        ])
+        self.policy(allowed_bots=['alpha'], allowed_tiers=['read'])
+        before = self.snapshot(self.root)
+        with self.assertRaisesRegex(
+                b.BridgeError, 'Policy denies access to this bot') as caught:
+            b.get_bot_run_timeline('beta', 'fire-beta')
+        message = str(caught.exception)
+        for secret in ('beta-usage-secret', 'beta-exec-secret',
+                       'beta-delivery-secret', 'beta-secret-dest',
+                       'BETA_SECRET_CONTENT', 'fire-beta'):
+            self.assertNotIn(secret, message)
+        self.assertEqual(before, self.snapshot(self.root))
+
+        self.policy(allowed_bots=['alpha'], allowed_tiers=['read'])
+        alpha_home = self.home
+        self.write_usage_audit(alpha_home, [
+            dict(ts='2026-12-04T12:00:00Z', job_id='job-alpha',
+                 fire_id='fire-alpha', duration_ms=1000),
+        ])
+        self.write_executions(alpha_home, [
+            dict(id='exec-alpha', job_id='job-alpha', status='completed',
+                 finished_at='2026-12-04T12:00:01Z'),
+        ])
+        allowed = b.get_bot_run_timeline('alpha', 'fire-alpha')
+        self.assertTrue(allowed['found'])
+        self.assertTrue(allowed['policy_active'])
+        self.assertEqual(allowed['usage_evidence']['execution_id'], 'exec-alpha')
+
+        self.policy(allowed_bots=['alpha'], allowed_tiers=['operate'])
+        before = self.snapshot(self.root)
+        with self.assertRaisesRegex(
+                b.BridgeError, 'Policy denies the requested tier: read'):
+            b.get_bot_run_timeline('alpha', 'fire-alpha')
+        self.assertEqual(before, self.snapshot(self.root))
 
 
 if __name__ == '__main__':

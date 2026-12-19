@@ -712,6 +712,80 @@ class WorkflowRecipesTests(unittest.TestCase):
         self.assertFalse(b.BASE.exists())
         self.assertFalse((b.PROFILES / 'draft-one').exists())
 
+    def test_import_host_allowed_patterns_dry_run_succeeds_and_invalid_denied(self):
+        host_patterns = ['ega-*', 't3-*', 'mail-*', 'release-*']
+        self.policy(
+            allowed_bots=['alpha'],
+            allowed_tiers=['read', 'operate', 'admin'],
+            allowed_models=['old/*', 'new/*'],
+            bot_creation=dict(
+                enabled=True,
+                allowed_patterns=host_patterns,
+                auto_register=False,
+            ),
+        )
+        before = self.tree(self.root)
+        for bot_id in (
+            'ega-retest-recipe-20261219',
+            'release-retest-recipe-20261219',
+            't3-retest-recipe-20261219',
+            'mail-retest-recipe-20261219',
+        ):
+            with self.subTest(bot_id=bot_id):
+                preview = b.import_workflow_recipe(
+                    recipe=self.manifest, bot_id=bot_id, dry_run=True)
+                self.assertFalse(preview['applied'])
+                self.assertTrue(preview['dry_run'])
+                self.assertTrue(preview['would_create_draft'])
+                self.assertFalse(preview['parked'])
+                self.assertTrue(preview['disabled'])
+                self.assertEqual(preview['bot'], bot_id)
+                self.assertEqual(preview['bot_id'], bot_id)
+                self.assertEqual(preview['title'],
+                                 self.manifest['recipe']['role']['title'])
+                self.assertEqual(preview['recipe_digest'],
+                                 self.manifest['recipe_digest'])
+                self.assertEqual(preview['skills_count'],
+                                 len(self.manifest['recipe']['skills']))
+                self.assertFalse((b.PROFILES / bot_id).exists())
+        self.assertEqual(before, self.tree(self.root))
+
+        # Disallowed IDs are denied before manifest parsing and write nothing
+        # on the core dry-run path.
+        poison = copy.deepcopy(self.manifest)
+        poison['recipe']['role']['title'] = RECIPE_TOKEN
+        for invalid in (
+            'retest-recipe-20261219',
+            'draft-retest-recipe-20261219',
+            'canary-recipe-20261219',
+        ):
+            with self.subTest(invalid=invalid):
+                before_invalid = self.tree(self.root)
+                with mock.patch.object(
+                        r, '_validate_manifest',
+                        side_effect=AssertionError('parsed')):
+                    with self.assertRaisesRegex(
+                            b.BridgeError, 'allowed_patterns') as raised:
+                        r.import_workflow_recipe(poison, invalid, dry_run=True)
+                self.assertNotIn(RECIPE_TOKEN, str(raised.exception))
+                self.assertEqual(before_invalid, self.tree(self.root))
+                self.assertFalse((b.PROFILES / invalid).exists())
+        self.assertEqual(
+            sorted(p.name for p in b.PROFILES.iterdir() if p.name != '.deleted'),
+            ['alpha', 'beta'])
+
+        # The governed public tool denies the same invalid ID and never
+        # parses recipe data or creates the profile.
+        with mock.patch.object(
+                r, '_validate_manifest', side_effect=AssertionError('parsed')):
+            with self.assertRaisesRegex(
+                    b.BridgeError, 'allowed_patterns') as raised:
+                b.import_workflow_recipe(
+                    recipe=poison, bot_id='retest-recipe-public', dry_run=True)
+        self.assertNotIn(RECIPE_TOKEN, str(raised.exception))
+        self.assertFalse((b.PROFILES / 'retest-recipe-public').exists())
+        self.assertNotIn(RECIPE_TOKEN, json.dumps(self.receipts()))
+
     # ----------------------------------------------------- 3. import apply
 
     def test_apply_creates_parked_disabled_draft_without_secrets(self):

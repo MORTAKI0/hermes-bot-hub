@@ -484,6 +484,65 @@ class CloneCanaryTests(Wave1Tests):
         self.assertEqual(self.create_calls, [])
         self.assertFalse((b.PROFILES / 'canary-one').exists())
 
+    def test_preview_host_allowed_patterns_succeeds_and_invalid_id_denied(self):
+        self.seed_source()
+        host_patterns = ['ega-*', 't3-*', 'mail-*', 'release-*']
+        self.clone_policy(bot_creation=dict(
+            enabled=True,
+            allowed_patterns=host_patterns,
+            auto_register=False,
+            default_tiers=['read', 'operate', 'admin'],
+        ))
+        before = snapshot_tree(self.root)
+        for canary_id in (
+            'ega-retest-canary-20261219',
+            'release-retest-canary-20261219',
+            't3-retest-canary-20261219',
+            'mail-retest-canary-20261219',
+        ):
+            with self.subTest(canary_id=canary_id):
+                result = b.clone_bot_to_canary(
+                    'alpha', canary_id, dry_run=True)
+                self.assertIs(result['applied'], False)
+                self.assertIs(result['dry_run'], True)
+                self.assertIs(result['read_only'], True)
+                self.assertEqual(result['canary_id'], canary_id)
+                self.assertEqual(result['source_bot'], 'alpha')
+                self.assertEqual(result['validation'], 'valid')
+                self.assertTrue(result['valid'])
+                self.assertEqual(result['preview']['title'], 'Alpha Source')
+                self.assertFalse((b.PROFILES / canary_id).exists())
+        self.assertEqual(before, snapshot_tree(self.root))
+        self.assertEqual(self.create_calls, [])
+
+        # Disallowed IDs are denied without creating profiles, manifests,
+        # audits or any other filesystem changes on the core dry-run path.
+        for invalid in (
+            'retest-canary-20261219',
+            'canary-20261219',
+            'draft-retest-20261219',
+        ):
+            with self.subTest(invalid=invalid):
+                before_invalid = snapshot_tree(self.root)
+                with self.assertRaisesRegex(
+                        b.BridgeError, 'allowed_patterns') as raised:
+                    cc.clone_bot_to_canary('alpha', invalid)
+                self.assert_no_secrets(str(raised.exception))
+                self.assertEqual(before_invalid, snapshot_tree(self.root))
+                self.assertFalse((b.PROFILES / invalid).exists())
+                self.assertFalse((b.BASE / cc.STORE_NAME).exists())
+        self.assertEqual(
+            sorted(p.name for p in b.PROFILES.iterdir() if p.name != '.deleted'),
+            ['alpha', 'beta'])
+
+        # The governed public preview denies the same invalid ID before the
+        # core preview runs and never creates the profile.
+        with self.assertRaisesRegex(b.BridgeError, 'allowed_patterns'):
+            b.clone_bot_to_canary('alpha', 'retest-canary-public')
+        self.assertFalse((b.PROFILES / 'retest-canary-public').exists())
+        self.assertEqual(self.create_calls, [])
+        self.assert_no_secrets(json.dumps(self.audit_rows()))
+
     def test_governed_wrapper_denials_clear_and_only_redacted_error_audit(self):
         self.seed_source()
         self.policy(allowed_bots=['alpha'], allowed_tiers=['read', 'operate'],
