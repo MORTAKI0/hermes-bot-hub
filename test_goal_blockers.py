@@ -2464,7 +2464,7 @@ class GoalBlockerListTests(GoalBlockerTests):
 class GoalBlockerCatalogTests(GoalBlockerTests):
     def test_mcp_catalog_schemas_tiers_and_names_registered(self):
         tools = {tool.name: tool for tool in asyncio.run(b.mcp.list_tools())}
-        self.assertEqual(len(tools), 114)
+        self.assertEqual(len(tools), 118)
         for name in (
                 'get_bot_goal_blocker', 'list_bot_goal_blockers',
                 'get_bot_goal', 'list_bot_goals', 'create_bot_goal'):
