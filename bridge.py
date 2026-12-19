@@ -74,6 +74,8 @@ import replay_lab
 replay_lab.b = sys.modules[__name__]
 import context_audit
 context_audit.b = sys.modules[__name__]
+import skill_drafts
+skill_drafts.b = sys.modules[__name__]
 import script_jobs
 script_jobs.b = sys.modules[__name__]
 import event_triggers
@@ -1915,6 +1917,10 @@ for _tool_name, _tier in (
 
 globals()['generate_fleet_audit_report'] = mcp.tool()(
     _govern('read')(getattr(fleet_audit, 'generate_fleet_audit_report')))
+globals()['draft_skill_from_run'] = mcp.tool()(
+    _govern('operate')(getattr(skill_drafts, 'draft_skill_from_run')))
+globals()['get_skill_draft'] = mcp.tool()(
+    _govern('read')(getattr(skill_drafts, 'get_skill_draft')))
 
 if __name__ == "__main__":
     if len(sys.argv) == 2 and sys.argv[1] == "--check":
