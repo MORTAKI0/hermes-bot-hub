@@ -1,5 +1,6 @@
 """Read-only, redacted run timeline assembled from local hub and profile records."""
 import json
+import math
 import sqlite3
 
 import wave1 as w
@@ -35,6 +36,12 @@ MAX_TOOL_NAMES = 100
 MAX_AUDIT_BYTES = 4 * 1024 * 1024
 MAX_AUDIT_LINE_CHARS = 16384
 MAX_APPROVALS = 100
+MAX_USAGE_AUDIT_BYTES = 4 * 1024 * 1024
+MAX_USAGE_AUDIT_LINES = 50000
+MAX_USAGE_AUDIT_LINE_CHARS = 16384
+MAX_USAGE_DURATION_MS = 7 * 24 * 60 * 60 * 1000
+MAX_CRON_MATCH_SECONDS = 300.0
+MAX_COUNTER = 2 ** 63 - 1
 
 
 def _clean(value, limit=300):
@@ -122,6 +129,183 @@ def _select_rows(db, table, wanted, where_column, value, order_by=None):
     except sqlite3.Error:
         return None
     return [dict(row) for row in rows]
+
+
+def _safe_epoch(value):
+    if value is None or isinstance(value, bool):
+        return None
+    if type(value) in (int, float):
+        if type(value) is float and not math.isfinite(value):
+            return None
+    elif isinstance(value, str):
+        if len(value) > 128:
+            return None
+    else:
+        return None
+    try:
+        stamp = w.epoch(value)
+    except (TypeError, ValueError, OverflowError, OSError):
+        return None
+    if not isinstance(stamp, (int, float)) or isinstance(stamp, bool):
+        return None
+    if not math.isfinite(stamp):
+        return None
+    return float(stamp)
+
+
+def _usage_job_id(value):
+    if not isinstance(value, str):
+        return None
+    text = value.strip()
+    if not text or len(text) > 128:
+        return None
+    if any(ord(char) < 32 or ord(char) == 127 for char in text):
+        return None
+    return text
+
+
+def _usage_duration_ms(row):
+    value = row.get('duration_ms')
+    if type(value) is int and 0 <= value <= MAX_USAGE_DURATION_MS:
+        return value
+    return None
+
+
+def _usage_tokens(row):
+    tokens = {}
+    for field in ('prompt_tokens', 'completion_tokens', 'total_tokens'):
+        value = row.get(field)
+        if type(value) is int and 0 <= value <= MAX_COUNTER:
+            tokens[field] = value
+    return tokens
+
+
+def _match_usage_fire(cron_dir, rid):
+    if cron_dir is None:
+        return dict(
+            present=False, readable=False, matched=False, status='unavailable',
+            reason='Profile cron directory is unavailable or untrusted', row=None,
+        )
+    path = cron_dir / 'usage_audit.jsonl'
+    present = _present(path)
+    if not present:
+        return dict(
+            present=False, readable=False, matched=False, status='not_present',
+            reason='cron/usage_audit.jsonl is not present', row=None,
+        )
+    try:
+        raw = b._trusted_read_text(
+            path, allow_missing=False, max_bytes=MAX_USAGE_AUDIT_BYTES
+        )
+    except (b.BridgeError, OSError, ValueError, TypeError):
+        raw = None
+    if not isinstance(raw, str):
+        return dict(
+            present=True, readable=False, matched=False, status='unavailable',
+            reason='cron/usage_audit.jsonl is unavailable or untrusted', row=None,
+        )
+    matches = []
+    malformed_match = False
+    for index, line in enumerate(raw.splitlines()):
+        if index >= MAX_USAGE_AUDIT_LINES:
+            break
+        if not line.strip() or len(line) > MAX_USAGE_AUDIT_LINE_CHARS:
+            continue
+        try:
+            row = json.loads(line)
+        except (ValueError, RecursionError, TypeError):
+            continue
+        if not isinstance(row, dict):
+            continue
+        raw_fire = row.get('fire_id')
+        if not isinstance(raw_fire, str) or raw_fire.strip() != rid:
+            continue
+        job_id = _usage_job_id(row.get('job_id'))
+        stamp = _safe_epoch(row.get('ts'))
+        if job_id is None or stamp is None:
+            malformed_match = True
+            continue
+        matches.append(dict(
+            index=index,
+            job_id=job_id,
+            ts=row.get('ts'),
+            stamp=stamp,
+            duration_ms=_usage_duration_ms(row),
+            model=row.get('model'),
+            tokens=_usage_tokens(row),
+        ))
+    if not matches:
+        if malformed_match:
+            return dict(
+                present=True, readable=True, matched=False, status='malformed_usage',
+                reason='Matching usage_audit.jsonl row is malformed', row=None,
+            )
+        return dict(
+            present=True, readable=True, matched=False, status='no_match',
+            reason='No matching fire_id in cron/usage_audit.jsonl', row=None,
+        )
+    if len({
+        (item['job_id'], item['stamp'], item['duration_ms'])
+        for item in matches
+    }) > 1:
+        return dict(
+            present=True, readable=True, matched=False, status='ambiguous_usage',
+            reason='Conflicting cron/usage_audit.jsonl rows for fire_id', row=None,
+        )
+    selected = max(matches, key=lambda item: (item['stamp'], item['index']))
+    return dict(
+        present=True, readable=True, matched=True, status='matched',
+        reason=None, row=selected,
+    )
+
+
+def _match_execution_for_usage(rows, stamp, duration_ms):
+    tolerance = MAX_CRON_MATCH_SECONDS
+    duration = duration_ms / 1000.0 if duration_ms is not None else None
+    scored = []
+    for row in rows or []:
+        execution_id = row.get('id')
+        if not isinstance(execution_id, str) or not execution_id.strip():
+            continue
+        if len(execution_id) > 200 or any(
+                ord(char) < 32 or ord(char) == 127 for char in execution_id):
+            continue
+        finished = _safe_epoch(row.get('finished_at'))
+        started = _safe_epoch(row.get('started_at'))
+        claimed = _safe_epoch(row.get('claimed_at'))
+        if finished is not None and finished > stamp + tolerance:
+            continue
+        if started is not None and started > stamp + tolerance:
+            continue
+        if claimed is not None and claimed > stamp + tolerance:
+            continue
+        diffs = []
+        if finished is not None:
+            delta = abs(stamp - finished)
+            if delta <= tolerance:
+                diffs.append(delta)
+        if duration is not None:
+            if started is not None:
+                delta = abs(stamp - (started + duration))
+                if delta <= tolerance:
+                    diffs.append(delta)
+            if claimed is not None:
+                delta = abs(stamp - (claimed + duration))
+                if delta <= tolerance:
+                    diffs.append(delta)
+        elif finished is None and started is not None:
+            delta = abs(stamp - started)
+            if delta <= tolerance:
+                diffs.append(delta)
+        if not diffs:
+            continue
+        scored.append((min(diffs), execution_id.strip(), row))
+    if not scored:
+        return None, 'No cron execution within time window for matched job_id'
+    scored.sort(key=lambda item: (item[0], item[1]))
+    if len(scored) > 1 and abs(scored[0][0] - scored[1][0]) <= 1e-6:
+        return None, 'Ambiguous cron execution match for matched job_id'
+    return scored[0][2], None
 
 
 def _query_operations(db, name, rid):
@@ -450,6 +634,160 @@ def get_bot_run_timeline(bot: str, run_id: str) -> dict:
     tools = _group_tools(tool_entries)
     tool_count = sum(item['count'] for item in tools)
 
+    # profile cron executions.db and deliveries.db
+    try:
+        cron_dir = w.cron_home(home)
+    except (b.BridgeError, OSError):
+        cron_dir = None
+
+    exec_path = cron_dir / 'executions.db' if cron_dir is not None else None
+    exec_present = _present(exec_path) if exec_path is not None else False
+    exec_rows = []
+    exec_unavailable = True
+    exec_reason = 'Profile cron directory is unavailable or untrusted'
+    if exec_path is not None:
+        def query_executions(db):
+            return _select_rows(
+                db, 'executions', EXEC_COLUMNS, 'id', rid, order_by='finished_at'
+            )
+
+        result, error = _read_db(exec_path, 'cron executions.db', query_executions)
+        if error is not None or result is None:
+            exec_unavailable = True
+            exec_reason = error or 'cron executions.db is unavailable or untrusted'
+        else:
+            exec_rows = result
+            exec_unavailable = not exec_present
+            exec_reason = None if exec_present else 'cron executions.db is unavailable or untrusted'
+
+    # Safe fallback: usage audit fire_id -> job_id -> deterministic execution.
+    # Direct operations.db and executions.db id matches always take precedence.
+    usage_attempted = not bool(ops_rows or exec_rows)
+    usage_evidence = None
+    usage_source = None
+    provenance_usage = None
+    resolved_execution_id = None
+    if usage_attempted:
+        usage_res = _match_usage_fire(cron_dir, rid)
+        usage_status = usage_res['status']
+        usage_reason = usage_res['reason']
+        usage_matched = bool(usage_res['matched'])
+        execution_matched = False
+        usage_row = usage_res.get('row')
+        display_job = (
+            _clean(usage_row.get('job_id'), 128) or None
+            if usage_row is not None else None
+        )
+        display_exec = None
+        if usage_matched:
+            if cron_dir is None or exec_path is None or not exec_present:
+                usage_status = 'execution_unresolved'
+                usage_reason = 'cron executions.db is unavailable or untrusted'
+            else:
+                def query_job_executions(db):
+                    return _select_rows(
+                        db, 'executions', EXEC_COLUMNS, 'job_id',
+                        usage_row['job_id'], order_by='finished_at',
+                    )
+
+                job_rows, job_error = _read_db(
+                    exec_path, 'cron executions.db', query_job_executions
+                )
+                if job_error is not None or job_rows is None:
+                    usage_status = 'execution_unresolved'
+                    usage_reason = 'cron executions.db is unavailable or untrusted'
+                else:
+                    matched_exec, match_reason = _match_execution_for_usage(
+                        job_rows, usage_row['stamp'], usage_row['duration_ms']
+                    )
+                    if matched_exec is None:
+                        usage_status = (
+                            'ambiguous_execution'
+                            if match_reason and 'Ambiguous' in match_reason
+                            else 'execution_unresolved'
+                        )
+                        usage_reason = match_reason
+                    else:
+                        resolved_execution_id = matched_exec.get('id').strip()
+                        exec_rows = [matched_exec]
+                        execution_matched = True
+                        usage_status = 'matched'
+                        usage_reason = None
+                        display_exec = (
+                            _clean(resolved_execution_id, 200) or None
+                        )
+        evidence = dict(
+            source='cron/usage_audit.jsonl',
+            status=usage_status,
+            available=usage_matched,
+            matched=usage_matched,
+            execution_matched=execution_matched,
+            reason=_clean(usage_reason, 300) if usage_reason else None,
+            fire_id=rid,
+            provenance=[],
+        )
+        if display_job:
+            evidence['job_id'] = display_job
+        if usage_row is not None:
+            ts_out = _ts(usage_row.get('ts'))
+            if ts_out:
+                evidence['ts'] = ts_out
+            if usage_row.get('duration_ms') is not None:
+                evidence['duration_ms'] = usage_row['duration_ms']
+            model = _opt(usage_row.get('model'), 200)
+            if model:
+                evidence['model'] = model
+            if usage_row.get('tokens'):
+                evidence['tokens'] = dict(usage_row['tokens'])
+        if display_exec:
+            evidence['execution_id'] = display_exec
+        if usage_matched:
+            usage_filter = 'fire_id=' + rid
+            if display_job:
+                usage_filter += '; job_id=' + display_job
+            if display_exec:
+                usage_filter += '; execution_id=' + display_exec
+            provenance_usage = _prov(
+                'cron/usage_audit.jsonl', 'usage_audit.jsonl', 'fire_id',
+                usage_filter,
+            )
+            evidence['provenance'] = [provenance_usage]
+        usage_evidence = evidence
+        source_reason = None
+        if not usage_res['readable']:
+            source_reason = _clean(
+                usage_res['reason']
+                or 'cron/usage_audit.jsonl is unavailable or untrusted', 300
+            )
+        elif not usage_matched and usage_res.get('reason'):
+            source_reason = _clean(usage_res['reason'], 300)
+        usage_source = dict(
+            name='cron/usage_audit.jsonl', kind='profile-jsonl',
+            present=bool(usage_res['present']),
+            matched=1 if usage_matched else 0,
+            unavailable=not bool(usage_res['readable']),
+            reason=source_reason,
+        )
+    for row in exec_rows:
+        for field in (
+            'claimed_at', 'started_at', 'finished_at', 'scheduled_instant', 'progress_at',
+        ):
+            note_ts(row.get(field))
+
+    usage_unresolved = bool(
+        usage_evidence is not None and usage_evidence.get('matched')
+        and resolved_execution_id is None
+    )
+    if resolved_execution_id:
+        effective_execution_id = resolved_execution_id
+    elif usage_unresolved:
+        # A matched usage fire_id is not an execution ID. Do not fall back to
+        # querying delivery/retry records by fire_id when no unique execution
+        # could be resolved, to avoid attaching unrelated evidence.
+        effective_execution_id = None
+    else:
+        effective_execution_id = rid
+
     # delivery_retries.db
     retries_path = b.BASE / 'delivery_retries.db'
     retries_present = _present(retries_path)
@@ -461,6 +799,8 @@ def get_bot_run_timeline(bot: str, run_id: str) -> dict:
         selected = [_text_expr(col) for col in RETRY_COLUMNS if col in cols]
         if not selected:
             return None
+        if effective_execution_id is None:
+            return []
         sql = (
             'SELECT ' + ', '.join(selected)
             + ' FROM delivery_retries WHERE bot=? AND execution_id=?'
@@ -470,7 +810,9 @@ def get_bot_run_timeline(bot: str, run_id: str) -> dict:
             sql += ' ORDER BY ' + ', '.join(col + ' DESC' for col in order_cols)
         sql += ' LIMIT ?'
         try:
-            rows = db.execute(sql, (name, rid, MAX_ROWS)).fetchall()
+            rows = db.execute(
+                sql, (name, effective_execution_id, MAX_ROWS)
+            ).fetchall()
         except sqlite3.Error:
             return None
         return [dict(row) for row in rows]
@@ -503,37 +845,6 @@ def get_bot_run_timeline(bot: str, run_id: str) -> dict:
             created_at=_ts(row.get('created_at')),
         ))
 
-    # profile cron executions.db and deliveries.db
-    try:
-        cron_dir = w.cron_home(home)
-    except (b.BridgeError, OSError):
-        cron_dir = None
-
-    exec_path = cron_dir / 'executions.db' if cron_dir is not None else None
-    exec_present = _present(exec_path) if exec_path is not None else False
-    exec_rows = []
-    exec_unavailable = True
-    exec_reason = 'Profile cron directory is unavailable or untrusted'
-    if exec_path is not None:
-        def query_executions(db):
-            return _select_rows(
-                db, 'executions', EXEC_COLUMNS, 'id', rid, order_by='finished_at'
-            )
-
-        result, error = _read_db(exec_path, 'cron executions.db', query_executions)
-        if error is not None or result is None:
-            exec_unavailable = True
-            exec_reason = error or 'cron executions.db is unavailable or untrusted'
-        else:
-            exec_rows = result
-            exec_unavailable = not exec_present
-            exec_reason = None if exec_present else 'cron executions.db is unavailable or untrusted'
-    for row in exec_rows:
-        for field in (
-            'claimed_at', 'started_at', 'finished_at', 'scheduled_instant', 'progress_at',
-        ):
-            note_ts(row.get(field))
-
     deliveries_path = cron_dir / 'deliveries.db' if cron_dir is not None else None
     deliveries_present = _present(deliveries_path) if deliveries_path is not None else False
     delivery_rows = []
@@ -555,6 +866,9 @@ def get_bot_run_timeline(bot: str, run_id: str) -> dict:
                 if not selected:
                     tables[table] = None
                     continue
+                if effective_execution_id is None:
+                    tables[table] = []
+                    continue
                 sql = (
                     'SELECT ' + ', '.join(selected) + ' FROM ' + table
                     + ' WHERE execution_id=?'
@@ -566,7 +880,9 @@ def get_bot_run_timeline(bot: str, run_id: str) -> dict:
                     sql += ' ORDER BY ' + ', '.join(col + ' DESC' for col in order_cols)
                 sql += ' LIMIT ?'
                 try:
-                    rows = db.execute(sql, (rid, MAX_ROWS)).fetchall()
+                    rows = db.execute(
+                        sql, (effective_execution_id, MAX_ROWS)
+                    ).fetchall()
                 except sqlite3.Error:
                     tables[table] = None
                     continue
@@ -751,9 +1067,15 @@ def get_bot_run_timeline(bot: str, run_id: str) -> dict:
         count=len(approvals),
     )
 
+    if resolved_execution_id:
+        effective_exec_display = _clean(resolved_execution_id, 200)
+    elif usage_unresolved:
+        effective_exec_display = 'unresolved'
+    else:
+        effective_exec_display = rid
     provenance_retries = _prov(
         'delivery_retries.db', 'delivery_retries', 'bot+execution_id',
-        'bot=' + name + '; execution_id=' + rid,
+        'bot=' + name + '; execution_id=' + effective_exec_display,
     )
     has_delivery_evidence = bool(exec_rows or delivery_rows or tombstone_rows)
     if retry_items:
@@ -891,24 +1213,80 @@ def get_bot_run_timeline(bot: str, run_id: str) -> dict:
         final_status = 'unknown'
         delivery_reason = 'No execution or delivery evidence for this run'
 
-    provenance_delivery = [
-        _prov(
-            'cron executions.db', 'executions', 'id=run_id',
-            'execution id=' + rid,
-        ),
-        _prov(
-            'cron deliveries.db', 'deliveries', 'execution_id=run_id',
-            'execution_id=' + rid,
-        ),
-        _prov(
-            'cron deliveries.db', 'delivery_tombstones', 'execution_id=run_id',
-            'execution_id=' + rid,
-        ),
-        _prov(
-            'delivery_retries.db', 'delivery_retries', 'bot+execution_id',
-            'bot=' + name + '; execution_id=' + rid,
-        ),
-    ]
+    if resolved_execution_id:
+        usage_job_display = (
+            _clean(usage_evidence.get('job_id'), 128) if usage_evidence else ''
+        )
+        exec_filter = (
+            'fire_id=' + rid + '; job_id=' + usage_job_display
+            + '; execution_id=' + effective_exec_display
+        )
+        provenance_delivery = [
+            _prov(
+                'cron executions.db', 'executions', 'job_id+execution_id',
+                exec_filter,
+            ),
+            _prov(
+                'cron deliveries.db', 'deliveries', 'execution_id',
+                'execution_id=' + effective_exec_display + '; fire_id=' + rid,
+            ),
+            _prov(
+                'cron deliveries.db', 'delivery_tombstones', 'execution_id',
+                'execution_id=' + effective_exec_display + '; fire_id=' + rid,
+            ),
+            _prov(
+                'delivery_retries.db', 'delivery_retries', 'bot+execution_id',
+                'bot=' + name + '; execution_id=' + effective_exec_display
+                + '; fire_id=' + rid,
+            ),
+        ]
+    elif usage_unresolved:
+        usage_job_display = (
+            _clean(usage_evidence.get('job_id'), 128) if usage_evidence else ''
+        )
+        unresolved_filter = (
+            'fire_id=' + rid + '; job_id=' + usage_job_display
+            + '; execution_id=unresolved'
+        )
+        provenance_delivery = [
+            _prov(
+                'cron executions.db', 'executions', 'job_id',
+                unresolved_filter,
+            ),
+            _prov(
+                'cron deliveries.db', 'deliveries', 'execution_id',
+                'execution_id=unresolved; fire_id=' + rid,
+            ),
+            _prov(
+                'cron deliveries.db', 'delivery_tombstones', 'execution_id',
+                'execution_id=unresolved; fire_id=' + rid,
+            ),
+            _prov(
+                'delivery_retries.db', 'delivery_retries', 'bot+execution_id',
+                'bot=' + name + '; execution_id=unresolved; fire_id=' + rid,
+            ),
+        ]
+    else:
+        provenance_delivery = [
+            _prov(
+                'cron executions.db', 'executions', 'id=run_id',
+                'execution id=' + rid,
+            ),
+            _prov(
+                'cron deliveries.db', 'deliveries', 'execution_id=run_id',
+                'execution_id=' + rid,
+            ),
+            _prov(
+                'cron deliveries.db', 'delivery_tombstones', 'execution_id=run_id',
+                'execution_id=' + rid,
+            ),
+            _prov(
+                'delivery_retries.db', 'delivery_retries', 'bot+execution_id',
+                'bot=' + name + '; execution_id=' + rid,
+            ),
+        ]
+    if provenance_usage is not None:
+        provenance_delivery.append(provenance_usage)
     delivery_stage = dict(
         status=final_status,
         available=final_status != 'unknown',
@@ -989,8 +1367,28 @@ def get_bot_run_timeline(bot: str, run_id: str) -> dict:
             provenance_retries,
         ))
 
+    if usage_evidence is not None and usage_evidence.get('matched'):
+        job_display = usage_evidence.get('job_id') or 'unknown'
+        if usage_evidence.get('execution_matched') and usage_evidence.get('execution_id'):
+            usage_summary = (
+                'Usage audit fire_id ' + rid + ' matched execution '
+                + usage_evidence['execution_id'] + ' for job ' + job_display
+            )
+            usage_event_status = 'matched'
+        else:
+            usage_summary = (
+                'Usage audit fire_id ' + rid + ' matched job ' + job_display
+                + ' without a unique execution match'
+            )
+            usage_event_status = usage_evidence.get('status') or 'unresolved'
+        events.append(_event(
+            usage_evidence.get('ts'), 'usage', usage_event_status,
+            usage_summary, provenance_usage,
+        ))
+
     if execution_info is not None:
         exec_status = execution_info.get('status') or 'recorded'
+        exec_label = execution_info.get('id') or rid
         for field, label in (
             ('scheduled_instant', 'Execution scheduled'),
             ('claimed_at', 'Execution claimed'),
@@ -1001,7 +1399,7 @@ def get_bot_run_timeline(bot: str, run_id: str) -> dict:
             if execution_info.get(field) is not None:
                 events.append(_event(
                     execution_row.get(field), 'delivery', exec_status,
-                    label + ' for execution ' + rid,
+                    label + ' for execution ' + exec_label,
                     provenance_delivery[0],
                 ))
 
@@ -1059,10 +1457,13 @@ def get_bot_run_timeline(bot: str, run_id: str) -> dict:
             unavailable=deliveries_unavailable, reason=deliveries_reason,
         ),
     ]
+    if usage_source is not None:
+        sources.append(usage_source)
 
     evidence_found = bool(
         ops_row is not None or tools or approvals or retry_items
         or exec_rows or delivery_rows or tombstone_rows
+        or (usage_evidence is not None and usage_evidence.get('matched'))
     )
     policy = w.policy()
     policy_active = policy is not None
@@ -1081,4 +1482,6 @@ def get_bot_run_timeline(bot: str, run_id: str) -> dict:
         observed_at=w.now(),
         note=NOTE,
     )
+    if usage_evidence is not None:
+        result['usage_evidence'] = usage_evidence
     return _scrub(result, keep=(name, rid))
