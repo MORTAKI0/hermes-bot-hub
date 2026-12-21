@@ -913,7 +913,7 @@ class LaunchReadinessTests(LaunchReadinessFixture):
 class LaunchReadinessCatalogTests(LaunchReadinessFixture):
     def test_mcp_catalog_registration_schema_and_read_tier(self):
         tools = {tool.name: tool for tool in asyncio.run(b.mcp.list_tools())}
-        self.assertEqual(len(tools), 115)
+        self.assertEqual(len(tools), 116)
         self.assertIn('generate_gymtrack_launch_brief', tools)
         self.assertTrue(callable(getattr(b, 'generate_gymtrack_launch_brief')))
         schema = tools['generate_gymtrack_launch_brief'].inputSchema
