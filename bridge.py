@@ -90,6 +90,10 @@ import fleet_audit
 fleet_audit.b = sys.modules[__name__]
 import commitments
 commitments.b = sys.modules[__name__]
+import launch_readiness
+launch_readiness.b = sys.modules[__name__]
+import onboarding_progress
+onboarding_progress.b = sys.modules[__name__]
 wave4.b = sys.modules[__name__]
 wave3.b = sys.modules[__name__]
 wave2.b = sys.modules[__name__]
@@ -1917,6 +1921,10 @@ for _tool_name, _tier in (
 
 globals()['generate_fleet_audit_report'] = mcp.tool()(
     _govern('read')(getattr(fleet_audit, 'generate_fleet_audit_report')))
+globals()['generate_gymtrack_launch_brief'] = mcp.tool()(
+    _govern('read')(getattr(launch_readiness, 'generate_gymtrack_launch_brief')))
+globals()['generate_onboarding_progress_report'] = mcp.tool()(
+    _govern('read')(getattr(onboarding_progress, 'generate_onboarding_progress_report')))
 
 globals()['reconcile_meeting_commitments'] = mcp.tool()(
     _govern('read')(getattr(commitments, 'reconcile_meeting_commitments')))
