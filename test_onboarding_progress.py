@@ -454,8 +454,9 @@ class OnboardingProgressTests(unittest.TestCase):
             'alpha', cohort='test-cohort-a')
         steps = {step['step']: step for step in report['cohorts'][0]['steps']}
         requested = steps['requested']
-        self.assertEqual(requested['status'], 'observed')
-        self.assertEqual(requested['entered'], 5)
+        self.assertEqual(requested['status'], 'unknown')
+        self.assertEqual(requested['reason_code'], 'incomplete_events')
+        self.assertIsNone(requested['entered'])
         self.assertIsNone(requested['completed'])
         self.assertIsNone(requested['dropped'])
         self.assertIsNone(requested['completion_rate'])
@@ -463,6 +464,11 @@ class OnboardingProgressTests(unittest.TestCase):
         self.assertIsNone(requested['in_progress'])
         self.assertEqual(steps['approved']['status'], 'unknown')
         self.assertEqual(steps['approved']['reason_code'], 'no_events')
+        overall = report['cohorts'][0]['overall']
+        self.assertEqual(overall['status'], 'unknown')
+        self.assertIsNone(overall['observed_drop_off_total'])
+        self.assertIs(report['missing_data']['has_missing_data'], True)
+        self.assertIn('requested', report['missing_data']['unknown_step_names'])
         self.assertEqual(report['sources'][0]['status'], 'ok')
         self.assertEqual(report['sources'][0]['valid_records'], 1)
         self.assertEqual(report['sources'][1]['status'], 'ok')

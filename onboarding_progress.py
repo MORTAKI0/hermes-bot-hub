@@ -74,6 +74,7 @@ REASON_TEXT = {
     'missing_source': 'Event source file is missing; counts remain unknown',
     'unavailable_source': 'Event source is unavailable; counts remain unknown',
     'no_events': 'No aggregate events recorded for this cohort step; counts remain unknown',
+    'incomplete_events': 'Missing aggregate event types for this step; counts remain unknown',
 }
 
 NOTES = [
@@ -351,9 +352,11 @@ def _unknown_step(step, source, reason_code):
 
 
 def _build_step(step, source, events):
-    entered = events.get('entered')
-    completed = events.get('completed')
-    dropped = events.get('dropped')
+    if any(event not in events for event in EVENT_TYPES):
+        return _unknown_step(step, source, 'incomplete_events')
+    entered = events['entered']
+    completed = events['completed']
+    dropped = events['dropped']
     quality = 'ok'
     if entered is not None:
         if ((completed is not None and completed > entered)
@@ -463,11 +466,10 @@ def _build_cohort(cohort, aggregate, descriptors, effective_sources):
         if all(step['dropped'] is not None for step in steps):
             drop_off_total = sum(step['dropped'] for step in steps)
     observed_drop_off_total = None
-    if observed_steps:
+    if observed_steps and all(
+            step['dropped'] is not None for step in observed_steps):
         observed_drop_off_total = sum(
-            step['dropped'] for step in observed_steps
-            if step['dropped'] is not None
-        )
+            step['dropped'] for step in observed_steps)
     return {
         'cohort': cohort,
         'steps': steps,
