@@ -2875,7 +2875,7 @@ class EventTriggerTests(unittest.TestCase):
     # ------------------------------------------------------------------
     def test_mcp_catalog_event_tool_schemas_and_tiers(self):
         tools = {tool.name: tool for tool in asyncio.run(b.mcp.list_tools())}
-        self.assertEqual(len(tools), 116)
+        self.assertEqual(len(tools), 117)
         for _goal_tool in ('create_bot_goal', 'get_bot_goal', 'list_bot_goals'):
             self.assertIn(_goal_tool, tools)
         for name in (

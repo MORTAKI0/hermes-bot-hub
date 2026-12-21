@@ -1701,7 +1701,7 @@ class CloneCanaryTests(Wave1Tests):
     # ------------------------------------------------------------------ catalog
     def test_mcp_catalog_includes_clone_tools_schemas_and_tiers(self):
         tools = {tool.name: tool for tool in asyncio.run(b.mcp.list_tools())}
-        self.assertEqual(len(tools), 116)
+        self.assertEqual(len(tools), 117)
         for name in ('clone_bot_to_canary', 'get_bot_canary_clone'):
             self.assertIn(name, tools)
             self.assertTrue(callable(getattr(b, name)))

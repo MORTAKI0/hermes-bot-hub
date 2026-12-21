@@ -88,6 +88,8 @@ import plugin_updates
 plugin_updates.b = sys.modules[__name__]
 import fleet_audit
 fleet_audit.b = sys.modules[__name__]
+import commitments
+commitments.b = sys.modules[__name__]
 import launch_readiness
 launch_readiness.b = sys.modules[__name__]
 import onboarding_progress
@@ -1923,6 +1925,9 @@ globals()['generate_gymtrack_launch_brief'] = mcp.tool()(
     _govern('read')(getattr(launch_readiness, 'generate_gymtrack_launch_brief')))
 globals()['generate_onboarding_progress_report'] = mcp.tool()(
     _govern('read')(getattr(onboarding_progress, 'generate_onboarding_progress_report')))
+
+globals()['reconcile_meeting_commitments'] = mcp.tool()(
+    _govern('read')(getattr(commitments, 'reconcile_meeting_commitments')))
 
 if __name__ == "__main__":
     if len(sys.argv) == 2 and sys.argv[1] == "--check":
