@@ -2361,12 +2361,12 @@ class PluginUpdateTests(unittest.TestCase):
             self.assertIn(name, tools)
             self.assertTrue(callable(getattr(b, name)))
 
-        list_schema = tools['list_bot_plugins'].inputSchema
+        list_schema = tools['list_bot_plugins'].input_schema
         self.assertEqual(list_schema['type'], 'object')
         self.assertEqual(list_schema['required'], ['bot'])
         self.assertEqual(list_schema['properties']['bot']['type'], 'string')
 
-        preview_schema = tools['preview_plugin_update'].inputSchema
+        preview_schema = tools['preview_plugin_update'].input_schema
         self.assertEqual(preview_schema['type'], 'object')
         self.assertEqual(preview_schema['required'], ['bot', 'plugin'])
         self.assertEqual(preview_schema['properties']['bot']['type'], 'string')
@@ -2376,7 +2376,7 @@ class PluginUpdateTests(unittest.TestCase):
             [item['type'] for item in preview_schema['properties']['candidate']['anyOf']],
             ['object', 'null'])
 
-        pin_schema = tools['set_plugin_update_pin'].inputSchema
+        pin_schema = tools['set_plugin_update_pin'].input_schema
         self.assertEqual(pin_schema['type'], 'object')
         self.assertEqual(pin_schema['required'], ['bot', 'plugin'])
         props = pin_schema['properties']

@@ -916,7 +916,7 @@ class LaunchReadinessCatalogTests(LaunchReadinessFixture):
         self.assertEqual(len(tools), 119)
         self.assertIn('generate_gymtrack_launch_brief', tools)
         self.assertTrue(callable(getattr(b, 'generate_gymtrack_launch_brief')))
-        schema = tools['generate_gymtrack_launch_brief'].inputSchema
+        schema = tools['generate_gymtrack_launch_brief'].input_schema
         self.assertEqual(schema['type'], 'object')
         props = schema['properties']
         self.assertEqual(schema['required'], ['bot'])

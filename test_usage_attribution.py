@@ -1718,7 +1718,7 @@ class UsageAttributionTests(unittest.TestCase):
                      'record_kanban_review_receipt', 'complete_kanban_card',
                      'get_kanban_card_review'):
             self.assertIn(name, tools)
-        schema = tools['get_bot_usage'].inputSchema
+        schema = tools['get_bot_usage'].input_schema
         self.assertIn('bot', schema['properties'])
         self.assertIn('days', schema['properties'])
         self.assertEqual(schema['properties']['bot']['type'], 'string')

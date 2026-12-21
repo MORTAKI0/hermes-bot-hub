@@ -1705,7 +1705,7 @@ class CloneCanaryTests(Wave1Tests):
         for name in ('clone_bot_to_canary', 'get_bot_canary_clone'):
             self.assertIn(name, tools)
             self.assertTrue(callable(getattr(b, name)))
-        clone_schema = tools['clone_bot_to_canary'].inputSchema
+        clone_schema = tools['clone_bot_to_canary'].input_schema
         self.assertEqual(clone_schema['type'], 'object')
         clone_props = clone_schema['properties']
         self.assertEqual(clone_props['bot']['type'], 'string')
@@ -1717,7 +1717,7 @@ class CloneCanaryTests(Wave1Tests):
         self.assertIn('anyOf', clone_props['fields'])
         self.assertIsNone(clone_props['fields']['default'])
         self.assertEqual(clone_schema['required'], ['bot', 'canary_id'])
-        get_schema = tools['get_bot_canary_clone'].inputSchema
+        get_schema = tools['get_bot_canary_clone'].input_schema
         self.assertEqual(get_schema['type'], 'object')
         self.assertEqual(get_schema['properties']['bot']['type'], 'string')
         self.assertEqual(get_schema['properties']['canary_id']['type'], 'string')

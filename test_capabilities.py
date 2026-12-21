@@ -1036,7 +1036,7 @@ class CapabilityTests(unittest.TestCase):
     def test_mcp_tool_catalog_registration_and_read_governance(self):
         tools = {tool.name: tool for tool in asyncio.run(b.mcp.list_tools())}
         self.assertIn('get_bot_capabilities', tools)
-        schema = tools['get_bot_capabilities'].inputSchema
+        schema = tools['get_bot_capabilities'].input_schema
         self.assertIn('bot', schema['properties'])
         self.assertEqual(schema['properties']['bot']['type'], 'string')
         self.assertIn('bot', schema.get('required', []))

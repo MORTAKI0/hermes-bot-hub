@@ -956,7 +956,7 @@ class RunTimelineTests(unittest.TestCase):
                      'record_kanban_review_receipt', 'complete_kanban_card',
                      'get_kanban_card_review'):
             self.assertIn(name, tools)
-        schema = tools['get_bot_run_timeline'].inputSchema
+        schema = tools['get_bot_run_timeline'].input_schema
         self.assertEqual(schema.get('type'), 'object')
         self.assertEqual(schema['properties']['bot']['type'], 'string')
         self.assertEqual(schema['properties']['run_id']['type'], 'string')

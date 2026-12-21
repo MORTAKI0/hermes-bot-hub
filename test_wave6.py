@@ -256,7 +256,7 @@ class Wave6Tests(unittest.TestCase):
                     'toggle_bot_mcp_server', 'get_bot_model_routing', 'set_bot_fallback_models',
                     'set_bot_auxiliary_model'}
         self.assertTrue(expected <= tools.keys())
-        schema = tools['copy_bot_skill'].inputSchema
+        schema = tools['copy_bot_skill'].input_schema
         self.assertEqual(set(schema['required']), {'source_bot', 'target_bot', 'skill'})
         self.assertTrue(schema['properties']['dry_run']['default'])
 

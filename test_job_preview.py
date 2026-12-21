@@ -1685,7 +1685,7 @@ class JobPreviewTests(unittest.TestCase):
                      'record_kanban_review_receipt', 'complete_kanban_card',
                      'get_kanban_card_review'):
             self.assertIn(name, tools)
-        schema = tools['preview_bot_job_schedule'].inputSchema
+        schema = tools['preview_bot_job_schedule'].input_schema
         self.assertEqual(schema.get('type'), 'object')
         props = schema['properties']
         self.assertEqual(props['bot']['type'], 'string')

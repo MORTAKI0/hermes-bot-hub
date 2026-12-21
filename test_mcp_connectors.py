@@ -2277,12 +2277,12 @@ class McpConnectorTests(unittest.TestCase):
                      'get_bot_model_routing', 'set_bot_fallback_models'):
             self.assertIn(name, tools)
 
-        list_schema = tools['list_mcp_connectors'].inputSchema
+        list_schema = tools['list_mcp_connectors'].input_schema
         self.assertEqual(list_schema['type'], 'object')
         self.assertEqual(list_schema['required'], ['bot'])
         self.assertEqual(list_schema['properties']['bot']['type'], 'string')
 
-        configure_schema = tools['configure_mcp_connector'].inputSchema
+        configure_schema = tools['configure_mcp_connector'].input_schema
         self.assertEqual(configure_schema['type'], 'object')
         self.assertEqual(set(configure_schema['required']), {'bot', 'server_name'})
         props = configure_schema['properties']
@@ -2311,7 +2311,7 @@ class McpConnectorTests(unittest.TestCase):
         self.assertIn({'type': 'null'}, enabled_variants)
         self.assertIsNone(props['enabled']['default'])
 
-        discover_schema = tools['discover_mcp_connector'].inputSchema
+        discover_schema = tools['discover_mcp_connector'].input_schema
         self.assertEqual(discover_schema['type'], 'object')
         self.assertEqual(set(discover_schema['required']), {'bot', 'server_name'})
         dprops = discover_schema['properties']

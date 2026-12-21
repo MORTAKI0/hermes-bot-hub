@@ -739,7 +739,7 @@ class CommitmentTests(unittest.TestCase):
         self.assertEqual(len(tools), 119)
         self.assertIn('reconcile_meeting_commitments', tools)
         self.assertTrue(callable(getattr(b, 'reconcile_meeting_commitments')))
-        schema = tools['reconcile_meeting_commitments'].inputSchema
+        schema = tools['reconcile_meeting_commitments'].input_schema
         self.assertEqual(schema['type'], 'object')
         self.assertEqual(schema['required'], ['bot'])
         props = schema['properties']

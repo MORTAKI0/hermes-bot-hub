@@ -29,7 +29,8 @@ from typing import Optional
 from urllib.parse import quote
 
 import httpx
-from mcp.server.fastmcp import FastMCP
+from mcp.server import MCPServer as FastMCP
+from mcp.server.mcpserver.exceptions import ToolError as _MCPToolError
 
 HOME = Path.home()
 KANBAN_DB = HOME / ".hermes" / "kanban.db"
@@ -127,7 +128,7 @@ MAX_TOTAL_MESSAGE_CHARS = 60000
 MAX_PREVIEW_CHARS = 500
 
 
-class BridgeError(ValueError):
+class BridgeError(ValueError, _MCPToolError):
     """A local, actionable refusal. Message text never contains a secret."""
 
 

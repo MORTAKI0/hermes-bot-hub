@@ -986,7 +986,7 @@ class ContextAuditTests(unittest.TestCase):
             self.assertIn(_collector_tool, tools)
         self.assertIn('audit_bot_context', tools)
         self.assertTrue(callable(getattr(b, 'audit_bot_context')))
-        schema = tools['audit_bot_context'].inputSchema
+        schema = tools['audit_bot_context'].input_schema
         props = schema['properties']
         self.assertEqual(schema['required'], ['bot'])
         self.assertEqual(props['bot']['type'], 'string')

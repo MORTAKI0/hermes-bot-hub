@@ -1294,7 +1294,7 @@ class DeliveryCanaryTests(Wave1Tests):
                      'get_kanban_card_review'):
             self.assertIn(name, tools)
             self.assertTrue(callable(getattr(b, name)))
-        send_schema = tools['send_delivery_canary'].inputSchema
+        send_schema = tools['send_delivery_canary'].input_schema
         self.assertEqual(send_schema['type'], 'object')
         send_props = send_schema['properties']
         self.assertEqual(send_props['bot']['type'], 'string')
@@ -1307,7 +1307,7 @@ class DeliveryCanaryTests(Wave1Tests):
         self.assertIs(send_props['dry_run']['default'], True)
         self.assertEqual(send_schema['required'], ['bot', 'destination'])
 
-        retry_schema = tools['retry_delivery_canary'].inputSchema
+        retry_schema = tools['retry_delivery_canary'].input_schema
         retry_props = retry_schema['properties']
         self.assertEqual(retry_props['bot']['type'], 'string')
         self.assertEqual(retry_props['canary_id']['type'], 'string')
@@ -1315,7 +1315,7 @@ class DeliveryCanaryTests(Wave1Tests):
         self.assertIs(retry_props['dry_run']['default'], True)
         self.assertEqual(retry_schema['required'], ['bot', 'canary_id'])
 
-        get_schema = tools['get_delivery_canary'].inputSchema
+        get_schema = tools['get_delivery_canary'].input_schema
         get_props = get_schema['properties']
         self.assertEqual(get_props['bot']['type'], 'string')
         self.assertEqual(get_props['canary_id']['type'], 'string')

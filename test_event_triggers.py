@@ -2885,7 +2885,7 @@ class EventTriggerTests(unittest.TestCase):
             self.assertIn(name, tools)
             self.assertTrue(callable(getattr(b, name)))
 
-        configure_schema = tools['configure_event_trigger'].inputSchema
+        configure_schema = tools['configure_event_trigger'].input_schema
         self.assertEqual(configure_schema['type'], 'object')
         self.assertEqual(
             configure_schema['required'],
@@ -2904,7 +2904,7 @@ class EventTriggerTests(unittest.TestCase):
         self.assertEqual(props['dry_run']['type'], 'boolean')
         self.assertIs(props['dry_run']['default'], True)
 
-        simulate_schema = tools['simulate_event_trigger'].inputSchema
+        simulate_schema = tools['simulate_event_trigger'].input_schema
         self.assertEqual(
             simulate_schema['required'],
             ['bot', 'job_id', 'source', 'payload', 'signature'])
@@ -2917,7 +2917,7 @@ class EventTriggerTests(unittest.TestCase):
         self.assertEqual(props['delivery_id']['type'], 'string')
         self.assertEqual(props['delivery_id']['default'], '')
 
-        ingest_schema = tools['ingest_event_trigger'].inputSchema
+        ingest_schema = tools['ingest_event_trigger'].input_schema
         self.assertEqual(
             ingest_schema['required'],
             ['bot', 'job_id', 'source', 'payload', 'signature'])
@@ -2928,7 +2928,7 @@ class EventTriggerTests(unittest.TestCase):
         self.assertEqual(props['event_type']['default'], '')
         self.assertEqual(props['delivery_id']['default'], '')
 
-        get_schema = tools['get_event_trigger'].inputSchema
+        get_schema = tools['get_event_trigger'].input_schema
         self.assertEqual(get_schema['required'], ['bot'])
         props = get_schema['properties']
         self.assertEqual(props['bot']['type'], 'string')

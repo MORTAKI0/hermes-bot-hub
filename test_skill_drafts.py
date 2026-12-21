@@ -787,7 +787,7 @@ class SkillDraftsTests(unittest.TestCase):
         for name in ('draft_skill_from_run', 'get_skill_draft'):
             self.assertIn(name, tools)
             self.assertTrue(callable(getattr(b, name)))
-        draft_schema = tools['draft_skill_from_run'].inputSchema
+        draft_schema = tools['draft_skill_from_run'].input_schema
         self.assertEqual(draft_schema.get('required'), ['bot', 'receipt'])
         props = draft_schema['properties']
         self.assertEqual(props['bot']['type'], 'string')
@@ -796,7 +796,7 @@ class SkillDraftsTests(unittest.TestCase):
         self.assertEqual(props['name']['default'], '')
         self.assertEqual(props['dry_run']['type'], 'boolean')
         self.assertIs(props['dry_run']['default'], True)
-        get_schema = tools['get_skill_draft'].inputSchema
+        get_schema = tools['get_skill_draft'].input_schema
         self.assertEqual(get_schema.get('required'), ['bot'])
         get_props = get_schema['properties']
         self.assertEqual(get_props['bot']['type'], 'string')

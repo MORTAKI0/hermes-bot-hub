@@ -1508,7 +1508,7 @@ class ConfigBundleTests(unittest.TestCase):
         for name in ('apply_bot_config_bundle', 'get_bot_config_bundle_state'):
             self.assertIn(name, tools)
             self.assertTrue(callable(getattr(b, name)))
-        schema = tools['apply_bot_config_bundle'].inputSchema
+        schema = tools['apply_bot_config_bundle'].input_schema
         props = schema['properties']
         self.assertEqual(props['bot']['type'], 'string')
         self.assertEqual(props['bundle']['type'], 'object')
@@ -1519,7 +1519,7 @@ class ConfigBundleTests(unittest.TestCase):
         self.assertEqual(props['dry_run']['type'], 'boolean')
         self.assertIs(props['dry_run']['default'], True)
         self.assertEqual(schema['required'], ['bot', 'bundle'])
-        state_schema = tools['get_bot_config_bundle_state'].inputSchema
+        state_schema = tools['get_bot_config_bundle_state'].input_schema
         self.assertEqual(state_schema['required'], ['bot'])
         self.assertEqual(state_schema['properties']['bot']['type'], 'string')
 

@@ -2470,11 +2470,11 @@ class GoalBlockerCatalogTests(GoalBlockerTests):
                 'get_bot_goal', 'list_bot_goals', 'create_bot_goal'):
             self.assertIn(name, tools)
             self.assertTrue(callable(getattr(b, name)))
-        get_schema = tools['get_bot_goal_blocker'].inputSchema
+        get_schema = tools['get_bot_goal_blocker'].input_schema
         self.assertEqual(get_schema['required'], ['bot', 'session_id'])
         self.assertEqual(get_schema['properties']['bot']['type'], 'string')
         self.assertEqual(get_schema['properties']['session_id']['type'], 'string')
-        list_schema = tools['list_bot_goal_blockers'].inputSchema
+        list_schema = tools['list_bot_goal_blockers'].input_schema
         self.assertEqual(list_schema['required'], ['bot'])
         self.assertEqual(list_schema['properties']['bot']['type'], 'string')
         self.assertEqual(list_schema['properties']['limit']['type'], 'integer')
