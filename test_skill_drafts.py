@@ -157,6 +157,20 @@ class SkillDraftsTests(unittest.TestCase):
         self.assertFalse((self.home / 'skills').exists())
         self.assertFalse((self.home / '.bridge.lock').exists())
 
+    def test_public_preview_failure_creates_no_base_or_audit(self):
+        before = snapshot_tree(self.root)
+        with self.assertRaises(b.BridgeError):
+            b.draft_skill_from_run(
+                'alpha', self.receipt(status='failed'), dry_run=True)
+        self.assertEqual(snapshot_tree(self.root), before)
+        self.assertFalse(b.BASE.exists())
+        self.policy(allowed_bots=['alpha'], allowed_tiers=['read'])
+        before_denied = snapshot_tree(self.root)
+        with self.assertRaises(b.BridgeError):
+            b.draft_skill_from_run('alpha', self.receipt(), dry_run=True)
+        self.assertEqual(snapshot_tree(self.root), before_denied)
+        self.assertFalse((b.BASE / 'audit.jsonl').exists())
+
     def test_apply_successful_fixture_creates_private_draft_and_audit(self):
         self.policy(allowed_bots=['alpha'], allowed_tiers=['read', 'operate'])
         home_before = snapshot_tree(self.home)
@@ -428,6 +442,34 @@ class SkillDraftsTests(unittest.TestCase):
             sd.get_skill_draft('alpha', applied['draft_id'])
         self.assertEqual(snapshot_tree(self.root), before)
 
+    def test_read_path_invalid_policy_with_missing_store_fails_closed(self):
+        self.policy(
+            allowed_bots=['alpha'], allowed_tiers=['read', 'operate'],
+            allowed_skill_draft_sources='cron')
+        before = snapshot_tree(self.root)
+        for draft_id in ('', 'a' * 64):
+            with self.assertRaisesRegex(
+                    b.BridgeError, 'Invalid policy file; access denied'):
+                b.get_skill_draft('alpha', draft_id)
+        self.assertEqual(snapshot_tree(self.root), before)
+
+    def test_apply_audit_failure_rolls_back_draft_and_retries(self):
+        receipt = self.receipt()
+        preview = sd.draft_skill_from_run('alpha', receipt, dry_run=True)
+        draft_id = preview['draft_id']
+        path = self.draft_file('alpha', draft_id)
+        with mock.patch.object(
+                sd.w, 'record_audit',
+                side_effect=b.BridgeError('simulated audit failure')):
+            with self.assertRaisesRegex(b.BridgeError, 'simulated audit failure'):
+                sd.draft_skill_from_run('alpha', receipt, dry_run=False)
+        self.assertFalse(path.exists())
+        self.assertFalse((b.BASE / 'audit.jsonl').exists())
+        applied = sd.draft_skill_from_run('alpha', receipt, dry_run=False)
+        self.assertTrue(applied['applied'])
+        self.assertTrue(path.is_file())
+        self.assertEqual(len(self.audit_rows()), 1)
+
     # ------------------------------------------------- receipt validation
 
     def test_receipt_validation_edges_no_writes_and_bounded_errors(self):
@@ -657,6 +699,14 @@ class SkillDraftsTests(unittest.TestCase):
                             'source': 'sk-storedsecret123'}})),
             ('created-secret-tamper', json.dumps({
                 **json.loads(original), 'created_at': 'Bearer storedsecret123'})),
+            ('inputs-tamper', json.dumps({
+                **json.loads(original), 'inputs': 'Tampered benign input'})),
+            ('steps-tamper', json.dumps({
+                **json.loads(original),
+                'steps': ['Tampered benign step']})),
+            ('markdown-tamper', json.dumps({
+                **json.loads(original),
+                'skill_markdown': json.loads(original)['skill_markdown'] + '\nTampered'})),
         ):
             with self.subTest(case=label):
                 path.write_text(payload)

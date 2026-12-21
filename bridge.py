@@ -1918,7 +1918,8 @@ for _tool_name, _tier in (
 globals()['generate_fleet_audit_report'] = mcp.tool()(
     _govern('read')(getattr(fleet_audit, 'generate_fleet_audit_report')))
 globals()['draft_skill_from_run'] = mcp.tool()(
-    _govern('operate')(getattr(skill_drafts, 'draft_skill_from_run')))
+    _govern('operate', audit_preview_failures=False)(
+        getattr(skill_drafts, 'draft_skill_from_run')))
 globals()['get_skill_draft'] = mcp.tool()(
     _govern('read')(getattr(skill_drafts, 'get_skill_draft')))
 

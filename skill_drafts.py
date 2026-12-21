@@ -429,6 +429,13 @@ def _sanitize_receipt(bot, receipt, *, source, source_bot, draft_name):
 
     skill_name = _validate_draft_name(draft_name, receipt_id)
 
+    boundaries = list(BASE_APPROVAL_BOUNDARIES)
+    for point in approval_points:
+        if point not in boundaries:
+            boundaries.append(point)
+    max_boundaries = MAX_APPROVAL_POINTS + len(BASE_APPROVAL_BOUNDARIES)
+    boundaries = boundaries[:max_boundaries]
+
     receipt_digest = _sha256(_canonical({
         'receipt_id': receipt_id,
         'source': source,
@@ -438,15 +445,8 @@ def _sanitize_receipt(bot, receipt, *, source, source_bot, draft_name):
         'output': output,
         'steps': steps,
         'steps_supplied': steps_supplied,
-        'approval_points': approval_points,
+        'approval_points': boundaries,
     }))
-
-    boundaries = list(BASE_APPROVAL_BOUNDARIES)
-    for point in approval_points:
-        if point not in boundaries:
-            boundaries.append(point)
-    max_boundaries = MAX_APPROVAL_POINTS + len(BASE_APPROVAL_BOUNDARIES)
-    boundaries = boundaries[:max_boundaries]
 
     markdown = _build_skill_markdown(
         skill_name=skill_name,
@@ -485,6 +485,7 @@ def _sanitize_receipt(bot, receipt, *, source, source_bot, draft_name):
         'skill_installed': False,
         'routine_created': False,
         'profile_written': False,
+        'steps_supplied': steps_supplied,
         'inputs': inputs,
         'output': output,
         'expected_output': output,
@@ -891,7 +892,9 @@ def _validate_stored_record(record, bot, draft_id):
     source = receipt.get('source')
     source_bot = receipt.get('source_bot')
     digest = receipt.get('digest')
-    if (not isinstance(receipt_id, str) or not RECEIPT_ID_RE.fullmatch(receipt_id)
+    steps_supplied = record.get('steps_supplied')
+    if (type(steps_supplied) is not bool
+            or not isinstance(receipt_id, str) or not RECEIPT_ID_RE.fullmatch(receipt_id)
             or _redact_text(receipt_id) != receipt_id
             or not isinstance(source, str) or not SOURCE_RE.fullmatch(source)
             or _redact_text(source) != source
@@ -900,6 +903,43 @@ def _validate_stored_record(record, bot, draft_id):
             or not isinstance(digest, str) or not HEX64_RE.fullmatch(digest)
             or type(receipt.get('redactions_applied')) is not int
             or not 0 <= receipt.get('redactions_applied') <= 10 ** 9):
+        raise b.BridgeError('Invalid skill draft metadata')
+    if expected != output:
+        raise b.BridgeError('Invalid skill draft metadata')
+    expected_digest = _sha256(_canonical({
+        'receipt_id': receipt_id,
+        'source': source,
+        'source_bot': source_bot,
+        'status': 'success',
+        'inputs': inputs,
+        'output': output,
+        'steps': steps,
+        'steps_supplied': steps_supplied,
+        'approval_points': points,
+    }))
+    if expected_digest != digest:
+        raise b.BridgeError('Invalid skill draft metadata')
+    expected_markdown = _build_skill_markdown(
+        skill_name=name,
+        receipt_id=receipt_id,
+        source=source,
+        inputs=inputs,
+        output=output,
+        steps=steps,
+        approval_points=points,
+        receipt_digest=digest,
+    )
+    if markdown != expected_markdown:
+        raise b.BridgeError('Invalid skill draft metadata')
+    expected_draft_id = _sha256(_canonical({
+        'bot': bot,
+        'receipt_id': receipt_id,
+        'source': source,
+        'skill_name': name,
+        'receipt_digest': digest,
+        'skill_markdown_digest': _sha256(markdown),
+    }))
+    if expected_draft_id != draft_id:
         raise b.BridgeError('Invalid skill draft metadata')
     created_at = record.get('created_at')
     if (not isinstance(created_at, str) or len(created_at) > 64
@@ -921,6 +961,7 @@ def _validate_stored_record(record, bot, draft_id):
         'skill_installed': False,
         'routine_created': False,
         'profile_written': False,
+        'steps_supplied': steps_supplied,
         'inputs': inputs,
         'output': output,
         'expected_output': expected,
@@ -1095,9 +1136,16 @@ def draft_skill_from_run(
             path = Path(parent) / filename
             b._atomic_write_text(path, payload, 0o600)
             observed_at = w.now()
-            w.record_audit(
-                bot_name, 'draft_skill_from_run', 'operate',
-                revision=prepared['draft_id'], outcome='success')
+            try:
+                w.record_audit(
+                    bot_name, 'draft_skill_from_run', 'operate',
+                    revision=prepared['draft_id'], outcome='success')
+            except BaseException:
+                try:
+                    os.unlink(path)
+                except OSError:
+                    pass
+                raise
             return _apply_result(
                 prepared, applied=True, replayed=False, created=True,
                 writes_performed=True, recorded=True, observed_at=observed_at)
@@ -1115,6 +1163,8 @@ def get_skill_draft(bot: str, draft_id: str = '') -> dict:
     if not b.PROFILE_ID.fullmatch(bot_name) or bot_name == 'default':
         raise b.BridgeError('Invalid bot name')
     w.authorize(bot_name, 'read')
+    # Validate malformed source policy even when the store/bot/draft is absent.
+    allowed_sources = _allowed_draft_sources(bot_name)
     if not isinstance(draft_id, str):
         raise b.BridgeError('Invalid draft_id')
     if draft_id:
@@ -1181,7 +1231,9 @@ def get_skill_draft(bot: str, draft_id: str = '') -> dict:
                     'policy_active': w.policy() is not None,
                     'observed_at': w.now(),
                 }
-            _enforce_source_policy(bot_name, record['receipt']['source'])
+            if (allowed_sources is not None
+                    and record['receipt']['source'] not in allowed_sources):
+                raise b.BridgeError('Policy denies this skill draft source')
             result = dict(record)
             result.update(
                 found=True,
@@ -1196,7 +1248,6 @@ def get_skill_draft(bot: str, draft_id: str = '') -> dict:
             names = sorted(os.listdir(parent))
         except OSError:
             raise b.BridgeError('Cannot inspect skill drafts') from None
-        allowed_sources = _allowed_draft_sources(bot_name)
         records = []
         truncated = False
         for filename in names:
