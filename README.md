@@ -71,6 +71,8 @@ Alert readiness reports `hermes-tunnel` stdio request/response polling, not unpr
 
 SQLite reads use read-only connections. Listings contain stored rows, and hidden Bot Chat rows are candidates rather than verified canonical ownership. Pages can shift during concurrent changes. Reads return raw active rows; compression copies can repeat, display deduplication and compacted history are unsupported, and ambiguous lineage fails closed. SQLite schema and WAL availability affect reads.
 
+`generate_gymtrack_launch_brief` (`read`) generates a read-only GymTrack launch-readiness brief from a private local `BASE/launch_readiness.json` fixture store. It reads only approved GitLab, Notion, and EGA House references allowed by bot/tier/source policy, reports merged, deployed, and DEV-accepted stages separately with bounded redacted evidence, blocker, owner when stated, and advisory recommendations. Missing evidence remains `unknown`; a merge, deployment, or CI result is never treated as DEV acceptance, and the tool never edits issues, writes stores/audit, or deploys.
+
 Run the bridge test suite on the VM with existing dependencies:
 
 ```sh
