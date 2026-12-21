@@ -723,7 +723,7 @@ class OnboardingProgressTests(unittest.TestCase):
         self.assertEqual(len(tools), 119)
         self.assertIn('generate_onboarding_progress_report', tools)
         self.assertTrue(callable(getattr(b, 'generate_onboarding_progress_report')))
-        schema = tools['generate_onboarding_progress_report'].inputSchema
+        schema = tools['generate_onboarding_progress_report'].input_schema
         self.assertEqual(schema['type'], 'object')
         props = schema['properties']
         for name in ('bot', 'cohort', 'source'):

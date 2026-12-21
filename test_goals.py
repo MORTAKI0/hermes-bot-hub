@@ -1773,7 +1773,7 @@ class GoalsTestCase(unittest.TestCase):
         for name in ('create_bot_goal', 'get_bot_goal', 'list_bot_goals'):
             self.assertIn(name, tools)
             self.assertTrue(callable(getattr(b, name)))
-        create_schema = tools['create_bot_goal'].inputSchema
+        create_schema = tools['create_bot_goal'].input_schema
         props = create_schema['properties']
         self.assertEqual(create_schema['required'], [
             'bot', 'session_id', 'objective', 'success_criteria',
@@ -1797,11 +1797,11 @@ class GoalsTestCase(unittest.TestCase):
         self.assertEqual(props['dry_run']['type'], 'boolean')
         self.assertIs(props['dry_run']['default'], True)
 
-        get_schema = tools['get_bot_goal'].inputSchema
+        get_schema = tools['get_bot_goal'].input_schema
         self.assertEqual(get_schema['required'], ['bot', 'session_id'])
         self.assertEqual(get_schema['properties']['bot']['type'], 'string')
         self.assertEqual(get_schema['properties']['session_id']['type'], 'string')
-        list_schema = tools['list_bot_goals'].inputSchema
+        list_schema = tools['list_bot_goals'].input_schema
         self.assertEqual(list_schema['required'], ['bot'])
         self.assertEqual(list_schema['properties']['bot']['type'], 'string')
         self.assertEqual(list_schema['properties']['limit']['type'], 'integer')

@@ -2256,10 +2256,10 @@ class RunBudgetTests(unittest.TestCase):
             'record_kanban_review_receipt', 'complete_kanban_card', 'get_kanban_card_review',
         ):
             self.assertIn(name, tools)
-        budget_schema = tools['get_bot_run_budget'].inputSchema
+        budget_schema = tools['get_bot_run_budget'].input_schema
         self.assertEqual(budget_schema['properties']['bot']['type'], 'string')
         self.assertIn('bot', budget_schema['required'])
-        set_schema = tools['set_bot_run_budget'].inputSchema
+        set_schema = tools['set_bot_run_budget'].input_schema
         props = set_schema['properties']
         self.assertEqual(props['bot']['type'], 'string')
         self.assertIn('bot', set_schema['required'])
@@ -2271,7 +2271,7 @@ class RunBudgetTests(unittest.TestCase):
             self.assertIsNone(props[field]['default'])
             self.assertIn({'type': 'integer'}, props[field]['anyOf'])
             self.assertIn({'type': 'null'}, props[field]['anyOf'])
-        state_schema = tools['get_bot_run_budget_state'].inputSchema
+        state_schema = tools['get_bot_run_budget_state'].input_schema
         self.assertEqual(state_schema['properties']['bot']['type'], 'string')
         for field in ('run_id', 'request_id'):
             self.assertEqual(state_schema['properties'][field]['default'], '')

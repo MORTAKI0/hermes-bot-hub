@@ -237,4 +237,4 @@ class Wave5Tests(unittest.TestCase):
     def test_wave5_mcp_registration_and_wait_schema(self):
         tools = {tool.name: tool for tool in asyncio.run(b.mcp.list_tools())}
         self.assertTrue({'get_fleet_overview', 'get_bot_usage', 'provision_bot_api_key'} <= tools.keys())
-        self.assertEqual(tools['ask_bot'].inputSchema['properties']['wait_seconds']['default'], 0)
+        self.assertEqual(tools['ask_bot'].input_schema['properties']['wait_seconds']['default'], 0)

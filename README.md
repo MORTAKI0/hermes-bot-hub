@@ -73,7 +73,8 @@ SQLite reads use read-only connections. Listings contain stored rows, and hidden
 
 `generate_gymtrack_launch_brief` (`read`) generates a read-only GymTrack launch-readiness brief from a private local `BASE/launch_readiness.json` fixture store. It reads only approved GitLab, Notion, and EGA House references allowed by bot/tier/source policy, reports merged, deployed, and DEV-accepted stages separately with bounded redacted evidence, blocker, owner when stated, and advisory recommendations. Missing evidence remains `unknown`; a merge, deployment, or CI result is never treated as DEV acceptance, and the tool never edits issues, writes stores/audit, or deploys.
 
-Run the bridge test suite on the VM with existing dependencies:
+Run the bridge test suite on the VM with Python 3.11+ and `mcp>=2.3.0`
+(needed for MCP `2026-07-28` `server/discover` support):
 
 ```sh
 /home/ubuntu/.local/share/hermes-mcp-bridge/.venv/bin/python -m unittest -v test_bridge test_readonly_sqlite test_wave1 test_wave2 test_wave3 test_wave4 test_review_fixes test_wave5 test_wave6 test_wave7 test_wave8 test_wave9

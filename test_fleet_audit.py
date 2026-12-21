@@ -1399,7 +1399,7 @@ class FleetAuditTests(unittest.TestCase):
         self.assertEqual(len(tools), 119)
         self.assertIn('generate_fleet_audit_report', tools)
         self.assertTrue(callable(getattr(b, 'generate_fleet_audit_report')))
-        schema = tools['generate_fleet_audit_report'].inputSchema
+        schema = tools['generate_fleet_audit_report'].input_schema
         self.assertEqual(schema['type'], 'object')
         props = schema['properties']
         for name in ('bot', 'days', 'stale_after_seconds', 'high_token_threshold',

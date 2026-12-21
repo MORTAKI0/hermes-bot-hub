@@ -7,7 +7,10 @@ directory and every gateway response is mocked. Run with:
 import asyncio
 import json
 import os
+import select
 import stat
+import subprocess
+import sys
 import tempfile
 import types
 import unittest
@@ -300,6 +303,67 @@ class BridgeTest(unittest.TestCase):
         result = self._run(b.get_bot_run("alpha", "x"))
         self.assertEqual(result["http_status"], 401)
         self.assertNotIn("existing-key", json.dumps(result))
+
+    # -- MCP protocol / hygiene --------------------------------------------------
+
+    def test_bridge_error_is_mcp_tool_error(self):
+        from mcp.server.mcpserver.exceptions import ToolError
+        self.assertTrue(issubclass(b.BridgeError, ToolError))
+
+    def test_modern_mcp_discover_and_tools_list(self):
+        env = dict(os.environ)
+        env['HOME'] = str(self.tmp)
+        env['PYTHONDONTWRITEBYTECODE'] = '1'
+        env.pop('HERMES_BRIDGE_POLICY', None)
+        env.pop('HERMES_HOME', None)
+        proc = subprocess.Popen(
+            [sys.executable, str(Path(b.__file__).resolve())],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            text=True, bufsize=1, env=env)
+        try:
+            meta = {
+                'io.modelcontextprotocol/protocolVersion': '2026-07-28',
+                'io.modelcontextprotocol/clientCapabilities': {},
+                'io.modelcontextprotocol/clientInfo': {'name': 'bridge-test', 'version': '1.0'},
+            }
+
+            def send(request):
+                proc.stdin.write(json.dumps(request) + '\n')
+                proc.stdin.flush()
+
+            def receive():
+                ready, _, _ = select.select([proc.stdout], [], [], 10)
+                self.assertTrue(ready, 'timed out waiting for MCP response')
+                line = proc.stdout.readline()
+                self.assertTrue(line, 'MCP bridge exited before responding')
+                return json.loads(line)
+
+            send({'jsonrpc': '2.0', 'id': 'discover', 'method': 'server/discover',
+                  'params': {'_meta': meta}})
+            discover = receive()['result']
+            self.assertEqual(discover['resultType'], 'complete')
+            self.assertIn('2026-07-28', discover['supportedVersions'])
+            self.assertIn('tools', discover['capabilities'])
+
+            send({'jsonrpc': '2.0', 'id': 'tools', 'method': 'tools/list',
+                  'params': {'_meta': meta}})
+            tools = receive()['result']['tools']
+            names = {tool['name'] for tool in tools}
+            self.assertEqual(len(tools), len(asyncio.run(b.mcp.list_tools())))
+            self.assertIn('draft_skill_from_run', names)
+            self.assertIn('get_bot_status', names)
+
+            proc.stdin.close()
+            self.assertEqual(proc.wait(timeout=10), 0)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+            proc.wait(timeout=10)
+            for stream in (proc.stdin, proc.stdout, proc.stderr):
+                if stream is not None:
+                    stream.close()
+        self.assertEqual(list(self.profiles.iterdir()), [])
+        self.assertFalse((self.tmp / '.local').exists())
 
     # -- syntax/source hygiene ---------------------------------------------------
 

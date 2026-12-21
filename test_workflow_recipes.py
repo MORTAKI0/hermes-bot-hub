@@ -1187,11 +1187,11 @@ class WorkflowRecipesTests(unittest.TestCase):
         for name in ('export_workflow_recipe', 'import_workflow_recipe'):
             self.assertIn(name, tools)
             self.assertTrue(callable(getattr(b, name)))
-        export_schema = tools['export_workflow_recipe'].inputSchema
+        export_schema = tools['export_workflow_recipe'].input_schema
         self.assertEqual(export_schema['required'], ['bot'])
         self.assertEqual(export_schema['properties']['bot']['type'], 'string')
         self.assertEqual(export_schema['properties']['name']['default'], '')
-        import_schema = tools['import_workflow_recipe'].inputSchema
+        import_schema = tools['import_workflow_recipe'].input_schema
         self.assertEqual(import_schema['required'], ['recipe', 'bot_id'])
         self.assertEqual(import_schema['properties']['recipe']['type'], 'object')
         props = import_schema['properties']

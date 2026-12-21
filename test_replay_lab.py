@@ -2316,7 +2316,7 @@ class ReplayLabTests(unittest.TestCase):
             self.assertIn(_collector_tool, tools)
         self.assertIn('run_replay_experiment', tools)
         self.assertTrue(callable(getattr(b, 'run_replay_experiment')))
-        schema = tools['run_replay_experiment'].inputSchema
+        schema = tools['run_replay_experiment'].input_schema
         props = schema['properties']
         self.assertEqual(props['bot']['type'], 'string')
         self.assertEqual(props['fixture']['type'], 'object')

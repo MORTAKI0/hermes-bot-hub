@@ -1536,13 +1536,13 @@ class ScriptJobsTests(unittest.TestCase):
                      'apply_bot_config_bundle', 'get_bot_config_bundle_state'):
             self.assertIn(name, tools)
 
-        self.assertEqual(tools['list_job_collectors'].inputSchema['properties'], {})
-        run_schema = tools['run_approved_collector'].inputSchema
+        self.assertEqual(tools['list_job_collectors'].input_schema['properties'], {})
+        run_schema = tools['run_approved_collector'].input_schema
         self.assertEqual(run_schema['required'], ['bot', 'collector', 'collector_input'])
         self.assertEqual(run_schema['properties']['limit']['default'], 10)
         self.assertEqual(run_schema['properties']['limit']['type'], 'integer')
 
-        create_schema = tools['create_collector_job'].inputSchema
+        create_schema = tools['create_collector_job'].input_schema
         self.assertEqual(
             create_schema['required'],
             ['bot', 'name', 'schedule', 'collector', 'collector_input'],
@@ -1561,7 +1561,7 @@ class ScriptJobsTests(unittest.TestCase):
                           'script_path', 'code'):
             self.assertNotIn(forbidden, props)
 
-        get_schema = tools['get_collector_job'].inputSchema
+        get_schema = tools['get_collector_job'].input_schema
         self.assertEqual(get_schema['required'], ['bot', 'job_id'])
         self.assertEqual(get_schema['properties']['bot']['type'], 'string')
         self.assertEqual(get_schema['properties']['job_id']['type'], 'string')

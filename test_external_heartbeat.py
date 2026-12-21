@@ -1548,7 +1548,7 @@ class ExternalHeartbeatTests(Wave1Tests):
                      'get_kanban_card_review'):
             self.assertIn(name, tools)
             self.assertTrue(callable(getattr(b, name)))
-        ingest_schema = tools['ingest_gateway_heartbeat_observation'].inputSchema
+        ingest_schema = tools['ingest_gateway_heartbeat_observation'].input_schema
         self.assertEqual(ingest_schema['type'], 'object')
         props = ingest_schema['properties']
         for field in ('observer', 'state', 'observed_at', 'signature'):
@@ -1563,7 +1563,7 @@ class ExternalHeartbeatTests(Wave1Tests):
         self.assertIs(props['dry_run']['default'], True)
         self.assertEqual(ingest_schema['required'],
                          ['observer', 'state', 'observed_at', 'signature'])
-        status_schema = tools['get_external_heartbeat_status'].inputSchema
+        status_schema = tools['get_external_heartbeat_status'].input_schema
         self.assertEqual(status_schema['type'], 'object')
         status_props = status_schema['properties']
         self.assertEqual(status_props['observer']['type'], 'string')

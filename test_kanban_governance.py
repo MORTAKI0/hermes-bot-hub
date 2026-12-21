@@ -1683,33 +1683,33 @@ class McpCatalogTests(GovTestCase):
             self.assertTrue(callable(getattr(b, name)))
         for name in self.MUTATING:
             with self.subTest(name=name):
-                props = tools[name].inputSchema['properties']
+                props = tools[name].input_schema['properties']
                 self.assertEqual(props['dry_run']['type'], 'boolean')
                 self.assertIs(props['dry_run']['default'], True)
         for name in ('request_kanban_review', 'record_kanban_review_receipt',
                      'complete_kanban_card'):
             with self.subTest(name=name):
-                self.assertIn('card_id', tools[name].inputSchema['properties'])
-                self.assertIn('card_id', tools[name].inputSchema.get('required', []))
-        review = tools['request_kanban_review'].inputSchema['properties']
+                self.assertIn('card_id', tools[name].input_schema['properties'])
+                self.assertIn('card_id', tools[name].input_schema.get('required', []))
+        review = tools['request_kanban_review'].input_schema['properties']
         for field in ('card_id', 'revision', 'summary', 'reviewer_bot'):
             self.assertEqual(review[field]['type'], 'string')
         self.assertEqual(review['summary']['default'], '')
         self.assertEqual(review['reviewer_bot']['default'], '')
-        receipt = tools['record_kanban_review_receipt'].inputSchema['properties']
+        receipt = tools['record_kanban_review_receipt'].input_schema['properties']
         for field in ('card_id', 'revision', 'decision', 'summary'):
             self.assertEqual(receipt[field]['type'], 'string')
-        complete = tools['complete_kanban_card'].inputSchema['properties']
+        complete = tools['complete_kanban_card'].input_schema['properties']
         for field in ('card_id', 'revision', 'result', 'summary'):
             self.assertEqual(complete[field]['type'], 'string')
-        read = tools['get_kanban_card_review'].inputSchema
+        read = tools['get_kanban_card_review'].input_schema
         self.assertEqual(read['properties']['card_id']['type'], 'string')
         self.assertNotIn('dry_run', read['properties'])
         self.assertIn('card_id', read.get('required', []))
-        add = tools['add_kanban_dependency'].inputSchema['properties']
+        add = tools['add_kanban_dependency'].input_schema['properties']
         for field in ('parent_id', 'child_id'):
             self.assertEqual(add[field]['type'], 'string')
-            self.assertIn(field, tools['add_kanban_dependency'].inputSchema['required'])
+            self.assertIn(field, tools['add_kanban_dependency'].input_schema['required'])
 
 
 if __name__ == '__main__':

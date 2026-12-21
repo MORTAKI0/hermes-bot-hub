@@ -306,4 +306,4 @@ class Wave8Tests(unittest.TestCase):
                      'record_kanban_review_receipt', 'complete_kanban_card',
                      'get_kanban_card_review'):
             self.assertIn(name, tools)
-        self.assertEqual(tools['list_bot_models'].inputSchema['properties']['limit']['default'], 0)
+        self.assertEqual(tools['list_bot_models'].input_schema['properties']['limit']['default'], 0)
