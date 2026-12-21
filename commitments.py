@@ -50,6 +50,9 @@ MAX_TASK_TITLE_CHARS = 200
 DEFAULT_MAX_SUGGESTIONS = 50
 MAX_SUGGESTIONS = 200
 MAX_SOURCE_POLICY_ITEMS = 200
+MAX_OCCURRENCES = 2000
+MAX_OWNERS_PER_CANDIDATE = 20
+MAX_DUE_DATES_PER_CANDIDATE = 20
 
 SOURCE_POLICY_KEYS = (
     'allowed_commitment_sources', 'commitment_sources', 'allowed_sources',
@@ -70,6 +73,56 @@ LIMITATIONS = [
     'Only notes stored under the profile meetings directory with explicit '
     'approval frontmatter are inspected.',
 ]
+
+_SECRET_PATTERNS = (
+    (re.compile(
+        r'-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?'
+        r'(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|\Z)', re.S | re.I),
+     r'[REDACTED]'),
+    (re.compile(
+        r'eyJ[A-Za-z0-9_-]{2,}\.[A-Za-z0-9_-]{2,}\.[A-Za-z0-9_-]*'),
+     r'[REDACTED]'),
+    (re.compile(
+        r'(?<![A-Za-z0-9])(?:AKIA|ASIA|AGPA|AIDA|AROA|AIPA|ANPA|ANVA|ASCA)'
+        r'[A-Z0-9]{16}(?![A-Za-z0-9])'), r'[REDACTED]'),
+    (re.compile(r'\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{16,}\b'),
+     r'[REDACTED]'),
+    (re.compile(r'\b(?:xox[baprs]|xapp)-[A-Za-z0-9-]+\b'), r'[REDACTED]'),
+    (re.compile(
+        r'(?i)(https?://(?:[a-z0-9-]+\.)?discord(?:app)?\.com/api/webhooks/\d+/)[^\s]+'),
+     r'\1[REDACTED]'),
+    (re.compile(r'(?i)(https?://hooks\.slack\.com/services/)[^\s]+'),
+     r'\1[REDACTED]'),
+    (re.compile(r'(?i)(https?://api\.telegram\.org/bot)[A-Za-z0-9:_-]+'),
+     r'\1[REDACTED]'),
+    (re.compile(
+        r'(?i)(https?://[^\s?/#@]+/(?:[^\s?#]*/)?webhooks?/)[^\s?#]+'),
+     r'\1[REDACTED]'),
+    (re.compile(r'\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b'),
+     r'[REDACTED]'),
+    (re.compile(
+        r'(?i)\b[A-Za-z0-9._-]*(?:secret|token|passwd|password|credential|'
+        r'api[_-]?key)[A-Za-z0-9._-]*\b'), r'[REDACTED]'),
+    (re.compile(
+        r'(?i)\b(?:password|passwd|secret|token|api[_-]?key|credential)s?\b'
+        r'(?:\s*(?:[:=]|is)\s*|\s+)\S{3,}'), r'[REDACTED]'),
+)
+
+def _redact_text(value):
+    if not isinstance(value, str):
+        return ''
+    try:
+        text = w.redact(value)
+    except Exception:
+        return ''
+    if not isinstance(text, str):
+        return ''
+    for pattern, replacement in _SECRET_PATTERNS:
+        try:
+            text = pattern.sub(replacement, text)
+        except Exception:
+            return ''
+    return text
 
 EXPLICIT_RE = re.compile(
     r'\b(?:will|shall|committed\s+to|agreed\s+to|promised\s+to|promises\s+to|'
@@ -103,14 +156,27 @@ HEADING_ACTION_RE = re.compile(
     r'\b(?:action(?:s|\s+items?)?|commitments?|follow[- ]?ups?|next\s+steps?|'
     r'tasks?|todo)\b', re.I)
 
+OWNER_STOP_WORDS = (
+    r'(?:will|shall|agreed|committed|promised|owns|due|deadline|by|before|on|'
+    r'to|send|share|prepare|draft|create|add|update|fix|review|schedule|'
+    r'publish|write|build|investigate|follow|up|improve|deliver|test|document|'
+    r'contact|email|call|set|clean|migrate|deploy|check|plan|organize|organise|'
+    r'confirm|provide|complete|finish|handle|ensure|book|order|buy|renew|release|'
+    r'ship|implement|design|refactor|audit|verify|validate|arrange|coordinate|'
+    r'collect|gather|summarize|summarise|report|present|teach|train|onboard|'
+    r'assign|remove|delete|archive|backup|restore|monitor|measure|close|open|'
+    r'notify|respond|reply|edit|post|move|rename|split|merge|prioritize|'
+    r'prioritise|finalize|finalise|resolve|decide|ask|request|approve|sign|pay|'
+    r'invoice|budget|hire|interview|do|make|take|run|lead|support|help|talk|'
+    r'meet|discuss|produce|submit|record|track|escalate|mitigate|prevent|retry|'
+    r'reconcile|rotate|patch|upgrade|install|configure|setup|wire|connect|'
+    r'integrate|the|a|an)'
+)
 OWNER_FIELD_RE = re.compile(
-    r'\b(?:owner|assignee|assigned\s+to)\s*[:=]\s*([^,;|\n]{1,'
-    + str(MAX_OWNER_CHARS) + r'}?)'
-    r'(?=\s+(?:due|deadline|by|before|on|will|shall|agreed|committed|promised|to)\b'
-    r'|[;,|\n]|$)', re.I)
-OWNER_STOP_RE = re.compile(
-    r'\s+(?:due|deadline|by|before|on|will|shall|agreed|committed|promised|'
-    r'to)\b.*$', re.I)
+    r'\b(?:owner|assignee|assigned\s+to)\s*[:=]\s*'
+    r'([A-Za-z0-9@][A-Za-z0-9._@-]{0,63}'
+    r'(?:\s+(?!' + OWNER_STOP_WORDS + r'\b)[A-Z][A-Za-z0-9._@-]{0,31})?)'
+    r'(?=\s*(?:[,;|\n]|$|\s+' + OWNER_STOP_WORDS + r'\b))', re.I)
 OWNER_MENTION_RE = re.compile(r'(?<![A-Za-z0-9])@([A-Za-z][A-Za-z0-9._-]{1,63})')
 OWNER_PROMISE_RE = re.compile(
     r'(?:^|[\s:;,-])([A-Z][A-Za-z0-9._-]{1,31}'
@@ -125,7 +191,7 @@ OWNER_EXCLUDE = frozenset({
     'some', 'any', 'no', 'not', 'and', 'but', 'also', 'then', 'there',
 })
 DATE_FIELD_RE = re.compile(
-    r'\b(?:due(?:\s+date)?|deadline|by|before|on)\s*[:=]?\s*'
+    r'\b(?:due(?:\s+date)?|deadline|by|before)\s*[:=]?\s*'
     r'(\d{4}-\d{2}-\d{2})\b', re.I)
 DATE_TOKEN_RE = re.compile(r'\b\d{4}-\d{2}-\d{2}\b')
 FENCE_RE = re.compile(r'^(?:```|~~~)')
@@ -169,11 +235,7 @@ def _clean_text(value, limit=MAX_COMMITMENT_CHARS):
             value = str(value)
         except Exception:
             return ''
-    try:
-        value = value[:max(limit * 8, 2048)]
-        cleaned = w.redact(value)
-    except Exception:
-        cleaned = ''
+    cleaned = _redact_text(value)
     out = []
     for char in cleaned:
         code = ord(char)
@@ -322,7 +384,7 @@ def _read_note(parent, filename):
     if not stat.S_ISREG(info.st_mode):
         return None
     if (info.st_uid != os.getuid() or info.st_nlink != 1
-            or stat.S_IMODE(info.st_mode) & 0o002):
+            or stat.S_IMODE(info.st_mode) & 0o022):
         raise b.BridgeError('Refusing untrusted meeting note')
     if info.st_size > MAX_NOTE_BYTES:
         raise b.BridgeError('Meeting note is too large')
@@ -338,7 +400,7 @@ def _read_note(parent, filename):
         opened = os.fstat(fd)
         if (not stat.S_ISREG(opened.st_mode) or opened.st_uid != os.getuid()
                 or opened.st_nlink != 1
-                or stat.S_IMODE(opened.st_mode) & 0o002):
+                or stat.S_IMODE(opened.st_mode) & 0o022):
             raise b.BridgeError('Refusing untrusted meeting note')
         if opened.st_size > MAX_NOTE_BYTES:
             raise b.BridgeError('Meeting note is too large')
@@ -427,10 +489,10 @@ def _extract_owner(text):
     if match:
         raw = match.group(1)
         raw = re.split(r'[;,|\[]', raw, 1)[0]
-        raw = OWNER_STOP_RE.split(raw, 1)[0]
         raw = ' '.join(raw.split()).strip(' .:-')
-        if raw:
-            return _clean_text(raw, MAX_OWNER_CHARS) or None
+        cleaned = _clean_text(raw, MAX_OWNER_CHARS)
+        if cleaned and cleaned != '[REDACTED]':
+            return cleaned
     match = OWNER_MENTION_RE.search(text)
     if match:
         return _clean_text('@' + match.group(1), MAX_OWNER_CHARS) or None
@@ -455,13 +517,12 @@ def _extract_due_date(text):
 
 
 def _canonical_tokens(text):
-    try:
-        lowered = w.redact(text or '').lower()
-    except Exception:
-        lowered = ''
-    lowered = DATE_TOKEN_RE.sub(' ', lowered)
-    lowered = OWNER_FIELD_RE.sub(' ', lowered)
-    lowered = OWNER_MENTION_RE.sub(' ', lowered)
+    cleaned = _redact_text(text or '')
+    cleaned = DATE_TOKEN_RE.sub(' ', cleaned)
+    cleaned = OWNER_FIELD_RE.sub(' ', cleaned)
+    cleaned = OWNER_MENTION_RE.sub(' ', cleaned)
+    cleaned = OWNER_PROMISE_RE.sub(' ', cleaned)
+    lowered = cleaned.lower()
     tokens = set()
     for token in re.findall(r'[a-z0-9]+', lowered):
         if len(token) < 2 or token in STOPWORDS or token == 'redacted':
@@ -473,15 +534,18 @@ def _canonical_tokens(text):
     return tokens
 
 
-def _extract_occurrences(note):
+def _extract_occurrences(note, limit=None):
     source = note['source']
     content = note['content']
     fields, lines, body_start = _frontmatter(content)
     occurrences = []
+    truncated = len(lines) > body_start + MAX_LINES_PER_NOTE
     in_fence = False
     heading_action = False
     for index in range(body_start, min(len(lines), body_start + MAX_LINES_PER_NOTE)):
         raw = lines[index]
+        if len(raw) > MAX_LINE_CHARS:
+            truncated = True
         stripped = raw.strip()
         if FENCE_RE.match(stripped):
             in_fence = not in_fence
@@ -529,7 +593,10 @@ def _extract_occurrences(note):
             'due_date': due_date,
             'tokens': tokens,
         })
-    return occurrences
+        if limit is not None and len(occurrences) >= limit:
+            truncated = True
+            break
+    return occurrences, truncated
 
 
 def _jaccard(left, right):
@@ -574,18 +641,25 @@ def _cluster_public(cluster, match):
         if any(item['basis'] == 'inferred' for item in occurrences)
         else 'explicit'
     )
-    owners = sorted({item['owner'] for item in occurrences if item['owner']})
-    due_dates = sorted({item['due_date'] for item in occurrences if item['due_date']})
-    owner = owners[0] if len(owners) == 1 else None
-    due_date = due_dates[0] if len(due_dates) == 1 else None
+    all_owners = sorted({item['owner'] for item in occurrences if item['owner']})
+    all_due_dates = sorted({
+        item['due_date'] for item in occurrences if item['due_date']})
+    owners = all_owners[:MAX_OWNERS_PER_CANDIDATE]
+    due_dates = all_due_dates[:MAX_DUE_DATES_PER_CANDIDATE]
+    owners_truncated = len(all_owners) > len(owners)
+    due_dates_truncated = len(all_due_dates) > len(due_dates)
+    owner = owners[0] if len(all_owners) == 1 else None
+    due_date = due_dates[0] if len(all_due_dates) == 1 else None
     sources = []
     seen_provenance = set()
+    sources_truncated = False
     for item in occurrences:
         key = (item['source'], item['line'])
         if key in seen_provenance:
             continue
         seen_provenance.add(key)
         if len(sources) >= MAX_SOURCES_PER_CANDIDATE:
+            sources_truncated = True
             break
         sources.append({
             'source': _clean_text(item['source'], MAX_SOURCE_CHARS),
@@ -619,7 +693,10 @@ def _cluster_public(cluster, match):
         'due_date_conflict': len(due_dates) > 1,
         'source': _clean_text(primary['source'], MAX_SOURCE_CHARS),
         'sources': sources,
+        'sources_truncated': sources_truncated,
         'source_count': len(occurrences),
+        'owners_truncated': owners_truncated,
+        'due_dates_truncated': due_dates_truncated,
         'status': 'matched_existing' if match else 'missing_task',
         'matched_existing': bool(match),
         'existing_task': existing_task,
@@ -787,9 +864,16 @@ def reconcile_meeting_commitments(
     name, home = b._profile_home(bot)
     notes, note_counts = _read_approved_notes(home, allowed_sources, source_filter)
     all_occurrences = []
+    occurrences_truncated = False
     source_rows = []
     for note in notes:
-        occurrences = _extract_occurrences(note)
+        remaining = MAX_OCCURRENCES - len(all_occurrences)
+        if remaining <= 0:
+            occurrences = []
+            occurrences_truncated = True
+        else:
+            occurrences, note_truncated = _extract_occurrences(note, remaining)
+            occurrences_truncated = occurrences_truncated or note_truncated
         all_occurrences.extend(occurrences)
         source_rows.append({
             'source': _clean_text(note['source'], MAX_SOURCE_CHARS),
@@ -814,10 +898,17 @@ def reconcile_meeting_commitments(
         _suggestion(item) for item in all_commitments if not item['matched_existing']
     ]
     selected_suggestions = all_suggestions[:max_suggestions]
+    cluster_truncated = any(
+        item.get('sources_truncated') or item.get('owners_truncated')
+        or item.get('due_dates_truncated')
+        for item in all_commitments
+    )
     truncated = (
         total_commitments > len(selected_commitments)
         or len(all_suggestions) > len(selected_suggestions)
         or note_counts['notes_truncated']
+        or occurrences_truncated
+        or cluster_truncated
     )
     return {
         'tool': 'reconcile_meeting_commitments',
@@ -842,6 +933,8 @@ def reconcile_meeting_commitments(
             'requested_source_present': bool(note_counts['requested_source_present']),
             'kanban_db_present': kanban_present,
             'tasks_truncated': tasks_truncated,
+            'occurrences_truncated': occurrences_truncated,
+            'max_occurrences': MAX_OCCURRENCES,
         },
         'commitments': selected_commitments,
         'candidates': selected_commitments,

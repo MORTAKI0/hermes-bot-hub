@@ -521,9 +521,10 @@ class CommitmentTests(unittest.TestCase):
 
         bad_mode = self.write_note(
             self.alpha, 'bad-mode.md', 'Alice will send the alpha report.\n')
-        os.chmod(bad_mode, 0o666)
-        with self.assertRaisesRegex(b.BridgeError, 'Refusing untrusted meeting note'):
-            b.reconcile_meeting_commitments('alpha')
+        for mode in (0o666, 0o660):
+            os.chmod(bad_mode, mode)
+            with self.assertRaisesRegex(b.BridgeError, 'Refusing untrusted meeting note'):
+                b.reconcile_meeting_commitments('alpha')
         bad_mode.unlink()
 
         too_big = self.alpha / 'meetings' / 'big.md'
@@ -644,6 +645,94 @@ class CommitmentTests(unittest.TestCase):
         self.assertFalse((b.BASE / 'audit.jsonl').exists())
 
     # ------------------------------------------------------------------ catalog / governance
+
+    def test_review_hardening_redaction_owner_parsing_and_dates(self):
+        jwt = 'eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJoYmgtMjQifQ.c2lnbmF0dXJl'
+        for raw, marker in (
+            ('ghp_' + 'A' * 36, 'ghp_'),
+            ('AKIA' + 'B' * 16, 'AKIA'),
+            (jwt, 'eyJ'),
+            ('-----BEGIN PRIVATE KEY-----\nMIIEsecretsecret', 'BEGIN PRIVATE KEY'),
+            ('password hunter2supersecret', 'hunter2supersecret'),
+        ):
+            with self.subTest(shape=marker):
+                cleaned = cm._clean_text(raw, 500)
+                self.assertNotIn(marker, cleaned)
+                self.assertIn('[REDACTED]', cleaned)
+
+        self.write_note(
+            self.alpha, 'owner-line.md',
+            '- Owner: Alice send the onboarding report.\n')
+        self.write_note(
+            self.alpha, 'owner-to.md',
+            '- Owner: Alice send the report to Bob.\n')
+        self.write_note(
+            self.alpha, 'owner-secret.md',
+            '- Owner: SYNTHETIC_OWNER_SECRET_1234567890 send the follow-up report.\n')
+        self.write_note(
+            self.alpha, 'meeting-date.md',
+            '- On 2026-01-15 we met. Alice will send the report.\n')
+        self.policy(allowed_bots=['alpha'], allowed_tiers=['read'])
+        result = b.reconcile_meeting_commitments('alpha')
+        items = result['commitments']
+        by_fragment = {frag: item for item in items for frag in (
+            'onboarding report', 'to Bob', 'follow-up', 'we met') if frag in item['summary']}
+        self.assertEqual(len(items), 4)
+        self.assertEqual(by_fragment['onboarding report']['owner'], 'Alice')
+        self.assertEqual(by_fragment['to Bob']['owner'], 'Alice')
+        self.assertIsNone(by_fragment['follow-up']['owner'])
+        self.assertEqual(by_fragment['we met']['owner'], 'Alice')
+        self.assertIsNone(by_fragment['we met']['due_date'])
+        self.assertNotIn('SYNTHETIC_OWNER_SECRET_1234567890', json.dumps(result))
+
+    def test_review_hardening_dedupe_variant_and_bounds(self):
+        self.write_note(
+            self.alpha, 'dedupe-a.md',
+            'Alice will send the onboarding report by 2026-02-01.\n')
+        self.write_note(
+            self.alpha, 'dedupe-b.md',
+            'send the onboarding report by 2026-02-01 Owner: Alice\n')
+        self.policy(allowed_bots=['alpha'], allowed_tiers=['read'])
+        result = b.reconcile_meeting_commitments('alpha')
+        self.assertEqual(len(result['commitments']), 1)
+        item = result['commitments'][0]
+        self.assertEqual(item['source_count'], 2)
+        self.assertEqual(len(item['sources']), 2)
+        self.assertEqual(item['owner'], 'Alice')
+        self.assertEqual(item['due_date'], '2026-02-01')
+
+        lines = '\n'.join(
+            f'- Alice will send report item {suffix}.'
+            for suffix in ('alpha', 'beta', 'gamma', 'delta', 'epsilon'))
+        self.write_note(self.beta, 'many.md', lines + '\n')
+        self.policy(allowed_bots=['beta'], allowed_tiers=['read'])
+        with mock.patch.object(cm, 'MAX_OCCURRENCES', 2):
+            limited = b.reconcile_meeting_commitments('beta')
+        self.assertIs(limited['truncated'], True)
+        self.assertIs(limited['note_scan']['occurrences_truncated'], True)
+        self.assertEqual(limited['note_scan']['max_occurrences'], 2)
+        self.assertLessEqual(limited['counts']['total_commitments'], 2)
+
+        self.write_note(
+            self.beta, 'many.md',
+            '- Alice will send the report by 2026-01-01.\n'
+            '- Bob will send the report by 2026-01-02.\n'
+            '- Carol will send the report by 2026-01-03.\n')
+        with (
+            mock.patch.object(cm, 'MAX_OWNERS_PER_CANDIDATE', 2),
+            mock.patch.object(cm, 'MAX_DUE_DATES_PER_CANDIDATE', 2),
+            mock.patch.object(cm, 'MAX_SOURCES_PER_CANDIDATE', 2),
+        ):
+            capped = b.reconcile_meeting_commitments('beta')
+        self.assertIs(capped['truncated'], True)
+        self.assertEqual(len(capped['commitments']), 1)
+        record = capped['commitments'][0]
+        self.assertEqual(len(record['owners']), 2)
+        self.assertEqual(len(record['due_dates']), 2)
+        self.assertEqual(len(record['sources']), 2)
+        self.assertIs(record['owners_truncated'], True)
+        self.assertIs(record['due_dates_truncated'], True)
+        self.assertIs(record['sources_truncated'], True)
 
     def test_mcp_catalog_registration_schema_and_read_tier(self):
         tools = {tool.name: tool for tool in asyncio.run(b.mcp.list_tools())}
