@@ -1396,7 +1396,7 @@ class FleetAuditTests(unittest.TestCase):
     # ------------------------------------------------------------------
     def test_mcp_catalog_registration_schema_and_read_tier(self):
         tools = {tool.name: tool for tool in asyncio.run(b.mcp.list_tools())}
-        self.assertEqual(len(tools), 115)
+        self.assertEqual(len(tools), 116)
         self.assertIn('generate_fleet_audit_report', tools)
         self.assertTrue(callable(getattr(b, 'generate_fleet_audit_report')))
         schema = tools['generate_fleet_audit_report'].inputSchema
