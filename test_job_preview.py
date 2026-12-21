@@ -1661,7 +1661,7 @@ class JobPreviewTests(unittest.TestCase):
     # ------------------------------------------------------------------
     def test_mcp_catalog_count_and_preview_schema(self):
         tools = {tool.name: tool for tool in asyncio.run(b.mcp.list_tools())}
-        self.assertEqual(len(tools), 117)
+        self.assertEqual(len(tools), 119)
         for _goal_tool in ('create_bot_goal', 'get_bot_goal', 'list_bot_goals'):
             self.assertIn(_goal_tool, tools)
         for _event_tool in ('configure_event_trigger', 'simulate_event_trigger',

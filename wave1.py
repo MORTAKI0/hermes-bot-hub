@@ -560,7 +560,7 @@ def record_audit(bot='', action='', tier='read', revision='', before_hash='', af
         os.close(dir_fd)
 
 
-def govern(tier, *, scoped=False):
+def govern(tier, *, scoped=False, audit_preview_failures=True):
     def decorate(func):
         signature = inspect.signature(func)
         def bot_argument(args, kwargs):
@@ -575,6 +575,13 @@ def govern(tier, *, scoped=False):
             return bot
         def failure(args, kwargs, exc):
             if tier != 'read':
+                if not audit_preview_failures:
+                    try:
+                        bound = signature.bind_partial(*args, **kwargs)
+                        if bound.arguments.get('dry_run', True) is True:
+                            return
+                    except Exception:
+                        pass
                 record_audit(bot=str(bot_argument(args, kwargs)), action=func.__name__, tier=tier,
                              outcome='error', error=str(exc))
         def finish(result):

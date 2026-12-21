@@ -74,6 +74,8 @@ import replay_lab
 replay_lab.b = sys.modules[__name__]
 import context_audit
 context_audit.b = sys.modules[__name__]
+import skill_drafts
+skill_drafts.b = sys.modules[__name__]
 import script_jobs
 script_jobs.b = sys.modules[__name__]
 import event_triggers
@@ -1925,9 +1927,13 @@ globals()['generate_gymtrack_launch_brief'] = mcp.tool()(
     _govern('read')(getattr(launch_readiness, 'generate_gymtrack_launch_brief')))
 globals()['generate_onboarding_progress_report'] = mcp.tool()(
     _govern('read')(getattr(onboarding_progress, 'generate_onboarding_progress_report')))
-
 globals()['reconcile_meeting_commitments'] = mcp.tool()(
     _govern('read')(getattr(commitments, 'reconcile_meeting_commitments')))
+globals()['draft_skill_from_run'] = mcp.tool()(
+    _govern('operate', audit_preview_failures=False)(
+        getattr(skill_drafts, 'draft_skill_from_run')))
+globals()['get_skill_draft'] = mcp.tool()(
+    _govern('read')(getattr(skill_drafts, 'get_skill_draft')))
 
 if __name__ == "__main__":
     if len(sys.argv) == 2 and sys.argv[1] == "--check":
