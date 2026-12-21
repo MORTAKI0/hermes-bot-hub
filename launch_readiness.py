@@ -82,6 +82,8 @@ _SECRET_PATTERNS = (
     (re.compile(
         r'(?i)(https?://[^\s?/#@]+/(?:[^\s?#]*/)?webhooks?/)[^\s?#]+'),
      r'\1[REDACTED]'),
+    (re.compile(r'\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b'),
+     r'[REDACTED]'),
 )
 
 NOTES = [
@@ -130,8 +132,8 @@ def _clean(value, limit=MAX_TEXT):
                 value = ''
         else:
             return ''
-    if len(value) > SECRET_TEXT_LIMIT:
-        value = value[:SECRET_TEXT_LIMIT]
+    # Redact the full store-bounded value before truncating so a secret
+    # straddling the output boundary cannot leak as a partial token.
     text = _redact_text(value)
     out = []
     for ch in text:
@@ -394,14 +396,14 @@ def _extract_owners(record):
         if isinstance(item, str):
             candidates.append(item)
         elif isinstance(item, dict):
-            for key in ('name', 'id', 'login', 'handle', 'display_name', 'email'):
+            for key in ('name', 'id', 'login', 'handle', 'display_name'):
                 value = item.get(key)
                 if isinstance(value, str):
                     candidates.append(value)
                     break
         for candidate in candidates:
             cleaned = _clean(candidate, MAX_OWNER)
-            if cleaned and cleaned not in owners:
+            if cleaned and cleaned != '[REDACTED]' and cleaned not in owners:
                 owners.append(cleaned)
                 if len(owners) >= MAX_OWNERS:
                     return owners
@@ -410,11 +412,12 @@ def _extract_owners(record):
 
 def _owner_from_value(value):
     if isinstance(value, str):
-        return _opt_text(value, MAX_OWNER)
+        candidate = _opt_text(value, MAX_OWNER)
+        return None if candidate == '[REDACTED]' else candidate
     if isinstance(value, dict):
-        for key in ('name', 'id', 'login', 'handle', 'display_name', 'email'):
+        for key in ('name', 'id', 'login', 'handle', 'display_name'):
             candidate = _opt_text(value.get(key), MAX_OWNER)
-            if candidate:
+            if candidate and candidate != '[REDACTED]':
                 return candidate
     return None
 
@@ -538,11 +541,14 @@ def _explicit_stage_evidence(stage, entry, record, record_source, allowed_source
     if env is None:
         env = record.get('environment')
     if entry.get('ci_only') is True or record.get('ci_only') is True:
-        if stage != 'merged':
-            return None
+        return None
 
     if stage == 'merged':
         if source != 'gitlab' or status not in ('confirmed', 'merged', 'verified'):
+            return None
+        record_state = _norm_token(record.get('state'))
+        if ((record_state and record_state not in MERGED_STATES)
+                or record.get('merged') is False):
             return None
         if kind in CI_KINDS and kind not in MERGE_KINDS:
             return None
@@ -621,10 +627,20 @@ def _record_stage_evidence(record, source, allowed_sources):
         record.get('merge_commit_sha') or record.get('merge_commit')
         or record.get('merge_sha') or record.get('sha'), 80)
 
+    explicit_non_merged = (
+        (bool(state) and state not in MERGED_STATES)
+        or record.get('merged') is False
+    )
+    typed_merge_confirmed = (
+        state in MERGED_STATES
+        or (not state and (
+            merged_flag
+            or (kind in MERGE_KINDS and bool(merged_at or merge_commit))))
+    )
     if (source == 'gitlab' and kind not in CI_KINDS
+            and not explicit_non_merged
             and (kind in MERGE_KINDS or state in MERGED_STATES or merged_flag)
-            and (state in MERGED_STATES or merged_flag
-                 or (kind in MERGE_KINDS and (merged_at or merge_commit)))):
+            and typed_merge_confirmed):
         default = _default_evidence('merged', source, record.get('environment'), record)
         built = _build_evidence(
             'merged', source, record, None, default, ('merged_at',))
@@ -902,11 +918,9 @@ def generate_gymtrack_launch_brief(
             if source_name is None or source_name not in allowed_set:
                 continue
             raw_project = raw.get('project')
-            if raw_project is not None:
-                if not isinstance(raw_project, str):
-                    continue
-                if raw_project.strip().lower() != project_name:
-                    continue
+            if (not isinstance(raw_project, str)
+                    or raw_project.strip().lower() != project_name):
+                continue
             item_id = _id_value(
                 raw.get('item_id') or raw.get('work_id')
                 or raw.get('key') or raw.get('id'))

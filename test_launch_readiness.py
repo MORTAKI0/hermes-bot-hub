@@ -855,6 +855,61 @@ class LaunchReadinessTests(LaunchReadinessFixture):
         self.assertEqual(snapshot_tree(self.root), before)
 
 
+    def test_contradictory_stages_untagged_records_owner_pii_and_boundary_redaction(self):
+        self.write_store({'version': 1, 'references': [
+            self.merge_record('opened-mr', state='opened'),
+            self.merge_record('closed-mr', state='closed'),
+            self.merge_record('merged-false', state='merged', merged=False),
+            {
+                'item_id': 'ci-only-merged', 'project': 'gymtrack',
+                'source': 'gitlab', 'kind': 'reference',
+                'reference': 'gymtrack/app!ci-merged', 'ci_only': True,
+                'stages': {'merged': {'status': 'confirmed'}},
+            },
+            {
+                'item_id': 'no-project-item', 'source': 'gitlab',
+                'kind': 'merge_request', 'reference': 'gymtrack/app!missing-project',
+                'state': 'merged', 'project': None,
+            },
+            self.merge_record(
+                'email-owner',
+                owner={'email': 'alice@example.com', 'login': 'alice-login'},
+            ),
+            self.merge_record(
+                'email-only-owner', owner={'email': 'only@example.com'},
+            ),
+            self.merge_record(
+                'email-string-owner', owner='bob@example.com',
+                title='a' * 4090 + ' ghp_' + 'Z' * 36,
+            ),
+        ]})
+        report = b.generate_gymtrack_launch_brief('alpha')
+        items = {item['item_id']: item for item in report['items']}
+        for item_id in ('opened-mr', 'closed-mr', 'merged-false',
+                        'ci-only-merged'):
+            self.assertIn(item_id, items)
+            self.assertIs(items[item_id]['merged'], False)
+            self.assertEqual(items[item_id]['status'], 'unknown')
+            self.assertEqual(items[item_id]['stages']['merged'],
+                             {'status': 'unknown', 'evidence': []})
+        self.assertNotIn('no-project-item', items)
+        self.assertEqual(items['email-owner']['owner'], 'alice-login')
+        self.assertIsNone(items['email-only-owner']['owner'])
+        self.assertIsNone(items['email-string-owner']['owner'])
+        blob = json.dumps(report, sort_keys=True)
+        self.assertNotIn('alice@example.com', blob)
+        self.assertNotIn('only@example.com', blob)
+        self.assertNotIn('bob@example.com', blob)
+        self.assertNotIn('@example.com', blob)
+        other = b.generate_gymtrack_launch_brief('alpha', project='other')
+        self.assertNotIn('no-project-item',
+                         json.dumps([item['item_id'] for item in other['items']]))
+        # Redaction happens before truncation even for long text.
+        cleaned = lr._clean('x' * 4090 + ' ghp_' + 'Z' * 36, 5000)
+        self.assertNotIn('ghp_', cleaned)
+        self.assertIn('[REDACTED]', cleaned)
+
+
 class LaunchReadinessCatalogTests(LaunchReadinessFixture):
     def test_mcp_catalog_registration_schema_and_read_tier(self):
         tools = {tool.name: tool for tool in asyncio.run(b.mcp.list_tools())}
