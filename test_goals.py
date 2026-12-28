@@ -1769,7 +1769,7 @@ class GoalsTestCase(unittest.TestCase):
 
     def test_mcp_catalog_schemas_and_goal_tiers_registered(self):
         tools = {tool.name: tool for tool in asyncio.run(b.mcp.list_tools())}
-        self.assertEqual(len(tools), 127)
+        self.assertEqual(len(tools), 135)
         for name in ('create_bot_goal', 'get_bot_goal', 'list_bot_goals'):
             self.assertIn(name, tools)
             self.assertTrue(callable(getattr(b, name)))
