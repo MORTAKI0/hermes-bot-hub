@@ -736,7 +736,7 @@ class CommitmentTests(unittest.TestCase):
 
     def test_mcp_catalog_registration_schema_and_read_tier(self):
         tools = {tool.name: tool for tool in asyncio.run(b.mcp.list_tools())}
-        self.assertEqual(len(tools), 119)
+        self.assertEqual(len(tools), 122)
         self.assertIn('reconcile_meeting_commitments', tools)
         self.assertTrue(callable(getattr(b, 'reconcile_meeting_commitments')))
         schema = tools['reconcile_meeting_commitments'].input_schema

@@ -1494,7 +1494,7 @@ class ConfigBundleTests(unittest.TestCase):
 
     def test_mcp_catalog_includes_bundle_tools_and_dry_run_default(self):
         tools = {tool.name: tool for tool in asyncio.run(b.mcp.list_tools())}
-        self.assertEqual(len(tools), 119)
+        self.assertEqual(len(tools), 122)
         for _goal_tool in ('create_bot_goal', 'get_bot_goal', 'list_bot_goals'):
             self.assertIn(_goal_tool, tools)
         for _event_tool in ('configure_event_trigger', 'simulate_event_trigger',
@@ -1523,6 +1523,74 @@ class ConfigBundleTests(unittest.TestCase):
         self.assertEqual(state_schema['required'], ['bot'])
         self.assertEqual(state_schema['properties']['bot']['type'], 'string')
 
+
+    def test_expanded_bundle_builder_composition_preview_apply_readback_and_rollback(self):
+        self.policy()
+        bundle = self.valid_bundle()
+        bundle['title'] = 'People Radar Bot'
+        bundle['avatar'] = {'style': 'geometric', 'color': '#2563EB', 'accent': '#10B981', 'seed': 'radar'}
+        bundle['routes']['primary']['reasoning_effort'] = 'high'
+        bundle['routes']['primary']['service_tier'] = 'fast'
+        bundle['mcp_connectors'] = {
+            'notion_public': {
+                'transport': 'http',
+                'url': 'https://mcp.notion.example/v1',
+                'header_refs': {'X-Notion-Key': '${NOTION_API_KEY}'},
+                'env_refs': {'NOTION_SPACE': '${NOTION_SPACE_ID}'},
+                'enabled': True,
+                'tools_include': ['notion_search', 'notion_create_page'],
+                'tools_exclude': ['notion_delete_*'],
+                'platforms': ['api_server'],
+            },
+        }
+        # Preview writes nothing and reports all expanded components
+        preview = b.apply_bot_config_bundle('alpha', bundle, dry_run=True)
+        self.assertTrue(preview['dry_run'])
+        self.assertFalse(preview['applied'])
+        for comp in ('title', 'avatar', 'description', 'soul', 'skills', 'routes', 'tools', 'mcp_connectors', 'schedules'):
+            self.assertIn(comp, preview['changed_components'])
+        self.assertEqual(preview['changes']['routes']['after']['primary']['reasoning_effort'], 'high')
+        self.assertEqual(preview['changes']['routes']['after']['primary']['service_tier'], 'fast')
+        self.assertTrue(preview['changes']['mcp_connectors']['changed'])
+        self.assertNotIn(PLANTED_KEY, json.dumps(preview))
+        self.assertNotIn(PLANTED_AUTH, json.dumps(preview))
+
+        # Apply with expected_revision + request_id and verify readback
+        rev = preview['before_revision']
+        applied = b.apply_bot_config_bundle(
+            'alpha', bundle, expected_revision=rev, dry_run=False, request_id='builder-apply-1',
+        )
+        self.assertTrue(applied['applied'])
+        self.assertTrue(applied['readback_verified'])
+        self.assertNotIn(PLANTED_KEY, json.dumps(applied))
+        self.assertNotIn(PLANTED_AUTH, json.dumps(applied))
+
+        # Idempotent replay
+        replayed = b.apply_bot_config_bundle(
+            'alpha', bundle, expected_revision=rev, dry_run=False, request_id='builder-apply-1',
+        )
+        self.assertTrue(replayed['replayed'])
+
+        # Stale revision conflict
+        conflict = b.apply_bot_config_bundle(
+            'alpha', {'title': 'Another Title'}, expected_revision=rev, dry_run=False, request_id='builder-stale',
+        )
+        self.assertEqual(conflict['code'], 'revision_conflict')
+
+        # Readback via get_bot_profile confirms title, avatar, reasoning_effort, service_tier
+        profile = b.get_bot_profile('alpha')
+        self.assertEqual(profile['title'], 'People Radar Bot')
+        self.assertEqual(profile['avatar'], bundle['avatar'])
+        self.assertEqual(profile['reasoning_effort'], 'high')
+        self.assertEqual(profile['service_tier'], 'fast')
+
+        # Reject unscoped enabled MCP connector and invalid avatar
+        bad_mcp = copy.deepcopy(bundle)
+        bad_mcp['mcp_connectors']['notion_public']['tools_include'] = ['*']
+        with self.assertRaises(b.BridgeError):
+            b.apply_bot_config_bundle('alpha', bad_mcp, dry_run=True)
+        with self.assertRaises(b.BridgeError):
+            b.apply_bot_config_bundle('alpha', {'avatar': {'style': 'invalid'}}, dry_run=True)
 
 if __name__ == '__main__':
     unittest.main()

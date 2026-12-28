@@ -783,7 +783,7 @@ class SkillDraftsTests(unittest.TestCase):
 
     def test_mcp_catalog_registration_schema_and_tiers(self):
         tools = {tool.name: tool for tool in self.call(b.mcp.list_tools())}
-        self.assertEqual(len(tools), 119)
+        self.assertEqual(len(tools), 122)
         for name in ('draft_skill_from_run', 'get_skill_draft'):
             self.assertIn(name, tools)
             self.assertTrue(callable(getattr(b, name)))
