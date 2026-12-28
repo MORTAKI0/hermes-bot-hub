@@ -326,5 +326,136 @@ class V112SubagentSkillsPluginsAndQATests(_TempHubMixin, unittest.TestCase):
         self.assertEqual(len(tools), 135)
 
 
+
+class V112DeepReviewRegressionTests(_TempHubMixin, unittest.TestCase):
+    def setUp(self):
+        self._setup_hub()
+        self.prof = self._make_profile('test-rev-bot')
+
+    def tearDown(self):
+        self._teardown_hub()
+
+    def test_purge_fails_closed_when_activity_unverifiable(self):
+        with mock.patch.object(wave3, 'activity', return_value={
+            'activity_note': 'In-flight operations could not be verified',
+            'in_flight': [],
+            'enabled_jobs': [],
+        }):
+            res = wave3.purge_test_bot('test-rev-bot', confirm=True, dry_run=False)
+            self.assertFalse(res['applied'])
+            self.assertEqual(res['code'], 'activity_unverifiable')
+            self.assertTrue(self.prof.exists())
+
+    def test_purge_accepts_uppercase_prefix_and_handles_symlink_policy(self):
+        dry = wave3.purge_test_bot('TEST-REV-BOT', dry_run=True)
+        self.assertTrue(dry['prefix_allowed'])
+        self.assertEqual(dry['bot'], 'test-rev-bot')
+
+        real_pol = self.home / 'outside-policy.json'
+        real_pol.write_text('{"allowed_bots": ["test-rev-bot"]}', encoding='utf-8')
+        sym_pol = self.base / 'policy.json'
+        sym_pol.symlink_to(real_pol)
+        with mock.patch.object(bridge, 'POLICY_PATH', str(sym_pol)):
+            self.assertFalse(wave1.unregister_bot_from_policy('test-rev-bot'))
+
+    def test_rearm_defaults_to_dry_run_and_reports_resume_failure(self):
+        fake_job = {'id': 'job-1', 'deliver': 'local', 'timezone': 'UTC', 'enabled': False, 'paused': True}
+        with mock.patch.object(wave3, 'get_job', new=mock.AsyncMock(return_value=fake_job)):
+            default_res = asyncio.run(wave3.rearm_bot_job('test-rev-bot', 'job-1'))
+            self.assertEqual(default_res['status'], 'preview')
+            self.assertFalse(default_res['applied'])
+
+        api_mock = mock.AsyncMock(side_effect=[
+            {'job': {'id': 'job-1', 'enabled': False, 'paused': True}},
+            {'error': 'resume failed'},
+        ])
+        with mock.patch.object(wave3, 'get_job', new=mock.AsyncMock(return_value=fake_job)), \
+             mock.patch.object(wave3.v, 'api', new=api_mock):
+            res = asyncio.run(wave3.rearm_bot_job('test-rev-bot', 'job-1', dry_run=False))
+            self.assertFalse(res['applied'])
+            self.assertEqual(res['code'], 'rearm_incomplete')
+            self.assertEqual(res['status'], 'error')
+
+    def test_field_confirmed_strict_bool_vs_int(self):
+        self.assertFalse(wave3._field_confirmed('monitor', False, 0))
+        self.assertFalse(wave3._field_confirmed('monitor', True, 1))
+        self.assertTrue(wave3._field_confirmed('monitor', False, False))
+
+    def test_search_bot_sessions_closed_wal_and_nul_rejected(self):
+        db_path = self.prof / 'state.db'
+        conn = sqlite3.connect(db_path)
+        conn.execute('PRAGMA journal_mode=WAL')
+        conn.execute('CREATE TABLE sessions (id TEXT PRIMARY KEY, archived INTEGER DEFAULT 0)')
+        conn.execute('CREATE TABLE messages (id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT, role TEXT, content TEXT, timestamp TEXT)')
+        conn.execute("INSERT INTO sessions (id, archived) VALUES ('s1', 0)")
+        conn.execute("INSERT INTO messages (session_id, role, content, timestamp) VALUES ('s1', 'user', 'closed wal search hit', '2026-12-28T10:00:00Z')")
+        conn.execute("CREATE VIRTUAL TABLE messages_fts USING fts5(content, content='messages', content_rowid='id')")
+        conn.execute("INSERT INTO messages_fts(rowid, content) SELECT id, content FROM messages")
+        conn.commit()
+        conn.close()
+        # Ensure WAL sidecars are absent (closed WAL state)
+        for suf in ('-wal', '-shm'):
+            Path(str(db_path) + suf).unlink(missing_ok=True)
+
+        res = wave6.search_bot_sessions('test-rev-bot', 'closed wal', limit=5)
+        self.assertEqual(res['count'], 1)
+        self.assertEqual(res['search_mode'], 'fts5')
+
+        with self.assertRaises(bridge.BridgeError):
+            wave6.search_bot_sessions('test-rev-bot', 'bad\x00query')
+
+    def test_review_pending_memory_blocks_secret_on_approve(self):
+        mem_dir = self.prof / 'memories'
+        mem_dir.mkdir(parents=True, exist_ok=True)
+        (mem_dir / 'pending_memory.json').write_text(json.dumps([
+            {'id': 'sec-1', 'target': 'MEMORY.md', 'content': 'Use key sk-supersecretvalue1234567890abcdef'},
+        ]), encoding='utf-8')
+        res = wave6.review_pending_memory('test-rev-bot', action='approve', item_id='sec-1', dry_run=False)
+        self.assertFalse(res['applied'])
+        self.assertEqual(res['code'], 'secret_content_refused')
+        self.assertFalse((mem_dir / 'MEMORY.md').exists())
+
+    def test_reset_bot_skills_blocks_symlink_escape_and_detects_corrupted_disabled(self):
+        outside = self.home / 'outside-skill'
+        outside.mkdir(parents=True, exist_ok=True)
+        outside_marker = outside / '.disabled'
+        outside_marker.write_text('1', encoding='utf-8')
+        skills_dir = self.prof / 'skills'
+        skills_dir.mkdir(parents=True, exist_ok=True)
+        (skills_dir / 'escaped').symlink_to(outside)
+
+        res = wave6.reset_bot_skills('test-rev-bot', skill_name='escaped', dry_run=False)
+        self.assertTrue(res['applied'])
+        self.assertEqual(res['cleared_markers'], [])
+        self.assertTrue(outside_marker.exists())
+
+    def test_install_bot_plugin_refuses_symlink_target_dir(self):
+        cat_dir = self.home / 'cat-sym'
+        plug = cat_dir / 'demo-plug'
+        plug.mkdir(parents=True, exist_ok=True)
+        (plug / 'plugin.json').write_text(json.dumps({'name': 'demo-plug', 'version': '1.0.0'}), encoding='utf-8')
+        outside = self.home / 'outside-target'
+        outside.mkdir(parents=True, exist_ok=True)
+        (self.prof / 'plugins').mkdir(parents=True, exist_ok=True)
+        (self.prof / 'plugins' / 'demo-plug').symlink_to(outside)
+
+        with mock.patch.dict(os.environ, {'HERMES_PLUGIN_CATALOG_DIR': str(cat_dir)}):
+            with self.assertRaises(bridge.BridgeError):
+                wave6.install_bot_plugin('test-rev-bot', 'demo-plug', dry_run=False)
+        self.assertFalse((outside / 'plugin.json').exists())
+
+    def test_hub_sha_fallback_hashes_all_core_modules(self):
+        fake_root = self.home / 'fake-hub'
+        fake_root.mkdir(parents=True, exist_ok=True)
+        (fake_root / 'bridge.py').write_text('x = 1\n', encoding='utf-8')
+        (fake_root / 'wave6.py').write_text('y = 1\n', encoding='utf-8')
+        with mock.patch.object(wave1, '__file__', str(fake_root / 'wave1.py')):
+            sha1 = wave1.hub_sha()
+            self.assertTrue(sha1.startswith('file:'))
+            (fake_root / 'wave6.py').write_text('y = 2\n', encoding='utf-8')
+            sha2 = wave1.hub_sha()
+            self.assertNotEqual(sha1, sha2)
+
+
 if __name__ == '__main__':
     unittest.main()

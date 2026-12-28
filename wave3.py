@@ -314,6 +314,8 @@ def _field_confirmed(key, expected, actual):
         return _normalize_context_from(actual) == _normalize_context_from(expected)
     if key == 'enabled_toolsets':
         return isinstance(actual, list) and list(actual) == list(expected)
+    if type(expected) is bool:
+        return type(actual) is bool and actual is expected
     return actual == expected
 
 
@@ -872,10 +874,13 @@ def archive_bot(bot: str, reason: str = '', dry_run: bool = True) -> dict:
     return lifecycle(bot, 'archive', reason, dry_run)
 
 
-async def rearm_bot_job(bot: str, job_id: str, schedule: str | None = None, dry_run: bool = False) -> dict:
-    """Re-arm a completed or disabled one-shot job via gateway update/resume."""
+async def rearm_bot_job(bot: str, job_id: str, schedule: str | None = None, dry_run: bool = True) -> dict:
+    """Preview or re-arm a completed or disabled one-shot job via gateway update/resume."""
     if type(dry_run) is not bool:
         raise b.BridgeError('dry_run must be a boolean')
+    if not isinstance(job_id, str) or not job_id.strip():
+        raise b.BridgeError('Invalid job_id')
+    job_id = job_id.strip()
     bot, home = b._profile_home(bot)
     before = await get_job(bot, home, job_id)
     if before.get('error') or before.get('code'):
@@ -902,19 +907,33 @@ async def rearm_bot_job(bot: str, job_id: str, schedule: str | None = None, dry_
             applied=False,
         )
     data = await v.api(bot, 'PATCH', '/api/jobs/' + quote(job_id, safe=''), payload=patch)
+    resume_failed = None
     if not data.get('error'):
         job_after = data.get('job') if isinstance(data.get('job'), dict) else {}
         if job_after.get('enabled') is False or job_after.get('paused') is True:
             resumed = await v.api(bot, 'POST', '/api/jobs/' + quote(job_id, safe='') + '/resume')
             if not resumed.get('error'):
                 data = resumed
-    result = dict(
-        w.redact(data),
-        bot=bot,
-        job_id=job_id,
-        status='error' if data.get('error') else 'rearmed',
-        applied=not bool(data.get('error')),
-    )
+            else:
+                resume_failed = w.redact(resumed.get('error'))
+    if resume_failed:
+        result = dict(
+            w.redact(data),
+            bot=bot,
+            job_id=job_id,
+            code='rearm_incomplete',
+            error=f'Job patch succeeded but resume failed: {resume_failed}',
+            status='error',
+            applied=False,
+        )
+    else:
+        result = dict(
+            w.redact(data),
+            bot=bot,
+            job_id=job_id,
+            status='error' if data.get('error') else 'rearmed',
+            applied=not bool(data.get('error')),
+        )
     return audit(bot, 'rearm_bot_job', result)
 
 
@@ -926,7 +945,7 @@ def purge_test_bot(bot: str, confirm: bool = False, dry_run: bool = True) -> dic
         raise b.BridgeError('dry_run must be a boolean')
     if not isinstance(bot, str) or not bot.strip():
         raise b.BridgeError('Invalid bot name')
-    cleaned = bot.strip()
+    cleaned = bot.strip().lower()
     if not any(cleaned.startswith(prefix) for prefix in PURGE_ALLOWED_PREFIXES):
         raise b.BridgeError(
             'purge_test_bot only allows disposable test prefixes: '
@@ -937,18 +956,40 @@ def purge_test_bot(bot: str, confirm: bool = False, dry_run: bool = True) -> dic
         raise b.BridgeError('Resolved bot name is not an allowed disposable test prefix')
     profiles_root = b.PROFILES.resolve()
     resolved_home = home.resolve()
-    if home.is_symlink() or resolved_home == profiles_root or profiles_root not in resolved_home.parents:
+    if home.is_symlink() or resolved_home == profiles_root or resolved_home.parent != profiles_root:
         raise b.BridgeError('Refusing to purge path outside profiles directory')
-    act = activity(name, home)
-    if act.get('in_flight') or act.get('enabled_jobs'):
-        return dict(
-            bot=name,
-            code='active_bot_refused',
-            error='Refusing to purge test bot with active in-flight runs or enabled cron jobs; stop/delete them first',
-            in_flight=act.get('in_flight', []),
-            enabled_jobs=act.get('enabled_jobs', []),
-            applied=False,
-        )
+
+    def _check_safe_to_purge():
+        try:
+            act = activity(name, home)
+        except b.BridgeError as exc:
+            return dict(
+                bot=name,
+                code='activity_unverifiable',
+                error=f'Refusing to purge test bot: {exc}',
+                applied=False,
+            )
+        if act.get('activity_note'):
+            return dict(
+                bot=name,
+                code='activity_unverifiable',
+                error=f"Refusing to purge test bot: {act['activity_note']}",
+                applied=False,
+            )
+        if act.get('in_flight') or act.get('enabled_jobs'):
+            return dict(
+                bot=name,
+                code='active_bot_refused',
+                error='Refusing to purge test bot with active in-flight runs or enabled cron jobs; stop/delete them first',
+                in_flight=act.get('in_flight', []),
+                enabled_jobs=act.get('enabled_jobs', []),
+                applied=False,
+            )
+        return None
+
+    blocked = _check_safe_to_purge()
+    if blocked is not None:
+        return blocked
     if dry_run:
         return dict(
             bot=name,
@@ -966,12 +1007,24 @@ def purge_test_bot(bot: str, confirm: bool = False, dry_run: bool = True) -> dic
             error='purge_test_bot requires confirm=True when dry_run=False',
             applied=False,
         )
-    shutil.rmtree(home)
-    unregistered = w.unregister_bot_from_policy(name)
+    with b._profile_write_lock(home):
+        blocked = _check_safe_to_purge()
+        if blocked is not None:
+            return blocked
+        shutil.rmtree(home)
+    policy_warning = None
+    try:
+        unregistered = w.unregister_bot_from_policy(name)
+    except b.BridgeError as exc:
+        unregistered = False
+        policy_warning = str(exc)
     w.record_audit(name, 'purge_test_bot', 'admin', outcome='success')
-    return dict(
+    out = dict(
         bot=name,
         purged=True,
         unregistered=unregistered,
         applied=True,
     )
+    if policy_warning:
+        out['policy_warning'] = policy_warning
+    return out
