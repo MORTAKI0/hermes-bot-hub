@@ -307,11 +307,13 @@ class CronParityP02Tests(unittest.TestCase):
         self.assertTrue(prev['retains_schedule'])
         self.assertEqual(prev['next_run'], '2026-12-29T09:00:00Z')
 
-        with mock.patch.object(wave2, 'api', new=mock.AsyncMock(return_value={'ok': True, 'run_id': 'run-42', 'status': 'cancelled'})) as api_mock:
+        # Gateway v1.1.1 has no /api/jobs/{id}/cancel route; a job with nothing in flight is a clean no-op.
+        with mock.patch.object(wave2, 'api', new=mock.AsyncMock(side_effect=AssertionError('cancel must not call the gateway'))) as api_mock:
             res = asyncio.run(wave3.cancel_bot_job_run('radar', 'job-1', run_id='run-42', reason='operator stop', dry_run=False))
-        self.assertTrue(res['applied'])
+        self.assertFalse(res['applied'])
+        self.assertEqual(res['status'], 'no_run_in_flight')
         self.assertTrue(res['retains_schedule'])
-        api_mock.assert_awaited_once()
+        api_mock.assert_not_awaited()
 
     def test_job_checkpoint_crud_concurrency_and_secret_rejection(self):
         empty = wave3.get_bot_job_checkpoint('radar', 'job-1')

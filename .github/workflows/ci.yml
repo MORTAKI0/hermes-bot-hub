@@ -58,6 +58,7 @@ jobs:
             test_wave8.py \
             test_capabilities.py \
             test_bot_inspector.py \
+            test_live_qa_fixes.py \
             test_wave1.py::ModelManagerP1Tests \
             test_wave3.py::CronParityP02Tests \
             test_wave6.py::SkillsCapabilitiesP02Tests \

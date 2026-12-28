@@ -128,8 +128,9 @@ class SQLiteReadTests(unittest.TestCase):
         self.msg('tip', 'user', 'first')
         self.db.commit()
         result = self.call(b.read_conversation('alpha', 'root'))
-        self.assertEqual([m['content'] for m in result['messages']], ['first', 'second', 'first'])
-        self.assertIn('may repeat', result['note'])
+        self.assertEqual([m['content'] for m in result['messages']], ['first', 'second'])
+        self.assertTrue(result.get('deduplicated'))
+        self.assertIn('deduplicated', result['note'])
 
     def test_missing_wal_sidecars_do_not_get_created(self):
         db = self.profile('closed')

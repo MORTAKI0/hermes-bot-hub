@@ -78,7 +78,7 @@ class BotInspectorTests(unittest.TestCase):
             mock.patch.object(bridge, 'GATEWAY_STATE', self.gw_state),
             mock.patch.object(bridge, '_yaml_load', side_effect=lambda p: yaml.safe_load(p.read_text(encoding='utf-8')) or {} if p.exists() else {}),
             mock.patch.object(wave1, 'parse_config', side_effect=lambda raw: yaml.safe_load(raw) or {}),
-            mock.patch.object(wave6, '_gateway_get_json', return_value=None),
+            mock.patch.object(wave6, '_gateway_get_json_with_reason', return_value=(None, 'http_401')),
             mock.patch.object(wave5, 'get_bot_provider_auth_status', return_value={
                 'bot': 'radar',
                 'providers': {'openrouter': {'configured': True, 'ready': True}},

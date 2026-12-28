@@ -189,35 +189,69 @@ def inspect_bot(bot: str, days: int = 7) -> dict:
     )
 
     # 3. Model routing & credential readiness (NO secret values)
+    # get_bot_provider_auth_status is the authoritative readiness source: its provider rows
+    # expose 'authenticated' (bool) and 'configured_env_vars', never 'configured'/'ready'.
     providers_auth = (auth_info or {}).get('providers') if isinstance(auth_info, dict) else None
     configured_providers = []
     missing_providers = []
+    unknown_providers = []
+
+    def _provider_state(prov_state):
+        if 'authenticated' in prov_state:
+            value = prov_state.get('authenticated')
+            if value is True:
+                return 'configured'
+            if value == 'unknown':
+                return 'unknown'
+            if prov_state.get('configured_env_vars'):
+                return 'configured'
+            return 'missing'
+        if prov_state.get('configured') or prov_state.get('ready') or prov_state.get('present') or prov_state.get('configured_env_vars'):
+            return 'configured'
+        return 'missing'
+
+    rows = []
     if isinstance(providers_auth, dict):
-        for prov_name, prov_state in providers_auth.items():
-            if not isinstance(prov_state, dict):
-                continue
-            if prov_state.get('configured') or prov_state.get('ready') or prov_state.get('present'):
-                configured_providers.append(prov_name)
-            else:
-                missing_providers.append(prov_name)
+        rows = [(k, v) for k, v in providers_auth.items()]
     elif isinstance(providers_auth, list):
-        for prov_state in providers_auth:
-            if not isinstance(prov_state, dict):
-                continue
-            prov_name = prov_state.get('provider') or prov_state.get('name')
-            if not prov_name:
-                continue
-            if prov_state.get('configured') or prov_state.get('ready') or prov_state.get('present'):
+        rows = [(v.get('provider') or v.get('name'), v) for v in providers_auth if isinstance(v, dict)]
+    for prov_name, prov_state in rows:
+        if not prov_name or not isinstance(prov_state, dict):
+            continue
+        state = _provider_state(prov_state)
+        if state == 'configured':
+            configured_providers.append(prov_name)
+        elif state == 'unknown':
+            unknown_providers.append(prov_name)
+        else:
+            missing_providers.append(prov_name)
+    if isinstance(auth_info, dict):
+        for prov_name in auth_info.get('authenticated_providers') or []:
+            if isinstance(prov_name, str) and prov_name not in configured_providers:
                 configured_providers.append(prov_name)
-            else:
-                missing_providers.append(prov_name)
+                if prov_name in missing_providers:
+                    missing_providers.remove(prov_name)
     primary_route = (routing_info or {}).get('primary') or {}
     primary_provider = primary_route.get('provider') or ''
-    cred_ready = (
-        (primary_provider in configured_providers)
-        if primary_provider and (configured_providers or missing_providers)
-        else bool(configured_providers)
-    )
+    authoritative_auth = (auth_info or {}).get('configured_provider_authenticated') if isinstance(auth_info, dict) else None
+    authoritative_provider = ''
+    if isinstance(auth_info, dict) and isinstance(auth_info.get('configured_model'), dict):
+        authoritative_provider = str(auth_info['configured_model'].get('provider') or '')
+    if not primary_provider and authoritative_provider:
+        primary_provider = authoritative_provider
+    primary_slug = primary_provider.strip().lower()
+    if isinstance(auth_info, dict) and authoritative_auth is not None and (
+            not authoritative_provider or authoritative_provider.strip().lower() == primary_slug or not primary_slug):
+        # True, or 'unknown' (e.g. OAuth-capable provider with auth.json): never call it unconfigured.
+        cred_ready = authoritative_auth is not False
+        auth_source = 'get_bot_provider_auth_status'
+    else:
+        cred_ready = (
+            (primary_slug in [p.lower() for p in configured_providers + unknown_providers])
+            if primary_slug and (configured_providers or missing_providers or unknown_providers)
+            else bool(configured_providers)
+        )
+        auth_source = 'provider_rows'
     model_section = dict(
         primary=primary_route,
         primary_source=(routing_info or {}).get('primary_source', 'unknown'),
@@ -232,8 +266,12 @@ def inspect_bot(bot: str, days: int = 7) -> dict:
         auth_readiness=dict(
             ready=cred_ready,
             primary_provider=primary_provider or None,
+            configured_provider_authenticated=authoritative_auth,
+            inference_ready=(auth_info or {}).get('inference_ready') if isinstance(auth_info, dict) else None,
+            source=auth_source,
             configured_providers=sorted(configured_providers),
             missing_providers=sorted(missing_providers),
+            unknown_providers=sorted(unknown_providers),
         ),
     )
 
