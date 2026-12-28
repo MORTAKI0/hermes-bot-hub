@@ -2355,7 +2355,7 @@ class PluginUpdateTests(unittest.TestCase):
     # ------------------------------------------------------------------ MCP catalog
     def test_mcp_catalog_plugin_tools_schemas_and_tiers(self):
         tools = {tool.name: tool for tool in self.call(b.mcp.list_tools())}
-        self.assertEqual(len(tools), 127)
+        self.assertEqual(len(tools), 135)
         for name in ('list_bot_plugins', 'preview_plugin_update',
                      'set_plugin_update_pin'):
             self.assertIn(name, tools)

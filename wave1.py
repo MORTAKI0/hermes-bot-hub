@@ -183,6 +183,87 @@ def register_bot_in_policy(bot_id):
     return True
 
 
+
+def hub_sha() -> str:
+    """Return deployed Hub git SHA if available, or a deterministic file fingerprint."""
+    root = Path(__file__).resolve().parent
+    git_dir = root / '.git'
+    try:
+        head_file = git_dir / 'HEAD'
+        if head_file.is_file():
+            head = head_file.read_text(encoding='utf-8').strip()
+            if head.startswith('ref:'):
+                ref = head.split(':', 1)[1].strip()
+                ref_file = git_dir / ref
+                if ref_file.is_file():
+                    sha = ref_file.read_text(encoding='utf-8').strip()
+                    if re.fullmatch(r'[0-9a-fA-F]{7,40}', sha):
+                        return sha[:12].lower()
+                packed = git_dir / 'packed-refs'
+                if packed.is_file():
+                    for line in packed.read_text(encoding='utf-8').splitlines():
+                        if not line or line.startswith('#') or line.startswith('^'):
+                            continue
+                        parts = line.split(' ', 1)
+                        if len(parts) == 2 and parts[1].strip() == ref and re.fullmatch(r'[0-9a-fA-F]{7,40}', parts[0].strip()):
+                            return parts[0].strip()[:12].lower()
+            elif re.fullmatch(r'[0-9a-fA-F]{7,40}', head):
+                return head[:12].lower()
+    except OSError:
+        pass
+    for marker in (root / '.hub_sha', root / 'HUB_SHA'):
+        try:
+            if marker.is_file():
+                text = marker.read_text(encoding='utf-8').strip()
+                if text and re.fullmatch(r'[0-9a-fA-F]{7,40}', text):
+                    return text[:12].lower()
+        except OSError:
+            pass
+    try:
+        bridge_file = root / 'bridge.py'
+        if bridge_file.is_file():
+            digest = hashlib.sha256(bridge_file.read_bytes()).hexdigest()[:12]
+            return f'file:{digest}'
+    except OSError:
+        pass
+    return 'unknown'
+
+
+def unregister_bot_from_policy(bot_id):
+    p = policy()
+    if p is None:
+        return False
+    policy_path = Path(b.POLICY_PATH or os.environ.get('HERMES_BRIDGE_POLICY') or b.BASE / 'policy.json')
+    if not policy_path.is_file():
+        return False
+    policy_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    lock_path = policy_path.parent / '.policy.lock'
+    fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | getattr(os, 'O_NOFOLLOW', 0), 0o600)
+    try:
+        b.fcntl.flock(fd, b.fcntl.LOCK_EX)
+        data = policy()
+        if data is None:
+            return False
+        changed = False
+        allowed = data.get('allowed_bots')
+        if isinstance(allowed, list) and bot_id in allowed:
+            data['allowed_bots'] = [x for x in allowed if x != bot_id]
+            changed = True
+        bots = data.get('bots')
+        if isinstance(bots, dict) and bot_id in bots:
+            bots.pop(bot_id, None)
+            changed = True
+        if changed:
+            b._atomic_write_text(policy_path, json.dumps(data, indent=2) + '\n', 0o600)
+            record_audit(bot_id, 'unregister_bot_from_policy', 'admin', outcome='success')
+        return changed
+    finally:
+        try:
+            b.fcntl.flock(fd, b.fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+
+
 def authorize(bot='', tier='read'):
     p = policy()
     if p is None:
@@ -1080,7 +1161,7 @@ def get_gateway_health(stale_after_seconds: int = 120) -> dict:
                 code_version=state.get('code_version'), code_sha=state.get('code_sha'), updated_at=state.get('updated_at'),
                 served_profiles=visible(state.get('served_profiles', [])), parked_profiles=visible(state.get('parked_profiles', [])),
                 heartbeat_age_seconds=age, heartbeat_fresh=fresh, gateway_reachable=None,
-                update_channel=channel, observed_at=now(), sources=['gateway_state.json', '/proc'])
+                update_channel=channel, hub_sha=hub_sha(), observed_at=now(), sources=['gateway_state.json', '/proc'])
 
 
 def get_bot_status(bot: str, stale_after_seconds: int = 120) -> dict:

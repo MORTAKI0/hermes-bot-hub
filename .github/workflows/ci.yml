@@ -33,11 +33,14 @@ jobs:
           tools = asyncio.run(bridge.mcp.list_tools())
           names = {t.name for t in tools}
           print(f"Registered MCP tools: {len(tools)}")
-          assert len(tools) == 127, f"Expected 127 tools, got {len(tools)}"
+          assert len(tools) == 135, f"Expected 135 tools, got {len(tools)}"
           required = {
               "create_conversation", "resolve_unknown_bot_run", "clarify_bot_run",
               "cancel_bot_job_run", "get_bot_job_checkpoint", "set_bot_job_checkpoint",
               "toggle_bot_skill", "inspect_bot",
+              "rearm_bot_job", "purge_test_bot", "search_bot_sessions",
+              "review_pending_memory", "set_bot_subagent_config",
+              "reset_bot_skills", "search_plugin_catalog", "install_bot_plugin",
           }
           missing = required - names
           assert not missing, f"Missing expected tools: {sorted(missing)}"
@@ -59,6 +62,7 @@ jobs:
             test_capabilities.py \
             test_bot_inspector.py \
             test_live_qa_fixes.py \
+            test_v112_parity.py \
             test_wave1.py::ModelManagerP1Tests \
             test_wave3.py::CronParityP02Tests \
             test_wave6.py::SkillsCapabilitiesP02Tests \
