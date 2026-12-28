@@ -8,6 +8,8 @@ import re
 import stat
 from urllib.parse import urlsplit
 
+import httpx
+
 import wave1 as w
 import wave3
 
@@ -15,6 +17,112 @@ b = None
 SKILL_PATH_RE = re.compile(r'[a-z0-9][a-z0-9_-]{0,63}(?:/[a-z0-9][a-z0-9_-]{0,63})?')
 IDENTIFIER = re.compile(r'[A-Za-z0-9._:-]+')
 MEMORY_FILES = ('MEMORY.md', 'USER.md')
+
+MAX_SKILL_RESOURCE_FILES = 25
+MAX_SKILL_RESOURCE_FILE_BYTES = 64 * 1024
+MAX_SKILL_RESOURCE_TOTAL_BYTES = 512 * 1024
+MAX_SKILL_RESOURCE_DEPTH = 3
+SAFE_RESOURCE_PART_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$')
+FORBIDDEN_RESOURCE_NAME_RE = re.compile(r'(\.env|\.pem|\.key|\.p12|\.pfx|secret|credential|password|token)', re.IGNORECASE)
+
+
+def _gateway_get_json(name, home, path, timeout=3.0):
+    """Best-effort read-only native gateway discovery when a usable API key exists."""
+    try:
+        key = b._existing_key(home)
+        if not b._usable_key(key):
+            return None
+        base = getattr(b, 'API', '')
+        if not isinstance(base, str) or not base.startswith(('http://', 'https://')):
+            return None
+        url = base.rstrip('/') + path
+        headers = {'Authorization': f'Bearer {key}', 'X-Hermes-Profile': name}
+        with httpx.Client(timeout=timeout) as client:
+            resp = client.get(url, headers=headers)
+        if resp.status_code != 200:
+            return None
+        data = resp.json()
+        return w.redact(data) if isinstance(data, (dict, list)) else None
+    except Exception:
+        return None
+
+
+def _disabled_skills_from_config(config):
+    disabled = []
+    if not isinstance(config, dict):
+        return disabled
+    skills_cfg = config.get('skills')
+    if isinstance(skills_cfg, dict) and isinstance(skills_cfg.get('disabled'), list):
+        for item in skills_cfg['disabled']:
+            if isinstance(item, str) and SKILL_PATH_RE.fullmatch(item.strip()) and item.strip() not in disabled:
+                disabled.append(item.strip())
+    if isinstance(config.get('disabled_skills'), list):
+        for item in config['disabled_skills']:
+            if isinstance(item, str) and SKILL_PATH_RE.fullmatch(item.strip()) and item.strip() not in disabled:
+                disabled.append(item.strip())
+    return disabled
+
+
+def _safe_disabled_skills(home):
+    try:
+        return _disabled_skills_from_config(load_config(home))
+    except Exception:
+        return []
+
+
+def _collect_skill_resources(source_home, parts):
+    """Collect bounded, non-symlink, text-only resource files inside a skill package."""
+    resources = []
+    total_bytes = 0
+
+    def walk(rel_parts, depth):
+        nonlocal total_bytes
+        if depth > MAX_SKILL_RESOURCE_DEPTH:
+            raise b.BridgeError('Skill resource directory nesting exceeds limit')
+        with directory(source_home, *parts, *rel_parts) as parent:
+            if parent is None:
+                return
+            for entry in sorted(os.listdir(parent)):
+                if not SAFE_RESOURCE_PART_RE.fullmatch(entry):
+                    continue
+                if depth == 0 and entry == 'SKILL.md':
+                    continue
+                if FORBIDDEN_RESOURCE_NAME_RE.search(entry):
+                    raise b.BridgeError(f'Refusing secret-like skill resource: {entry}')
+                child_path = parent / entry
+                try:
+                    info = child_path.lstat()
+                except OSError:
+                    continue
+                if stat.S_ISLNK(info.st_mode) or info.st_uid != os.getuid():
+                    raise b.BridgeError(f'Refusing untrusted skill resource: {entry}')
+                if stat.S_ISDIR(info.st_mode):
+                    walk([*rel_parts, entry], depth + 1)
+                elif stat.S_ISREG(info.st_mode):
+                    if len(resources) >= MAX_SKILL_RESOURCE_FILES:
+                        raise b.BridgeError('Skill resource file count exceeds limit (25)')
+                    if info.st_size > MAX_SKILL_RESOURCE_FILE_BYTES:
+                        raise b.BridgeError(f'Skill resource exceeds max file size (64 KB): {entry}')
+                    raw_text = read_text(parent, entry)
+                    if raw_text is None:
+                        continue
+                    if '\x00' in raw_text:
+                        raise b.BridgeError(f'Refusing binary skill resource: {entry}')
+                    size = len(raw_text.encode('utf-8', 'surrogateescape'))
+                    if size > MAX_SKILL_RESOURCE_FILE_BYTES:
+                        raise b.BridgeError(f'Skill resource exceeds max file size (64 KB): {entry}')
+                    total_bytes += size
+                    if total_bytes > MAX_SKILL_RESOURCE_TOTAL_BYTES:
+                        raise b.BridgeError('Skill resources exceed total size limit (512 KB)')
+                    resources.append(dict(
+                        rel_parts=[*rel_parts, entry],
+                        path='/'.join([*rel_parts, entry]),
+                        size_bytes=size,
+                        content=raw_text,
+                    ))
+
+    walk([], 0)
+    return resources
 
 
 @contextmanager
@@ -274,14 +382,28 @@ def list_bot_skills(bot: str, query: str = '', limit: int = 0) -> dict:
             except (ValueError, OSError):
                 continue
 
+    disabled_set = set(_safe_disabled_skills(home))
     with directory(home, 'skills') as root:
         if root is not None:
             visit(root)
+    for row in rows:
+        is_disabled = row['skill'] in disabled_set
+        row['disabled'] = is_disabled
+        row['enabled'] = not is_disabled
+        row['status'] = 'disabled' if is_disabled else 'enabled'
     matched = [row for row in rows if not query or any(
         query in row.get(field, '').casefold() for field in ('skill', 'name', 'description'))]
     skills = matched[:limit] if limit else matched
-    return dict(bot=name, skills=skills, total_matched=len(matched),
-                truncated=len(matched) > len(skills), observed_at=w.now())
+    result = dict(bot=name, skills=skills, disabled_skills=sorted(disabled_set),
+                  total_matched=len(matched), truncated=len(matched) > len(skills),
+                  discovery_source='local', observed_at=w.now())
+    gw = _gateway_get_json(name, home, '/v1/skills')
+    if gw is not None:
+        raw_gw = gw.get('skills', gw.get('data', [])) if isinstance(gw, dict) else gw
+        if isinstance(raw_gw, list):
+            result['gateway_skills'] = raw_gw[:200]
+            result['discovery_source'] = 'local+gateway'
+    return result
 
 
 def read_bot_skill(bot: str, skill: str) -> dict:
@@ -331,11 +453,13 @@ def upsert_bot_skill(bot: str, skill: str, content: str, expected_revision: str 
     return edit_skill(name, home, skill, content, expected_revision, dry_run)
 
 
-def copy_bot_skill(source_bot: str, target_bot: str, skill: str, overwrite: bool = False, dry_run: bool = True) -> dict:
-    """Copy only SKILL.md from an authorized source to an authorized destination."""
+def copy_bot_skill(source_bot: str, target_bot: str, skill: str, overwrite: bool = False, dry_run: bool = True, include_resources: bool = False) -> dict:
+    """Copy SKILL.md (and optionally bounded package resources) between authorized profiles."""
     validate_edit('', dry_run)
     if type(overwrite) is not bool:
         raise b.BridgeError('overwrite must be a boolean')
+    if type(include_resources) is not bool:
+        raise b.BridgeError('include_resources must be a boolean')
     # Check both scopes before profile discovery, including direct calls to this function.
     for bot, tier in ((source_bot, 'read'), (target_bot, 'operate')):
         if not isinstance(bot, str) or not b.PROFILE_ID.fullmatch(bot.strip().lower()):
@@ -343,11 +467,65 @@ def copy_bot_skill(source_bot: str, target_bot: str, skill: str, overwrite: bool
         w.authorize(bot.strip().lower(), tier)
     source, source_home = b._profile_home(source_bot)
     target, target_home = b._profile_home(target_bot)
-    with directory(source_home, *skill_parts(skill)) as parent:
+    parts = skill_parts(skill)
+    with directory(source_home, *parts) as parent:
         content = read_text(parent, 'SKILL.md')
     if content is None:
         return dict(source_bot=source, target_bot=target, skill=skill, code='skill_not_found', applied=False)
-    return edit_skill(target, target_home, skill, content, '', dry_run, source=source, overwrite=overwrite)
+    resources = _collect_skill_resources(source_home, parts) if include_resources else []
+    result = edit_skill(target, target_home, skill, content, '', dry_run, source=source, overwrite=overwrite)
+    if not include_resources:
+        return result
+    resource_summary = [dict(path=item['path'], size_bytes=item['size_bytes']) for item in resources]
+    result['include_resources'] = True
+    result['resource_files'] = resource_summary
+    result['resource_count'] = len(resource_summary)
+    if dry_run or not result.get('applied'):
+        result['resources_copied'] = 0
+        return result
+    with b._profile_write_lock(target_home):
+        for item in resources:
+            sub_dirs = item['rel_parts'][:-1]
+            filename = item['rel_parts'][-1]
+            with directory(target_home, *parts, *sub_dirs, create=True) as dest_parent:
+                b._atomic_write_text(dest_parent / filename, item['content'], 0o600)
+    result['resources_copied'] = len(resources)
+    return result
+
+
+def toggle_bot_skill(bot: str, skill_name: str, enabled: bool, expected_revision: str = '', dry_run: bool = True) -> dict:
+    """Enable or disable an installed skill in config without deleting skill files."""
+    if type(enabled) is not bool:
+        raise b.BridgeError('enabled must be a boolean')
+    parts = skill_parts(skill_name)
+    name, home = b._profile_home(bot)
+    with directory(home, *parts) as parent:
+        content = read_text(parent, 'SKILL.md')
+    if content is None:
+        return dict(bot=name, skill=skill_name, code='skill_not_found', applied=False)
+
+    def update(_name, config):
+        before_disabled = _disabled_skills_from_config(config)
+        before_enabled = skill_name not in before_disabled
+        after_disabled = [item for item in before_disabled if item != skill_name]
+        if not enabled:
+            after_disabled.append(skill_name)
+            after_disabled.sort()
+        skills_cfg = config.get('skills')
+        if not isinstance(skills_cfg, dict):
+            skills_cfg = {}
+            config['skills'] = skills_cfg
+        skills_cfg['disabled'] = after_disabled
+        if isinstance(config.get('disabled_skills'), list):
+            config['disabled_skills'] = list(after_disabled)
+        return dict(
+            skill=skill_name,
+            before_enabled=before_enabled,
+            after_enabled=enabled,
+            disabled_skills=after_disabled,
+        )
+
+    return edit_config(bot, expected_revision, dry_run, 'toggle_bot_skill', update)
 
 
 def delete_bot_skill(bot: str, skill: str, expected_revision: str = '', dry_run: bool = True) -> dict:
@@ -534,18 +712,26 @@ def disabled_toolsets_summary(config):
 
 
 def list_bot_toolsets(bot: str) -> dict:
-    """Read saved toolsets, platform_toolsets, disabled_toolsets, and credential-free MCP summaries."""
+    """Read saved toolsets, platform_toolsets, disabled_toolsets, MCP summaries, and gateway discovery."""
     name, home = b._profile_home(bot)
     config = load_config(home)
     servers = {w.redact(key): server_summary(server)
                for key, server in mapping(config.get('mcp_servers')).items()
                if isinstance(key, str) and isinstance(server, dict)}
-    return dict(bot=name, toolsets=toolset_names(config.get('toolsets')),
-                enabled_toolsets=toolset_names(config.get('enabled_toolsets')),
-                platform_toolsets=platform_toolsets_summary(config),
-                disabled_toolsets=disabled_toolsets_summary(config),
-                mcp_servers=servers,
-                revision=w.profile_revision(home), observed_at=w.now())
+    result = dict(bot=name, toolsets=toolset_names(config.get('toolsets')),
+                  enabled_toolsets=toolset_names(config.get('enabled_toolsets')),
+                  platform_toolsets=platform_toolsets_summary(config),
+                  disabled_toolsets=disabled_toolsets_summary(config),
+                  mcp_servers=servers,
+                  discovery_source='local',
+                  revision=w.profile_revision(home), observed_at=w.now())
+    gw = _gateway_get_json(name, home, '/v1/toolsets')
+    if gw is not None:
+        raw_gw = gw.get('toolsets', gw.get('data', [])) if isinstance(gw, dict) else gw
+        if isinstance(raw_gw, (list, dict)):
+            result['available_toolsets'] = raw_gw[:200] if isinstance(raw_gw, list) else raw_gw
+            result['discovery_source'] = 'local+gateway'
+    return result
 
 
 def edit_config(bot, expected_revision, dry_run, action, update):
@@ -745,8 +931,36 @@ def get_bot_model_routing(bot: str) -> dict:
         raise b.BridgeError('Invalid primary model route') from None
     auxiliary = {task: route_summary(route) for task, route in mapping(config.get('auxiliary')).items()
                  if isinstance(task, str) and re.fullmatch(r'[a-z0-9_]{1,64}', task) and isinstance(route, dict)}
-    return dict(bot=name, primary=primary, fallback_providers=fallbacks(config), auxiliary=auxiliary,
-                revision=w.profile_revision(home))
+    if primary.get('provider') and primary.get('model'):
+        primary_source = 'pinned'
+    elif not primary.get('provider') and not primary.get('model'):
+        primary_source = 'inherited'
+    else:
+        primary_source = 'partial'
+    auxiliary_sources = {
+        task: ('auto' if route.get('provider', '') in ('', 'auto') and not route.get('model') else 'pinned')
+        for task, route in auxiliary.items()
+    }
+    raw_model = config.get('model') if isinstance(config.get('model'), dict) else {}
+    reasoning_effort = raw_model.get('reasoning_effort') or config.get('reasoning_effort') or ''
+    service_tier = raw_model.get('service_tier') or config.get('service_tier') or ''
+    if not isinstance(reasoning_effort, str):
+        reasoning_effort = ''
+    if not isinstance(service_tier, str):
+        service_tier = ''
+    return dict(
+        bot=name,
+        primary=primary,
+        primary_source=primary_source,
+        requested_model=primary.get('model') or None,
+        actual_model=primary.get('model') or None,
+        reasoning_effort=w.redact(reasoning_effort),
+        service_tier=w.redact(service_tier),
+        fallback_providers=fallbacks(config),
+        auxiliary=auxiliary,
+        auxiliary_sources=auxiliary_sources,
+        revision=w.profile_revision(home),
+    )
 
 
 def validate_pin(bot, provider, model, base_url):

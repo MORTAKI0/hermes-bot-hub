@@ -792,10 +792,21 @@ def affected(home):
     return [dict(id=j.get('id'), name=j.get('name'), enabled=j.get('enabled', True)) for j in jobs_raw(home) if not j.get('model')]
 
 
-def set_bot_model(bot: str, provider: str, model: str, base_url: str = '', expected_revision: str = '', dry_run: bool = True) -> dict:
+def set_bot_model(
+    bot: str,
+    provider: str,
+    model: str,
+    base_url: str = '',
+    expected_revision: str = '',
+    dry_run: bool = True,
+    reasoning_effort: str | None = None,
+    service_tier: str | None = None,
+) -> dict:
     """Preview or apply a validated provider/model route with optimistic concurrency."""
     name, home = b._profile_home(bot)
     validate_route(provider, model, base_url)
+    validated_reasoning = b._validate_reasoning_effort(reasoning_effort)
+    validated_tier = b._validate_service_tier(service_tier)
     if not model_allowed(name, provider, model):
         raise b.BridgeError('Policy denies this provider/model')
     mismatch = conflict(home, expected_revision)
@@ -804,7 +815,24 @@ def set_bot_model(bot: str, provider: str, model: str, base_url: str = '', expec
     before = route(home)
     rev = profile_revision(home)
     after = dict(provider=provider, model=model, base_url=base_url)
-    result = dict(bot=name, before=before, after=after, revision=rev, affected_jobs=affected(home), applied=False)
+    result = dict(
+        bot=name,
+        before=before,
+        after=after,
+        requested_provider=provider,
+        requested_model=model,
+        actual_model=None,
+        revision=rev,
+        affected_jobs=affected(home),
+        applied=False,
+    )
+    if validated_reasoning is not None or validated_tier is not None:
+        result['requested_reasoning_effort'] = validated_reasoning
+        result['requested_service_tier'] = validated_tier
+        result['gateway_supported'] = dict(
+            reasoning_effort='config_persisted' if validated_reasoning is not None else 'unchanged',
+            service_tier='config_persisted' if validated_tier is not None else 'unchanged',
+        )
     # Preview avoids native credential/catalog validation, which may refresh credentials.
     if dry_run:
         return result
@@ -829,7 +857,20 @@ def set_bot_model(bot: str, provider: str, model: str, base_url: str = '', expec
         result['after'] = effective
         previous = snapshot(home)
         b._atomic_write_text(home / 'config.yaml', content, 0o600)
-        result.update(applied=True, after=route(home), previous_revision=previous, revision=profile_revision(home))
+        if validated_reasoning is not None or validated_tier is not None:
+            b._apply_model_options(home, validated_reasoning, validated_tier)
+            _, eff_reasoning, eff_tier = b._profile_display_meta(home, name)
+            result['effective_reasoning_effort'] = eff_reasoning
+            result['effective_service_tier'] = eff_tier
+        final_route = route(home)
+        result.update(
+            applied=True,
+            after=final_route,
+            actual_model=final_route.get('model'),
+            actual_provider=final_route.get('provider'),
+            previous_revision=previous,
+            revision=profile_revision(home),
+        )
         record_audit(name, 'set_bot_model', 'operate', result['revision'], previous, result['revision'])
     return result
 

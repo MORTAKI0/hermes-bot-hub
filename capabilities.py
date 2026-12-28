@@ -337,6 +337,23 @@ def get_bot_capabilities(bot: str) -> dict:
         dict(name='config.yaml', kind='profile', present=config_present),
         dict(name='policy.json', kind='policy', active=policy_active),
     ]
+    gw_toolsets = wave6._gateway_get_json(name, home, '/v1/toolsets')
+    gw_skills = wave6._gateway_get_json(name, home, '/v1/skills')
+    gateway_discovery = dict(
+        reachable=bool(gw_toolsets is not None or gw_skills is not None),
+        available_toolsets=(
+            (gw_toolsets.get('toolsets', gw_toolsets.get('data', [])) if isinstance(gw_toolsets, dict) else gw_toolsets)[:200]
+            if isinstance(gw_toolsets, (dict, list)) else None
+        ),
+        available_skills=(
+            (gw_skills.get('skills', gw_skills.get('data', [])) if isinstance(gw_skills, dict) else gw_skills)[:200]
+            if isinstance(gw_skills, (dict, list)) else None
+        ),
+    )
+    disabled_skills = wave6._safe_disabled_skills(home)
+    if gateway_discovery['reachable']:
+        sources.append(dict(name='gateway_api', kind='gateway', present=True, endpoints=['/v1/toolsets', '/v1/skills']))
+
     return dict(
         bot=name,
         bot_scope=dict(
@@ -347,10 +364,12 @@ def get_bot_capabilities(bot: str) -> dict:
             policy_active=policy_active,
             allowed_tiers=allowed_tiers,
         ),
-        source='local-profile+gateway_state.json+policy.json',
+        source='local-profile+gateway_state.json+policy.json' + ('+gateway_api' if gateway_discovery['reachable'] else ''),
         sources=sources,
         gateway_revision=sha,
         gateway=gateway,
+        gateway_discovery=gateway_discovery,
+        disabled_skills=disabled_skills,
         profile=profile,
         features=features,
         summary=summary,

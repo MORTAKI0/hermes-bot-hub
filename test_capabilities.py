@@ -1049,5 +1049,36 @@ class CapabilityTests(unittest.TestCase):
         self.assertTrue(result['policy_active'])
 
 
+
+import bridge
+import wave6
+
+class CapabilitiesGatewayDiscoveryP02Tests(unittest.TestCase):
+    def test_capabilities_surfaces_gateway_discovery_and_fallback(self):
+        import yaml as _yaml
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            profiles = root / 'profiles'
+            profiles.mkdir(mode=0o700)
+            bot_home = profiles / 'alpha'
+            bot_home.mkdir(mode=0o700)
+            (bot_home / 'config.yaml').write_text(_yaml.safe_dump({
+                'enabled_toolsets': ['web'],
+                'skills': {'disabled': ['old-skill']},
+            }), encoding='utf-8')
+            gw_state = root / 'gateway_state.json'
+            gw_state.write_text(json.dumps({'code_version': '1.2.0', 'code_sha': 'abc1234', 'served_profiles': ['alpha']}), encoding='utf-8')
+            with mock.patch.object(bridge, 'PROFILES', profiles), \
+                 mock.patch.object(bridge, 'GATEWAY_STATE', gw_state), \
+                 mock.patch.object(bridge, '_yaml_load', side_effect=lambda p: _yaml.safe_load(p.read_text(encoding='utf-8')) or {} if p.exists() else {}), \
+                 mock.patch.object(wave6.w, 'parse_config', side_effect=lambda raw: _yaml.safe_load(raw) or {}), \
+                 mock.patch.object(wave6, '_gateway_get_json', side_effect=lambda _n, _h, path: {'toolsets': ['web', 'cron']} if 'toolsets' in path else {'skills': ['s1']}):
+                res = capabilities.get_bot_capabilities('alpha')
+            self.assertTrue(res['gateway_discovery']['reachable'])
+            self.assertEqual(res['gateway_discovery']['available_toolsets'], ['web', 'cron'])
+            self.assertEqual(res['gateway_discovery']['available_skills'], ['s1'])
+            self.assertEqual(res['disabled_skills'], ['old-skill'])
+
+
 if __name__ == '__main__':
     unittest.main()
