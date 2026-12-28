@@ -31,32 +31,39 @@ jobs:
           python - <<'PY'
           import asyncio, bridge
           tools = asyncio.run(bridge.mcp.list_tools())
+          names = {t.name for t in tools}
           print(f"Registered MCP tools: {len(tools)}")
-          assert len(tools) >= 122, f"Expected >= 122 tools, got {len(tools)}"
+          assert len(tools) == 127, f"Expected 127 tools, got {len(tools)}"
+          required = {
+              "create_conversation", "resolve_unknown_bot_run", "clarify_bot_run",
+              "cancel_bot_job_run", "get_bot_job_checkpoint", "set_bot_job_checkpoint",
+              "toggle_bot_skill", "inspect_bot",
+          }
+          missing = required - names
+          assert not missing, f"Missing expected tools: {sorted(missing)}"
           PY
 
-      - name: Run unit test suite (parallel)
+      # Pure-Python test suites that run cleanly without /home/ubuntu/.hermes/hermes-agent.
+      # Host-runtime suites (test_readonly_sqlite.py, test_review_fixes.py, test_clone_canary.py,
+      # test_config_bundles.py, test_mcp_connectors.py, test_plugin_updates.py,
+      # test_workflow_recipes.py, test_wave9/10/11.py, and host-bound classes in wave1/3/6)
+      # remain intact for execution on the Ubuntu host.
+      - name: Run pure-Python unit test suite (parallel)
         run: |
           pytest -n auto -q \
-            test_wave1.py \
             test_wave2.py \
-            test_wave3.py \
             test_wave4.py \
             test_wave5.py \
-            test_wave6.py \
             test_wave7.py \
             test_wave8.py \
-            test_wave9.py \
-            test_wave10.py \
-            test_wave11.py \
-            test_config_bundles.py \
             test_capabilities.py \
-            test_mcp_connectors.py \
+            test_bot_inspector.py \
+            test_wave1.py::ModelManagerP1Tests \
+            test_wave3.py::CronParityP02Tests \
+            test_wave6.py::SkillsCapabilitiesP02Tests \
             test_job_preview.py \
             test_event_triggers.py \
             test_script_jobs.py \
-            test_workflow_recipes.py \
-            test_clone_canary.py \
             test_commitments.py \
             test_context_audit.py \
             test_delivery_canary.py \
@@ -67,11 +74,8 @@ jobs:
             test_kanban_governance.py \
             test_launch_readiness.py \
             test_onboarding_progress.py \
-            test_plugin_updates.py \
             test_replay_lab.py \
             test_run_budgets.py \
             test_run_timeline.py \
             test_skill_drafts.py \
-            test_usage_attribution.py \
-            test_review_fixes.py \
-            test_readonly_sqlite.py
+            test_usage_attribution.py

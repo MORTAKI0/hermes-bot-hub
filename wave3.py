@@ -1,6 +1,10 @@
 """Routine management, saved-output delivery and isolated profile lifecycle."""
 import asyncio
+import hashlib
 import json
+import os
+import re
+import stat
 import uuid
 from urllib.parse import quote
 from zoneinfo import ZoneInfo
@@ -8,6 +12,121 @@ import wave1 as w
 import wave2 as v
 
 b = None
+
+SAFE_JOB_ID_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$')
+CHECKPOINT_SECRET_KEY_RE = re.compile(r'(api[_-]?key|token|secret|password|passwd|authorization|cookie|bearer|private[_-]?key)', re.IGNORECASE)
+CHECKPOINT_SECRET_VAL_RE = re.compile(r'(sk-[A-Za-z0-9_-]{10,}|Bearer\s+\S+|ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|AIza[A-Za-z0-9_-]{20,})', re.IGNORECASE)
+MAX_CHECKPOINT_BYTES = 32 * 1024
+
+
+def _validate_context_from(value, *, self_job_id=''):
+    if value is None:
+        return None
+    if isinstance(value, str):
+        cleaned = value.strip()
+        if cleaned == '':
+            return ''
+        if not SAFE_JOB_ID_RE.fullmatch(cleaned):
+            raise b.BridgeError('Invalid context_from job id')
+        if self_job_id and cleaned == self_job_id:
+            raise b.BridgeError('context_from cannot reference the job itself')
+        return cleaned
+    if isinstance(value, list):
+        if len(value) > 16:
+            raise b.BridgeError('context_from accepts at most 16 job ids')
+        out = []
+        for item in value:
+            if not isinstance(item, str) or not SAFE_JOB_ID_RE.fullmatch(item.strip()):
+                raise b.BridgeError('Invalid context_from job id')
+            cid = item.strip()
+            if self_job_id and cid == self_job_id:
+                raise b.BridgeError('context_from cannot reference the job itself')
+            if cid not in out:
+                out.append(cid)
+        return out
+    raise b.BridgeError('context_from must be a job id string or list of job ids')
+
+
+def _validate_continuation(value):
+    if value is None:
+        return None
+    if type(value) is bool:
+        return value
+    if isinstance(value, dict):
+        if len(value) > 16:
+            raise b.BridgeError('continuation accepts at most 16 keys')
+        cleaned = {}
+        for k, val in value.items():
+            if not isinstance(k, str) or not re.fullmatch(r'[A-Za-z0-9_.-]{1,64}', k):
+                raise b.BridgeError('Invalid continuation key')
+            if val is not None and not isinstance(val, (str, int, float, bool)):
+                raise b.BridgeError('continuation values must be scalar')
+            if isinstance(val, str):
+                if len(val) > 1000 or '\x00' in val:
+                    raise b.BridgeError('Invalid continuation string value')
+            cleaned[k] = val
+        if len(json.dumps(cleaned, sort_keys=True).encode('utf-8')) > 4096:
+            raise b.BridgeError('continuation payload is too large')
+        return cleaned
+    raise b.BridgeError('continuation must be a boolean or bounded dict')
+
+
+def _reject_checkpoint_secrets(value, depth=0):
+    if depth > 6:
+        raise b.BridgeError('Checkpoint state nesting is too deep')
+    if isinstance(value, str):
+        if '\x00' in value:
+            raise b.BridgeError('Checkpoint strings cannot contain NUL bytes')
+        if CHECKPOINT_SECRET_VAL_RE.search(value):
+            raise b.BridgeError('Refusing secret-like data in checkpoint')
+        return
+    if isinstance(value, list):
+        if len(value) > 200:
+            raise b.BridgeError('Checkpoint list exceeds maximum length')
+        for item in value:
+            _reject_checkpoint_secrets(item, depth + 1)
+        return
+    if isinstance(value, dict):
+        if len(value) > 100:
+            raise b.BridgeError('Checkpoint object exceeds maximum keys')
+        for k, val in value.items():
+            if not isinstance(k, str) or len(k) > 128:
+                raise b.BridgeError('Invalid checkpoint key')
+            if CHECKPOINT_SECRET_KEY_RE.search(k):
+                raise b.BridgeError('Refusing secret-like key in checkpoint')
+            _reject_checkpoint_secrets(val, depth + 1)
+        return
+    if value is not None and not isinstance(value, (int, float, bool)):
+        raise b.BridgeError('Checkpoint values must be JSON primitives')
+
+
+def _checkpoint_dir(home, *, create=False):
+    cron_dir = w.cron_home(home)
+    if create and not cron_dir.exists():
+        cron_dir.mkdir(mode=0o700, exist_ok=True)
+    cdir = cron_dir / 'checkpoints'
+    try:
+        info = cdir.lstat()
+    except FileNotFoundError:
+        if not create:
+            return None
+        cdir.mkdir(mode=0o700, exist_ok=True)
+        info = cdir.lstat()
+    if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid():
+        raise b.BridgeError('Untrusted checkpoints directory')
+    return cdir
+
+
+def _checkpoint_path(home, job_id, *, create_dir=False):
+    if not isinstance(job_id, str) or not SAFE_JOB_ID_RE.fullmatch(job_id):
+        raise b.BridgeError('Invalid job_id')
+    cdir = _checkpoint_dir(home, create=create_dir)
+    if cdir is None:
+        return None
+    path = cdir / f'{job_id}.json'
+    if path.is_symlink():
+        raise b.BridgeError('Refusing checkpoint file: untrusted symlink')
+    return path
 
 
 YAML_DUMP_CODE = """
@@ -92,7 +211,7 @@ async def get_job(bot, home, job_id, *, local_only=False):
     return data.get('job') or dict(code=data.get('code', 'job_not_found'), error=data.get('error', 'Job not found'))
 
 
-async def create_bot_job(bot: str, name: str, schedule: str, prompt: str, deliver: str = 'local', timezone: str = 'UTC', provider: str = '', model: str = '', paused: bool = False, skills: list[str] | None = None, repeat: int | None = None, dry_run: bool = True) -> dict:
+async def create_bot_job(bot: str, name: str, schedule: str, prompt: str, deliver: str = 'local', timezone: str = 'UTC', provider: str = '', model: str = '', paused: bool = False, skills: list[str] | None = None, repeat: int | None = None, reasoning_effort: str = '', context_from: str | list[str] | None = None, continuation: dict | bool | None = None, dry_run: bool = True) -> dict:
     """Preview or create a profile-scoped routine using an existing API key."""
     bot, home = b._profile_home(bot)
     job = dict(name=name, schedule=schedule, prompt=prompt, deliver=deliver, timezone=timezone, paused=paused)
@@ -108,6 +227,16 @@ async def create_bot_job(bot: str, name: str, schedule: str, prompt: str, delive
         if type(repeat) is not int or repeat < 1:
             raise b.BridgeError('Repeat must be positive')
         job['repeat'] = repeat
+    if reasoning_effort != '':
+        validated_effort = b._validate_reasoning_effort(reasoning_effort)
+        if validated_effort:
+            job['reasoning_effort'] = validated_effort
+    validated_context = _validate_context_from(context_from)
+    if validated_context is not None and validated_context != '':
+        job['context_from'] = validated_context
+    validated_continuation = _validate_continuation(continuation)
+    if validated_continuation is not None:
+        job['continuation'] = validated_continuation
     validate_job(bot, job)
     resolved = resolve_schedule(schedule, timezone)
     preview = dict(bot=bot, job=job, destination=deliver, resolved_schedule=resolved, timezone=timezone, validation='valid', applied=False, **model_preview(home, job))
@@ -123,16 +252,34 @@ def verify_pin(result, expected):
         actual = result.get('job', {})
         if any((actual.get(k) or '') != (expected.get(k) or '') for k in ('provider', 'model')):
             return dict(result, code='model_pin_unconfirmed', error='Gateway did not preserve the requested model pin; inspect the job before running', reconcile_required=True)
+    if not result.get('error') and isinstance(result.get('job'), dict):
+        actual = result['job']
+        unconfirmed = [
+            k for k in ('reasoning_effort', 'context_from', 'continuation', 'repeat')
+            if k in expected and expected[k] not in (None, '') and actual.get(k) != expected[k]
+        ]
+        if unconfirmed:
+            result = dict(result, unconfirmed_fields=unconfirmed)
     return result
 
 
-async def update_bot_job(bot: str, job_id: str, name: str | None = None, schedule: str | None = None, prompt: str | None = None, deliver: str | None = None, timezone: str | None = None, provider: str | None = None, model: str | None = None, clear_model_pin: bool = False, dry_run: bool = True) -> dict:
+async def update_bot_job(bot: str, job_id: str, name: str | None = None, schedule: str | None = None, prompt: str | None = None, deliver: str | None = None, timezone: str | None = None, provider: str | None = None, model: str | None = None, clear_model_pin: bool = False, reasoning_effort: str | None = None, context_from: str | list[str] | None = None, repeat: int | None = None, continuation: dict | bool | None = None, dry_run: bool = True) -> dict:
     """Preview a routine diff or patch it, including explicit model inheritance."""
     bot, home = b._profile_home(bot)
     before = await get_job(bot, home, job_id)
     if before.get('error'):
         return before
     patch = {k: val for k, val in dict(name=name, schedule=schedule, prompt=prompt, deliver=deliver, timezone=timezone, provider=provider, model=model).items() if val is not None}
+    if reasoning_effort is not None:
+        patch['reasoning_effort'] = b._validate_reasoning_effort(reasoning_effort)
+    if context_from is not None:
+        patch['context_from'] = _validate_context_from(context_from, self_job_id=job_id)
+    if repeat is not None:
+        if type(repeat) is not int or repeat < 1:
+            raise b.BridgeError('Repeat must be positive')
+        patch['repeat'] = repeat
+    if continuation is not None:
+        patch['continuation'] = _validate_continuation(continuation)
     if clear_model_pin:
         if provider or model:
             raise b.BridgeError('Cannot pin and clear model together')
@@ -202,6 +349,155 @@ async def resume_bot_job(bot: str, job_id: str, dry_run: bool = True) -> dict:
 async def run_bot_job(bot: str, job_id: str, prompt: str = '', dry_run: bool = True) -> dict:
     """Trigger an enabled routine; paused routines are always refused."""
     return await job_action(bot, job_id, 'run', dry_run, dict(prompt=prompt))
+
+async def cancel_bot_job_run(bot: str, job_id: str, run_id: str = '', reason: str = '', dry_run: bool = True) -> dict:
+    """Cancel an in-flight routine execution while retaining the routine schedule."""
+    if type(dry_run) is not bool:
+        raise b.BridgeError('dry_run must be a boolean')
+    if not isinstance(run_id, str) or len(run_id) > 128 or any(c in run_id for c in '\r\n\x00'):
+        raise b.BridgeError('Invalid run_id')
+    if not isinstance(reason, str) or len(reason) > 500 or any(c in reason for c in '\r\n\x00'):
+        raise b.BridgeError('Invalid reason')
+    bot, home = b._profile_home(bot)
+    job = await get_job(bot, home, job_id)
+    if job.get('error') or job.get('code'):
+        return dict(w.redact(job), applied=False, retains_schedule=True)
+    destination = job.get('deliver', 'local')
+    destination_allowed(bot, destination)
+    if dry_run:
+        return dict(
+            bot=bot,
+            job_id=job_id,
+            run_id=run_id,
+            job=w.redact(job),
+            action='cancel_run',
+            retains_schedule=True,
+            next_run=job.get('next_run_at'),
+            destination=w.redact(destination),
+            applied=False,
+        )
+    payload = {}
+    if run_id:
+        payload['run_id'] = run_id
+    if reason:
+        payload['reason'] = reason
+    data = await v.api(bot, 'POST', '/api/jobs/' + quote(job_id, safe='') + '/cancel', payload=payload)
+    if not isinstance(data, dict):
+        data = dict(code='invalid_response', error='Invalid gateway cancel response')
+    data = dict(
+        data,
+        bot=bot,
+        job_id=job_id,
+        run_id=run_id or data.get('run_id', ''),
+        retains_schedule=True,
+        applied=not (data.get('error') or data.get('code')),
+    )
+    return w.redact(audit(bot, 'cancel_bot_job_run', data))
+
+
+def get_bot_job_checkpoint(bot: str, job_id: str) -> dict:
+    """Read durable cursor/notepad checkpoint state for a routine without modifying disk."""
+    bot, home = b._profile_home(bot)
+    path = _checkpoint_path(home, job_id, create_dir=False)
+    if path is None or not path.exists():
+        return dict(bot=bot, job_id=job_id, exists=False, checkpoint=None, revision='')
+    raw = b._trusted_read_text(path, max_bytes=MAX_CHECKPOINT_BYTES)
+    if not raw:
+        return dict(bot=bot, job_id=job_id, exists=False, checkpoint=None, revision='')
+    try:
+        data = json.loads(raw)
+    except (ValueError, TypeError):
+        raise b.BridgeError('Invalid checkpoint file') from None
+    if not isinstance(data, dict):
+        raise b.BridgeError('Invalid checkpoint file')
+    rev = hashlib.sha256(raw.encode('utf-8')).hexdigest()
+    return dict(bot=bot, job_id=job_id, exists=True, checkpoint=w.redact(data), revision=rev)
+
+
+def set_bot_job_checkpoint(
+    bot: str,
+    job_id: str,
+    cursor: str = '',
+    last_seen_id: str = '',
+    run_id: str = '',
+    state: dict | None = None,
+    expected_revision: str = '',
+    dry_run: bool = True,
+) -> dict:
+    """Preview or atomically advance durable checkpoint/notepad state for a routine."""
+    if type(dry_run) is not bool:
+        raise b.BridgeError('dry_run must be a boolean')
+    if not isinstance(expected_revision, str) or (expected_revision and not re.fullmatch(r'[a-f0-9]{64}', expected_revision)):
+        raise b.BridgeError('Invalid expected_revision')
+    for field_name, field_val in (('cursor', cursor), ('last_seen_id', last_seen_id), ('run_id', run_id)):
+        if not isinstance(field_val, str) or len(field_val) > 512 or any(c in field_val for c in '\r\n\x00'):
+            raise b.BridgeError(f'Invalid {field_name}')
+        _reject_checkpoint_secrets(field_val)
+    if state is not None:
+        if not isinstance(state, dict):
+            raise b.BridgeError('state must be a dict')
+        _reject_checkpoint_secrets(state)
+    bot, home = b._profile_home(bot)
+    _checkpoint_path(home, job_id, create_dir=False)
+
+    def _read_current():
+        path = _checkpoint_path(home, job_id, create_dir=False)
+        if path is None or not path.exists():
+            return None, ''
+        raw = b._trusted_read_text(path, max_bytes=MAX_CHECKPOINT_BYTES)
+        if not raw:
+            return None, ''
+        try:
+            parsed = json.loads(raw)
+        except (ValueError, TypeError):
+            raise b.BridgeError('Invalid checkpoint file') from None
+        if not isinstance(parsed, dict):
+            raise b.BridgeError('Invalid checkpoint file')
+        return parsed, hashlib.sha256(raw.encode('utf-8')).hexdigest()
+
+    def _build_after(before):
+        after = dict(before) if isinstance(before, dict) else {}
+        after['job_id'] = job_id
+        if cursor != '':
+            after['cursor'] = cursor
+        if last_seen_id != '':
+            after['last_seen_id'] = last_seen_id
+        if run_id != '':
+            after['run_id'] = run_id
+        if state is not None:
+            after['state'] = state
+        after['updated_at'] = w.now()
+        serialized = json.dumps(after, sort_keys=True, indent=2) + '\n'
+        if len(serialized.encode('utf-8')) > MAX_CHECKPOINT_BYTES:
+            raise b.BridgeError('Checkpoint exceeds maximum size (32 KB)')
+        return after, serialized
+
+    if dry_run:
+        before, rev = _read_current()
+        if expected_revision and expected_revision != rev:
+            return dict(bot=bot, job_id=job_id, code='revision_conflict', expected_revision=expected_revision, current_revision=rev, applied=False)
+        after, _ = _build_after(before)
+        return dict(bot=bot, job_id=job_id, before=w.redact(before), after=w.redact(after), revision=rev, applied=False)
+
+    with b._profile_write_lock(home):
+        before, rev = _read_current()
+        if expected_revision and expected_revision != rev:
+            return dict(bot=bot, job_id=job_id, code='revision_conflict', expected_revision=expected_revision, current_revision=rev, applied=False)
+        after, serialized = _build_after(before)
+        path = _checkpoint_path(home, job_id, create_dir=True)
+        b._atomic_write_text(path, serialized, 0o600)
+        new_rev = hashlib.sha256(serialized.encode('utf-8')).hexdigest()
+        w.record_audit(bot, 'set_bot_job_checkpoint', 'operate', new_rev, rev, new_rev)
+        return dict(
+            bot=bot,
+            job_id=job_id,
+            before=w.redact(before),
+            after=w.redact(after),
+            previous_revision=rev,
+            revision=new_rev,
+            applied=True,
+        )
+
 
 
 DELIVERY_CODE = '''

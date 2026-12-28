@@ -720,7 +720,7 @@ class OnboardingProgressTests(unittest.TestCase):
 
     def test_mcp_catalog_registration_schema_and_read_tier(self):
         tools = {tool.name: tool for tool in asyncio.run(b.mcp.list_tools())}
-        self.assertEqual(len(tools), 122)
+        self.assertEqual(len(tools), 127)
         self.assertIn('generate_onboarding_progress_report', tools)
         self.assertTrue(callable(getattr(b, 'generate_onboarding_progress_report')))
         schema = tools['generate_onboarding_progress_report'].input_schema

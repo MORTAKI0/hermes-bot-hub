@@ -269,3 +269,110 @@ class Wave6Tests(unittest.TestCase):
         self.assertFalse(b.list_bot_toolsets('alpha')['mcp_servers']['server']['enabled'])
         config = self.load(self.home / 'config.yaml')
         self.assertEqual(config['mcp_servers']['server']['disabled'], 'yes')
+
+
+
+from pathlib import Path
+import tempfile
+import bridge
+import wave3
+import wave6
+
+class SkillsCapabilitiesP02Tests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.profiles = self.root / 'profiles'
+        self.profiles.mkdir(mode=0o700)
+        self.base = self.root / 'bridge'
+        self.base.mkdir(mode=0o700)
+        self.src = self.profiles / 'alpha'
+        self.dst = self.profiles / 'beta'
+        self.src.mkdir(mode=0o700)
+        self.dst.mkdir(mode=0o700)
+        import yaml as _yaml
+        self._yaml = _yaml
+        (self.src / 'config.yaml').write_text(_yaml.safe_dump({
+            'model': {'provider': 'openrouter', 'default': 'openai/gpt-4.1-mini', 'reasoning_effort': 'medium', 'service_tier': 'auto'},
+            'enabled_toolsets': ['web'],
+            'auxiliary': {'vision': {'provider': 'auto', 'model': ''}, 'summary': {'provider': 'openrouter', 'model': 'openai/gpt-4.1-nano'}},
+        }), encoding='utf-8')
+        (self.dst / 'config.yaml').write_text(_yaml.safe_dump({'enabled_toolsets': ['web']}), encoding='utf-8')
+        sdir = self.src / 'skills' / 'radar-pack'
+        (sdir / 'references').mkdir(parents=True, mode=0o700)
+        (sdir / 'SKILL.md').write_text('---\nname: Radar Pack\n---\nInstructions\n', encoding='utf-8')
+        (sdir / 'references' / 'guide.md').write_text('# Guide\nDetails\n', encoding='utf-8')
+
+        self.patches = [
+            mock.patch.object(bridge, 'PROFILES', self.profiles),
+            mock.patch.object(bridge, 'BASE', self.base),
+            mock.patch.object(bridge, '_yaml_load', side_effect=lambda p: _yaml.safe_load(p.read_text(encoding='utf-8')) or {} if p.exists() else {}),
+            mock.patch.object(wave6.w, 'parse_config', side_effect=lambda raw: _yaml.safe_load(raw) or {}),
+            mock.patch.object(wave3, 'dump_yaml', side_effect=lambda data: _yaml.safe_dump(data, sort_keys=False)),
+            mock.patch.object(wave6, '_gateway_get_json', return_value=None),
+        ]
+        for p in self.patches:
+            p.start()
+
+    def tearDown(self):
+        for p in reversed(self.patches):
+            p.stop()
+        self.tmp.cleanup()
+
+    def test_toggle_bot_skill_disables_and_reenables_without_deleting(self):
+        prev = wave6.toggle_bot_skill('alpha', 'radar-pack', enabled=False, dry_run=True)
+        self.assertFalse(prev['applied'])
+        self.assertTrue(prev['before_enabled'])
+        self.assertFalse(prev['after_enabled'])
+
+        dis = wave6.toggle_bot_skill('alpha', 'radar-pack', enabled=False, dry_run=False)
+        self.assertTrue(dis['applied'])
+        self.assertIn('radar-pack', dis['disabled_skills'])
+        self.assertTrue((self.src / 'skills' / 'radar-pack' / 'SKILL.md').exists())
+
+        listed = wave6.list_bot_skills('alpha')
+        self.assertEqual(listed['skills'][0]['status'], 'disabled')
+        self.assertFalse(listed['skills'][0]['enabled'])
+
+        ena = wave6.toggle_bot_skill('alpha', 'radar-pack', enabled=True, dry_run=False)
+        self.assertTrue(ena['applied'])
+        self.assertNotIn('radar-pack', ena['disabled_skills'])
+
+        missing = wave6.toggle_bot_skill('alpha', 'no-such-skill', enabled=False, dry_run=True)
+        self.assertEqual(missing['code'], 'skill_not_found')
+
+    def test_copy_bot_skill_include_resources_and_security(self):
+        prev = wave6.copy_bot_skill('alpha', 'beta', 'radar-pack', include_resources=True, dry_run=True)
+        self.assertFalse(prev['applied'])
+        self.assertEqual(prev['resource_count'], 1)
+        self.assertEqual(prev['resource_files'][0]['path'], 'references/guide.md')
+
+        res = wave6.copy_bot_skill('alpha', 'beta', 'radar-pack', include_resources=True, dry_run=False)
+        self.assertTrue(res['applied'])
+        self.assertEqual(res['resources_copied'], 1)
+        self.assertTrue((self.dst / 'skills' / 'radar-pack' / 'references' / 'guide.md').exists())
+
+        # Secret-like resource filename must be refused
+        (self.src / 'skills' / 'radar-pack' / 'secret_keys.txt').write_text('nope', encoding='utf-8')
+        with self.assertRaises(bridge.BridgeError):
+            wave6.copy_bot_skill('alpha', 'beta', 'radar-pack', overwrite=True, include_resources=True, dry_run=True)
+
+    def test_gateway_discovery_and_model_routing_metadata(self):
+        with mock.patch.object(wave6, '_gateway_get_json', side_effect=lambda _n, _h, path: {'toolsets': ['web', 'browser']} if 'toolsets' in path else {'skills': [{'name': 'native-a'}]}):
+            ts = wave6.list_bot_toolsets('alpha')
+            sk = wave6.list_bot_skills('alpha')
+        self.assertEqual(ts['discovery_source'], 'local+gateway')
+        self.assertEqual(ts['available_toolsets'], ['web', 'browser'])
+        self.assertEqual(sk['discovery_source'], 'local+gateway')
+        self.assertEqual(sk['gateway_skills'], [{'name': 'native-a'}])
+
+        routing = wave6.get_bot_model_routing('alpha')
+        self.assertEqual(routing['primary_source'], 'pinned')
+        self.assertEqual(routing['reasoning_effort'], 'medium')
+        self.assertEqual(routing['service_tier'], 'auto')
+        self.assertEqual(routing['auxiliary_sources']['vision'], 'auto')
+        self.assertEqual(routing['auxiliary_sources']['summary'], 'pinned')
+
+        inherited = wave6.get_bot_model_routing('beta')
+        self.assertEqual(inherited['primary_source'], 'inherited')
+

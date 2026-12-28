@@ -362,8 +362,18 @@ async def send_to_conversation(
     return audit(bot, 'send_to_conversation', result)
 
 
-async def set_session_model(bot: str, session_id: str, provider: str, model: str, dry_run: bool = True) -> dict:
+async def set_session_model(
+    bot: str,
+    session_id: str,
+    provider: str,
+    model: str,
+    dry_run: bool = True,
+    reasoning_effort: str | None = None,
+    service_tier: str | None = None,
+) -> dict:
     """Preview or pin the model of a proven API-owned session."""
+    validated_reasoning = b._validate_reasoning_effort(reasoning_effort)
+    validated_tier = b._validate_service_tier(service_tier)
     row, failure = ownership(bot, session_id)
     if failure:
         return audit(bot, 'set_session_model', failure)
@@ -371,14 +381,52 @@ async def set_session_model(bot: str, session_id: str, provider: str, model: str
     if failure:
         return audit(bot, 'set_session_model', failure)
     bot, home = b._profile_home(bot)
-    result = dict(bot=bot, session_id=row['id'], dry_run=dry_run, current=dict(model=row.get('model'), model_config=row.get('model_config')),
-                  requested=dict(provider=provider, model=model), status='preview')
+    requested = dict(provider=provider, model=model)
+    if validated_reasoning is not None:
+        requested['reasoning_effort'] = validated_reasoning
+    if validated_tier is not None:
+        requested['service_tier'] = validated_tier
+    result = dict(
+        bot=bot,
+        session_id=row['id'],
+        dry_run=dry_run,
+        current=dict(model=row.get('model'), model_config=row.get('model_config')),
+        requested=requested,
+        requested_model=model,
+        actual_model=None,
+        status='preview',
+    )
+    if validated_reasoning is not None or validated_tier is not None:
+        result['gateway_supported'] = dict(
+            reasoning_effort='unverified_preview' if validated_reasoning is not None else 'unchanged',
+            service_tier='unverified_preview' if validated_tier is not None else 'unchanged',
+        )
     if not dry_run:
         if not b._usable_key(b._existing_key(home)):
             return audit(bot, 'set_session_model', dict(result, status='blocked', code='api_key_missing'))
-        data = await v.api(bot, 'POST', '/api/sessions/' + quote(row['id'], safe='') + '/model',
-                           payload=dict(provider=provider, model=model, require_model_lock=True))
-        result.update(status='unknown' if data.get('error') else 'applied', result=data)
+        payload = dict(provider=provider, model=model, require_model_lock=True)
+        if validated_reasoning is not None:
+            payload['reasoning_effort'] = validated_reasoning
+        if validated_tier is not None:
+            payload['service_tier'] = validated_tier
+        data = await v.api(bot, 'POST', '/api/sessions/' + quote(row['id'], safe='') + '/model', payload=payload)
+        actual_model = data.get('model') if isinstance(data, dict) else None
+        result.update(
+            status='unknown' if data.get('error') else 'applied',
+            actual_model=actual_model,
+            result=data,
+        )
+        if validated_reasoning is not None or validated_tier is not None:
+            gw_support = {}
+            if validated_reasoning is not None:
+                echoed = data.get('reasoning_effort') if isinstance(data, dict) else None
+                gw_support['reasoning_effort'] = 'confirmed' if echoed == validated_reasoning else 'unconfirmed'
+            if validated_tier is not None:
+                echoed = data.get('service_tier') if isinstance(data, dict) else None
+                gw_support['service_tier'] = 'confirmed' if echoed == validated_tier else 'unconfirmed'
+            result['gateway_supported'] = gw_support
+            result['effective_reasoning_effort'] = data.get('reasoning_effort') if isinstance(data, dict) else None
+            result['effective_service_tier'] = data.get('service_tier') if isinstance(data, dict) else None
         if data.get('session_id') and data['session_id'] != row['id']:
             result.update(status='unknown', code='target_retargeted')
     return audit(bot, 'set_session_model', result)
