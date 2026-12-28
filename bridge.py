@@ -2211,6 +2211,11 @@ for _tool_name, _tier in (
     ('preview_bot_update', 'read'),
     ('pause_bot', 'operate'), ('resume_bot', 'operate'), ('archive_bot', 'admin'),
 ):
+    if _tool_name == 'purge_test_bot':
+        # Admin + policy checks run inside purge_test_bot so orphaned disposable test
+        # profiles that were already unregistered from policy can still be cleaned up.
+        globals()[_tool_name] = mcp.tool()(_govern(_tier, scoped=True)(getattr(wave3, _tool_name)))
+        continue
     globals()[_tool_name] = mcp.tool()(_govern(_tier)(getattr(wave3, _tool_name)))
 globals()['create_bot_from_template'] = mcp.tool()(_govern('admin', scoped=True)(getattr(wave3, 'create_bot_from_template')))
 

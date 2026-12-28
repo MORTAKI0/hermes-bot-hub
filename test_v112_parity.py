@@ -309,7 +309,8 @@ class V112SubagentSkillsPluginsAndQATests(_TempHubMixin, unittest.TestCase):
         policy_path = self.base / 'policy.json'
         policy_path.write_text(json.dumps({
             'allowed_bots': ['prod-bot', 'test-qa-bot'],
-            'bots': {'test-qa-bot': {'allowed_tiers': ['read', 'operate']}},
+            'allowed_tiers': ['read', 'operate', 'admin'],
+            'bots': {'test-qa-bot': {'allowed_tiers': ['read', 'operate', 'admin']}},
         }), encoding='utf-8')
         with mock.patch.object(bridge, 'POLICY_PATH', str(policy_path)):
             purged = wave3.purge_test_bot('test-qa-bot', confirm=True, dry_run=False)
@@ -459,3 +460,167 @@ class V112DeepReviewRegressionTests(_TempHubMixin, unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class PurgeOrphanAndCronUnsupportedRegressionTests(_TempHubMixin, unittest.TestCase):
+    def setUp(self):
+        self._setup_hub()
+        self.policy_path = self.base / 'policy.json'
+
+    def tearDown(self):
+        self._teardown_hub()
+
+    def _write_policy(self, allowed, tiers=('read', 'operate', 'admin'), bots=None):
+        data = {
+            'allowed_bots': list(allowed),
+            'allowed_tiers': list(tiers),
+            'bot_creation': {
+                'enabled': True,
+                'auto_register': True,
+                'allowed_patterns': ['ega-*', 'test-*', 'qa-*', 'mcp-verify-*'],
+                'default_tiers': ['read', 'operate', 'admin'],
+            },
+        }
+        if bots is not None:
+            data['bots'] = bots
+        self.policy_path.write_text(json.dumps(data), encoding='utf-8')
+
+    @staticmethod
+    def _fake_hermes_create(profiles):
+        def fake_run(code, payload, timeout=120):
+            home = profiles / payload['name']
+            home.mkdir()
+            (home / 'profile.yaml').write_text(f"name: {payload['name']}\n", encoding='utf-8')
+            (home / 'config.yaml').write_text('{}\n', encoding='utf-8')
+            return {'ok': True}
+        return fake_run
+
+    def test_create_purge_recreate_same_disposable_id(self):
+        self._write_policy([])
+        name = 'ega-test-mcp-qa'
+        home = self.profiles / name
+        with mock.patch.object(bridge, 'POLICY_PATH', str(self.policy_path)), \
+                mock.patch.object(bridge, '_run_hermes', side_effect=self._fake_hermes_create(self.profiles)):
+            created = bridge.create_bot(bot_id=name, title='QA', ui_meta={'hermes-bots': {'qa': True}})
+            self.assertTrue(created['created'])
+            self.assertTrue(home.is_dir())
+
+            purged = bridge.purge_test_bot(name, confirm=True, dry_run=False)
+            self.assertTrue(purged['purged'])
+            self.assertTrue(purged['unregistered'])
+            self.assertFalse(purged['profile_path_exists'])
+            self.assertFalse(home.exists())
+            self.assertFalse(home.is_symlink())
+            self.assertEqual(sorted(p.name for p in self.profiles.iterdir()), [])
+
+            preview = bridge.create_bot(bot_id=name, title='QA', dry_run=True)
+            self.assertTrue(preview['dry_run'])
+            recreated = bridge.create_bot(bot_id=name, title='QA')
+            self.assertTrue(recreated['created'])
+            self.assertTrue(home.is_dir())
+
+            again = bridge.purge_test_bot(name, confirm=True, dry_run=False)
+            self.assertTrue(again['purged'])
+            self.assertFalse(home.exists())
+            self.assertEqual(sorted(p.name for p in self.profiles.iterdir()), [])
+
+    def test_purge_cleans_lock_only_leftover_and_tombstone(self):
+        self._write_policy(['ega-test-lock'])
+        home = self.profiles / 'ega-test-lock'
+        home.mkdir()
+        (home / '.bridge.lock').write_text('', encoding='utf-8')
+        deleted = self.profiles / '.deleted'
+        deleted.mkdir()
+        (deleted / 'ega-test-lock').write_text('', encoding='utf-8')
+        with mock.patch.object(bridge, 'POLICY_PATH', str(self.policy_path)):
+            with self.assertRaisesRegex(bridge.BridgeError, 'already exists'):
+                bridge.create_bot(bot_id='ega-test-lock', title='QA', dry_run=True)
+            res = bridge.purge_test_bot('ega-test-lock', confirm=True, dry_run=False)
+            self.assertTrue(res['purged'])
+            self.assertFalse(home.exists())
+            self.assertFalse((deleted / 'ega-test-lock').exists())
+            preview = bridge.create_bot(bot_id='ega-test-lock', title='QA', dry_run=True)
+            self.assertTrue(preview['dry_run'])
+
+    def test_orphan_disposable_profile_can_be_purged_but_non_test_orphan_refused(self):
+        self._write_policy([])
+        orphan = self._make_profile('ega-test-mcp-qa')
+        prod = self._make_profile('prod-bot')
+        with mock.patch.object(bridge, 'POLICY_PATH', str(self.policy_path)):
+            dry = bridge.purge_test_bot('ega-test-mcp-qa', dry_run=True)
+            self.assertTrue(dry['orphan'])
+            self.assertTrue(orphan.exists())
+            refused = bridge.purge_test_bot('ega-test-mcp-qa', confirm=False, dry_run=False)
+            self.assertEqual(refused['code'], 'confirmation_required')
+            self.assertTrue(orphan.exists())
+
+            res = bridge.purge_test_bot('ega-test-mcp-qa', confirm=True, dry_run=False)
+            self.assertTrue(res['purged'])
+            self.assertTrue(res['orphan_cleanup'])
+            self.assertFalse(orphan.exists())
+
+            with self.assertRaises(bridge.BridgeError):
+                bridge.purge_test_bot('prod-bot', confirm=True, dry_run=False)
+            self.assertTrue(prod.exists())
+
+    def test_orphan_cleanup_requires_global_admin_and_registered_bot_requires_admin(self):
+        self._write_policy([], tiers=('read', 'operate'))
+        orphan = self._make_profile('qa-orphan')
+        with mock.patch.object(bridge, 'POLICY_PATH', str(self.policy_path)):
+            with self.assertRaisesRegex(bridge.BridgeError, 'Policy denies access'):
+                bridge.purge_test_bot('qa-orphan', confirm=True, dry_run=False)
+        self.assertTrue(orphan.exists())
+
+        self._write_policy(['test-noadmin'], bots={'test-noadmin': {'allowed_tiers': ['read', 'operate']}})
+        registered = self._make_profile('test-noadmin')
+        with mock.patch.object(bridge, 'POLICY_PATH', str(self.policy_path)):
+            with self.assertRaisesRegex(bridge.BridgeError, 'Policy denies the requested tier: admin'):
+                bridge.purge_test_bot('test-noadmin', confirm=True, dry_run=False)
+        self.assertTrue(registered.exists())
+
+    def test_orphan_cleanup_refuses_active_jobs_and_symlinks(self):
+        self._write_policy([])
+        orphan = self._make_profile('test-active')
+        (orphan / 'cron').mkdir()
+        (orphan / 'cron' / 'jobs.json').write_text(json.dumps([{'id': 'j1', 'enabled': True}]), encoding='utf-8')
+        outside = self.home / 'outside'
+        outside.mkdir()
+        (self.profiles / 'test-link').symlink_to(outside)
+        with mock.patch.object(bridge, 'POLICY_PATH', str(self.policy_path)):
+            res = bridge.purge_test_bot('test-active', confirm=True, dry_run=False)
+            self.assertEqual(res['code'], 'active_bot_refused')
+            self.assertTrue(orphan.exists())
+            with self.assertRaises(bridge.BridgeError):
+                bridge.purge_test_bot('test-link', confirm=True, dry_run=False)
+        self.assertTrue(outside.exists())
+
+    def test_update_bot_job_zero_llm_only_gateway_400_is_structured(self):
+        self._make_profile('test-cron')
+        fake_job = {'id': 'job-1', 'name': 'watcher', 'prompt': 'check', 'schedule': '0 9 * * *', 'deliver': 'local', 'timezone': 'UTC', 'paused': True}
+        err = {'error': 'No valid fields to update', 'http_status': 400}
+        api_mock = mock.AsyncMock(return_value=dict(err))
+        with mock.patch.object(wave3, 'get_job', new=mock.AsyncMock(return_value=fake_job)), \
+                mock.patch.object(wave3.v, 'api', new=api_mock):
+            res = asyncio.run(wave3.update_bot_job(
+                'test-cron', 'job-1', enabled_toolsets=['web'], monitor=True,
+                wake_agent=False, no_agent=True, continuity=True, dry_run=False,
+            ))
+        api_mock.assert_awaited_once()
+        self.assertEqual(api_mock.await_args.kwargs['payload'], {
+            'enabled_toolsets': ['web'], 'monitor': True, 'wake_agent': False,
+            'no_agent': True, 'continuity': True,
+        })
+        self.assertIs(res['applied'], False)
+        self.assertEqual(res['code'], 'gateway_fields_unsupported')
+        self.assertEqual(res['gateway_dropped_fields'], ['enabled_toolsets', 'monitor', 'wake_agent', 'no_agent', 'continuity'])
+        self.assertEqual(
+            res['gateway_note'],
+            'Gateway /api/jobs update handler does not support these fields yet; no job fields were modified.',
+        )
+
+        # Mixed update with a gateway-supported field keeps the raw gateway error.
+        with mock.patch.object(wave3, 'get_job', new=mock.AsyncMock(return_value=fake_job)), \
+                mock.patch.object(wave3.v, 'api', new=mock.AsyncMock(return_value=dict(err))):
+            mixed = asyncio.run(wave3.update_bot_job('test-cron', 'job-1', name='renamed', monitor=True, dry_run=False))
+        self.assertNotEqual(mixed.get('code'), 'gateway_fields_unsupported')
+        self.assertEqual(mixed.get('http_status'), 400)
