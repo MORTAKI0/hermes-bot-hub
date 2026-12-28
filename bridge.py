@@ -1079,6 +1079,82 @@ def _validate_service_tier(value):
     return text
 
 
+UI_META_SECRET_KEY_RE = re.compile(r"(api[_-]?key|token|secret|password|passwd|authorization|cookie|bearer|private[_-]?key|credential)", re.IGNORECASE)
+UI_META_SECRET_VAL_RE = re.compile(r"(sk-[A-Za-z0-9_-]{10,}|Bearer\s+\S+|ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|AIza[A-Za-z0-9_-]{20,})")
+MAX_UI_META_BYTES = 8 * 1024
+
+
+def _validate_ui_meta(value, depth=0):
+    """Validate optional ui_meta: bounded JSON object, no secret-like keys or values."""
+    if depth > 6:
+        raise BridgeError("ui_meta is nested too deeply")
+    if isinstance(value, dict):
+        if len(value) > 50:
+            raise BridgeError("ui_meta has too many keys")
+        out = {}
+        for key, item in value.items():
+            if not isinstance(key, str) or not key or len(key) > 64 or any(ord(c) < 32 for c in key):
+                raise BridgeError("ui_meta keys must be non-empty strings of at most 64 characters")
+            if UI_META_SECRET_KEY_RE.search(key):
+                raise BridgeError("Refusing secret-like key in ui_meta")
+            out[key] = _validate_ui_meta(item, depth + 1)
+        return out
+    if isinstance(value, list):
+        if len(value) > 50:
+            raise BridgeError("ui_meta list is too long")
+        return [_validate_ui_meta(item, depth + 1) for item in value]
+    if value is None or isinstance(value, (bool, int, float)):
+        return value
+    if isinstance(value, str):
+        if len(value) > 1000 or any(ord(c) < 32 and c not in "\t" for c in value):
+            raise BridgeError("ui_meta strings must be at most 1000 characters without control characters")
+        if UI_META_SECRET_VAL_RE.search(value):
+            raise BridgeError("Refusing secret-like value in ui_meta")
+        return value
+    raise BridgeError("ui_meta values must be JSON objects, arrays, strings, numbers, booleans, or null")
+
+
+def _validate_ui_meta_arg(ui_meta):
+    if ui_meta is None:
+        return None
+    if not isinstance(ui_meta, dict):
+        raise BridgeError("ui_meta must be an object")
+    cleaned = _validate_ui_meta(ui_meta)
+    if len(json.dumps(cleaned).encode("utf-8")) > MAX_UI_META_BYTES:
+        raise BridgeError("ui_meta exceeds maximum size (8 KB)")
+    return cleaned
+
+
+def _merge_ui_meta(existing, incoming):
+    merged = dict(existing) if isinstance(existing, dict) else {}
+    for key, value in incoming.items():
+        if isinstance(value, dict) and isinstance(merged.get(key), dict):
+            merged[key] = _merge_ui_meta(merged[key], value)
+        else:
+            merged[key] = value
+    return merged
+
+
+def _apply_ui_meta(home, ui_meta):
+    """Merge validated ui_meta into profile.yaml without dropping unrelated metadata."""
+    meta_path = home / "profile.yaml"
+    meta = _yaml_load(meta_path)
+    if not isinstance(meta, dict):
+        meta = {}
+    meta["ui_meta"] = _merge_ui_meta(meta.get("ui_meta"), ui_meta)
+    _atomic_write_text(meta_path, _yaml_dump(meta), 0o600)
+    return meta["ui_meta"]
+
+
+def _read_ui_meta(home):
+    try:
+        meta = _yaml_load(home / "profile.yaml")
+    except (BridgeError, OSError, ValueError):
+        return None
+    ui_meta = meta.get("ui_meta") if isinstance(meta, dict) else None
+    return wave1.redact(ui_meta) if isinstance(ui_meta, dict) else None
+
+
 def _profile_display_meta(home, bot_name=None):
     meta = _yaml_load(home / "profile.yaml")
     avatar = None
@@ -1802,6 +1878,7 @@ def create_bot(
     reasoning_effort: Optional[str] = None,
     service_tier: Optional[str] = None,
     avatar: Optional[dict] = None,
+    ui_meta: Optional[dict] = None,
 ) -> dict:
     """Create a new isolated Hermes bot profile without cloning sessions or credentials.
 
@@ -1821,6 +1898,7 @@ def create_bot(
     validated_reasoning = _validate_reasoning_effort(reasoning_effort)
     validated_tier = _validate_service_tier(service_tier)
     validated_avatar = _validate_avatar(avatar)
+    validated_ui_meta = _validate_ui_meta_arg(ui_meta)
     creation_cfg = wave1.authorize_bot_creation(name)
     if (provider is not None or model is not None) and not wave1.model_allowed(name, provider or '', model or ''):
         raise BridgeError("Policy denies this provider/model")
@@ -1829,6 +1907,8 @@ def create_bot(
         digest_items = ['create_bot', name, title, description, soul, model]
         if any(v is not None for v in (provider, validated_reasoning, validated_tier, validated_avatar)):
             digest_items.extend([provider, validated_reasoning, validated_tier, validated_avatar])
+        if validated_ui_meta is not None:
+            digest_items.append(validated_ui_meta)
         digest = hashlib.sha256(json.dumps(digest_items, sort_keys=True).encode()).hexdigest()
         with wave2.database('operations') as db:
             existing = db.execute('SELECT payload_hash, status, result FROM operations WHERE bot=? AND request_id=?', (name, request_id)).fetchone()
@@ -1862,6 +1942,7 @@ def create_bot(
             "reasoning_effort": validated_reasoning or None,
             "service_tier": validated_tier or None,
             "avatar": validated_avatar,
+            "ui_meta": validated_ui_meta,
             "will_auto_register": bool((creation_cfg or {}).get("auto_register")),
         }
     if isinstance(title, str):
@@ -1961,6 +2042,11 @@ def create_bot(
             _apply_model_options(final_home, validated_reasoning, validated_tier)
         except Exception as exc:
             post_errors.append(f"model_options: {exc}")
+    if validated_ui_meta is not None:
+        try:
+            _apply_ui_meta(final_home, validated_ui_meta)
+        except Exception as exc:
+            post_errors.append(f"ui_meta: {exc}")
     if validated_avatar is not None:
         try:
             _apply_ui_meta_avatar(final_home, name, validated_avatar)
@@ -1980,6 +2066,7 @@ def create_bot(
         "model": model,
         "provider": wave1.route(final_home)['provider'],
         "avatar": final_avatar,
+        "ui_meta": _read_ui_meta(final_home),
         "reasoning_effort": final_reasoning,
         "service_tier": final_tier,
     }
@@ -2009,6 +2096,7 @@ def update_bot(
     avatar: Optional[dict] = None,
     reasoning_effort: Optional[str] = None,
     service_tier: Optional[str] = None,
+    ui_meta: Optional[dict] = None,
 ) -> dict:
     """Patch an existing Hermes bot profile without changing its ID or unrelated settings.
 
@@ -2019,6 +2107,7 @@ def update_bot(
     validated_avatar = _validate_avatar(avatar)
     validated_reasoning = _validate_reasoning_effort(reasoning_effort)
     validated_tier = _validate_service_tier(service_tier)
+    validated_ui_meta = _validate_ui_meta_arg(ui_meta)
     name, home = _profile_home(bot)
     if isinstance(title, str):
         title = title.strip() if title.strip() else ""
@@ -2058,6 +2147,9 @@ def update_bot(
             result['model'] = effective['model']
             result['provider'] = effective['provider']
             result.setdefault('applied', []).extend(['provider', 'model'])
+        if validated_ui_meta is not None and isinstance(result, dict) and result.get('ok'):
+            _apply_ui_meta(home, validated_ui_meta)
+            result.setdefault('applied', []).append('ui_meta')
         if validated_avatar is not None and isinstance(result, dict) and result.get('ok'):
             _apply_ui_meta_avatar(home, name, validated_avatar)
             result.setdefault('applied', []).append('avatar')
@@ -2085,6 +2177,7 @@ def update_bot(
         "soul": result.get("soul"),
         "model": result.get("model"),
         "avatar": _profile_display_meta(home, name)[0],
+        "ui_meta": _read_ui_meta(home),
         "reasoning_effort": _profile_display_meta(home, name)[1],
         "service_tier": _profile_display_meta(home, name)[2],
     }

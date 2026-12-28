@@ -337,8 +337,8 @@ def get_bot_capabilities(bot: str) -> dict:
         dict(name='config.yaml', kind='profile', present=config_present),
         dict(name='policy.json', kind='policy', active=policy_active),
     ]
-    gw_toolsets = wave6._gateway_get_json(name, home, '/v1/toolsets')
-    gw_skills = wave6._gateway_get_json(name, home, '/v1/skills')
+    gw_toolsets, toolsets_reason = wave6._gateway_get_json_with_reason(name, home, '/v1/toolsets')
+    gw_skills, skills_reason = wave6._gateway_get_json_with_reason(name, home, '/v1/skills')
     gateway_discovery = dict(
         reachable=bool(gw_toolsets is not None or gw_skills is not None),
         available_toolsets=(
@@ -350,6 +350,15 @@ def get_bot_capabilities(bot: str) -> dict:
             if isinstance(gw_skills, (dict, list)) else None
         ),
     )
+    if not gateway_discovery['reachable']:
+        gateway_discovery['fallback_reason'] = toolsets_reason or skills_reason or 'unexpected_payload'
+    elif gw_toolsets is None or gw_skills is None:
+        gateway_discovery['partial_fallback_reason'] = dict(
+            toolsets=toolsets_reason or ('' if gw_toolsets is not None else 'unexpected_payload'),
+            skills=skills_reason or ('' if gw_skills is not None else 'unexpected_payload'),
+        )
+        gateway_discovery['partial_fallback_reason'] = {
+            k: v for k, v in gateway_discovery['partial_fallback_reason'].items() if v}
     disabled_skills = wave6._safe_disabled_skills(home)
     if gateway_discovery['reachable']:
         sources.append(dict(name='gateway_api', kind='gateway', present=True, endpoints=['/v1/toolsets', '/v1/skills']))

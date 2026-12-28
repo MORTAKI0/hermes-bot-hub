@@ -1072,7 +1072,7 @@ class CapabilitiesGatewayDiscoveryP02Tests(unittest.TestCase):
                  mock.patch.object(bridge, 'GATEWAY_STATE', gw_state), \
                  mock.patch.object(bridge, '_yaml_load', side_effect=lambda p: _yaml.safe_load(p.read_text(encoding='utf-8')) or {} if p.exists() else {}), \
                  mock.patch.object(wave6.w, 'parse_config', side_effect=lambda raw: _yaml.safe_load(raw) or {}), \
-                 mock.patch.object(wave6, '_gateway_get_json', side_effect=lambda _n, _h, path: {'toolsets': ['web', 'cron']} if 'toolsets' in path else {'skills': ['s1']}):
+                 mock.patch.object(wave6, '_gateway_get_json_with_reason', side_effect=lambda _n, _h, path: ({'toolsets': ['web', 'cron']} if 'toolsets' in path else {'skills': ['s1']}, '')):
                 res = capabilities.get_bot_capabilities('alpha')
             self.assertTrue(res['gateway_discovery']['reachable'])
             self.assertEqual(res['gateway_discovery']['available_toolsets'], ['web', 'cron'])

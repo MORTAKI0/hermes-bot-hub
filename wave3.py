@@ -6,6 +6,7 @@ import os
 import re
 import stat
 import uuid
+from pathlib import Path
 from urllib.parse import quote
 from zoneinfo import ZoneInfo
 import wave1 as w
@@ -246,20 +247,62 @@ async def create_bot_job(bot: str, name: str, schedule: str, prompt: str, delive
     return audit(bot, 'create_bot_job', verify_pin(result, job))
 
 
+def _normalize_repeat(value):
+    """Gateway stores repeat as {'times': N, 'completed': M}; callers request integer N."""
+    if isinstance(value, dict):
+        for key in ('times', 'count', 'repeat'):
+            if key in value:
+                value = value[key]
+                break
+        else:
+            return value
+    if isinstance(value, str) and value.strip().isdigit():
+        return int(value.strip())
+    return value
+
+
+def _normalize_context_from(value):
+    if isinstance(value, str):
+        return [value] if value else []
+    if isinstance(value, list):
+        return list(value)
+    return value
+
+
+def _field_confirmed(key, expected, actual):
+    if key == 'repeat':
+        return _normalize_repeat(actual) == _normalize_repeat(expected)
+    if key == 'context_from':
+        return _normalize_context_from(actual) == _normalize_context_from(expected)
+    return actual == expected
+
+
 def verify_pin(result, expected):
     # Older Hermes HTTP handlers silently discard model fields. Never claim a pin succeeded.
+    pin_dropped = False
     if not result.get('error') and ('provider' in expected or 'model' in expected):
-        actual = result.get('job', {})
-        if any((actual.get(k) or '') != (expected.get(k) or '') for k in ('provider', 'model')):
-            return dict(result, code='model_pin_unconfirmed', error='Gateway did not preserve the requested model pin; inspect the job before running', reconcile_required=True)
-    if not result.get('error') and isinstance(result.get('job'), dict):
+        actual_pin = result.get('job', {})
+        if not isinstance(actual_pin, dict):
+            actual_pin = {}
+        if any((actual_pin.get(k) or '') != (expected.get(k) or '') for k in ('provider', 'model')):
+            pin_dropped = True
+            result = dict(result, code='model_pin_unconfirmed', error='Gateway did not preserve the requested model pin; inspect the job before running', reconcile_required=True)
+    if isinstance(result.get('job'), dict) and (not result.get('error') or pin_dropped):
         actual = result['job']
         unconfirmed = [
             k for k in ('reasoning_effort', 'context_from', 'continuation', 'repeat')
-            if k in expected and expected[k] not in (None, '') and actual.get(k) != expected[k]
+            if k in expected and expected[k] not in (None, '') and not _field_confirmed(k, expected[k], actual.get(k))
         ]
         if unconfirmed:
             result = dict(result, unconfirmed_fields=unconfirmed)
+        dropped = [k for k in ('provider', 'model') if k in expected and expected.get(k)] if pin_dropped else []
+        gateway_dropped = dropped + [k for k in unconfirmed if k != 'repeat' or actual.get('repeat') in (None, '')]
+        if gateway_dropped:
+            result = dict(
+                result,
+                gateway_dropped_fields=gateway_dropped,
+                gateway_note='Gateway /api/jobs HTTP handler does not persist these fields; they were dropped, not misnamed.',
+            )
     return result
 
 
@@ -350,8 +393,60 @@ async def run_bot_job(bot: str, job_id: str, prompt: str = '', dry_run: bool = T
     """Trigger an enabled routine; paused routines are always refused."""
     return await job_action(bot, job_id, 'run', dry_run, dict(prompt=prompt))
 
+def _pid_alive(pid):
+    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
+        return True  # cannot prove death
+    return Path('/proc', str(pid)).is_dir()
+
+
+def _live_job_execution(home, job_id, run_id=''):
+    """Newest claimed/running execution of job_id whose owner process is still alive."""
+    rows = w.ledger(home, 'executions.db', 'executions')
+    live = []
+    for row in rows:
+        if not isinstance(row, dict) or str(row.get('job_id')) != str(job_id):
+            continue
+        if str(row.get('status') or '').lower() not in ('claimed', 'running'):
+            continue
+        if run_id and run_id not in (str(row.get('id')), str(row.get('run_id') or '')):
+            continue
+        if not _pid_alive(row.get('pid')):
+            continue
+        live.append(row)
+    live.sort(key=lambda r: str(r.get('claimed_at') or ''), reverse=True)
+    return live[0] if live else None
+
+
+def _write_cancel_marker(home, execution_id, reason):
+    """Write Hermes's native per-execution cancel marker: <profile>/cron/cancels/<execution_id>.cancel."""
+    execution_id = str(execution_id or '').strip()
+    if not execution_id or '/' in execution_id or '\\' in execution_id or execution_id in ('.', '..') or len(execution_id) > 200:
+        raise b.BridgeError('Not a usable execution id')
+    cron_dir = w.cron_home(home)
+    cdir = cron_dir / 'cancels'
+    if not cdir.exists():
+        cdir.mkdir(mode=0o700, exist_ok=True)
+    info = cdir.lstat()
+    if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid():
+        raise b.BridgeError('Untrusted cron cancels directory')
+    path = cdir / f'{execution_id}.cancel'
+    if path.is_symlink():
+        raise b.BridgeError('Refusing cancel marker: untrusted symlink')
+    already = path.exists()
+    if not already:
+        b._atomic_write_text(path, (reason or 'cancelled on request (hermes cron cancel)').strip(), 0o600)
+    return already
+
+
 async def cancel_bot_job_run(bot: str, job_id: str, run_id: str = '', reason: str = '', dry_run: bool = True) -> dict:
-    """Cancel an in-flight routine execution while retaining the routine schedule."""
+    """Cancel an in-flight routine execution while retaining the routine schedule.
+
+    Gateway v1.1.1 exposes no /api/jobs/{id}/cancel route (that path falls through to the
+    /p/<profile>/ ingress and returns 404 'Unknown or unconfigured profile'). Hermes cancels
+    cron runs through a per-execution marker file, which is what `hermes cron cancel` writes,
+    so this writes that marker inside the bot's own profile. A job with nothing in flight is a
+    clean no-op.
+    """
     if type(dry_run) is not bool:
         raise b.BridgeError('dry_run must be a boolean')
     if not isinstance(run_id, str) or len(run_id) > 128 or any(c in run_id for c in '\r\n\x00'):
@@ -364,35 +459,44 @@ async def cancel_bot_job_run(bot: str, job_id: str, run_id: str = '', reason: st
         return dict(w.redact(job), applied=False, retains_schedule=True)
     destination = job.get('deliver', 'local')
     destination_allowed(bot, destination)
-    if dry_run:
-        return dict(
-            bot=bot,
-            job_id=job_id,
-            run_id=run_id,
-            job=w.redact(job),
-            action='cancel_run',
-            retains_schedule=True,
-            next_run=job.get('next_run_at'),
-            destination=w.redact(destination),
-            applied=False,
-        )
-    payload = {}
-    if run_id:
-        payload['run_id'] = run_id
-    if reason:
-        payload['reason'] = reason
-    data = await v.api(bot, 'POST', '/api/jobs/' + quote(job_id, safe='') + '/cancel', payload=payload)
-    if not isinstance(data, dict):
-        data = dict(code='invalid_response', error='Invalid gateway cancel response')
-    data = dict(
-        data,
+    live = _live_job_execution(home, job_id, run_id)
+    base = dict(
         bot=bot,
         job_id=job_id,
-        run_id=run_id or data.get('run_id', ''),
+        run_id=run_id,
         retains_schedule=True,
-        applied=not (data.get('error') or data.get('code')),
+        next_run=job.get('next_run_at'),
+        destination=w.redact(destination),
+        mechanism='cron_cancel_marker',
     )
-    return w.redact(audit(bot, 'cancel_bot_job_run', data))
+    if dry_run:
+        return dict(
+            base,
+            job=w.redact(job),
+            action='cancel_run',
+            in_flight=live is not None,
+            execution_id=(live or {}).get('id'),
+            applied=False,
+        )
+    if live is None:
+        return w.redact(audit(bot, 'cancel_bot_job_run', dict(
+            base,
+            cancelled=False,
+            execution_id=None,
+            applied=False,
+            status='no_run_in_flight',
+            detail='No run of this job is in flight; nothing to cancel. Schedule retained.',
+        )))
+    already = _write_cancel_marker(home, live.get('id'), reason)
+    return w.redact(audit(bot, 'cancel_bot_job_run', dict(
+        base,
+        cancelled=True,
+        execution_id=live.get('id'),
+        already_requested=already,
+        applied=True,
+        status='cancel_requested',
+        detail='Cancel requested; the run stops at its next cancel check. Schedule retained.',
+    )))
 
 
 def get_bot_job_checkpoint(bot: str, job_id: str) -> dict:
@@ -423,10 +527,18 @@ def set_bot_job_checkpoint(
     state: dict | None = None,
     expected_revision: str = '',
     dry_run: bool = True,
+    clear: bool = False,
 ) -> dict:
-    """Preview or atomically advance durable checkpoint/notepad state for a routine."""
+    """Preview or atomically advance durable checkpoint/notepad state for a routine.
+
+    clear=True removes the checkpoint file (reset); it cannot be combined with new field values.
+    """
     if type(dry_run) is not bool:
         raise b.BridgeError('dry_run must be a boolean')
+    if type(clear) is not bool:
+        raise b.BridgeError('clear must be a boolean')
+    if clear and (cursor != '' or last_seen_id != '' or run_id != '' or state is not None):
+        raise b.BridgeError('clear cannot be combined with cursor, last_seen_id, run_id, or state')
     if not isinstance(expected_revision, str) or (expected_revision and not re.fullmatch(r'[a-f0-9]{64}', expected_revision)):
         raise b.BridgeError('Invalid expected_revision')
     for field_name, field_val in (('cursor', cursor), ('last_seen_id', last_seen_id), ('run_id', run_id)):
@@ -471,6 +583,25 @@ def set_bot_job_checkpoint(
         if len(serialized.encode('utf-8')) > MAX_CHECKPOINT_BYTES:
             raise b.BridgeError('Checkpoint exceeds maximum size (32 KB)')
         return after, serialized
+
+    if clear:
+        def _clear_result(before, rev, applied):
+            return dict(bot=bot, job_id=job_id, cleared=before is not None, before=w.redact(before), after=None,
+                        previous_revision=rev, revision='' if applied or before is None else rev, applied=applied)
+        if dry_run:
+            before, rev = _read_current()
+            if expected_revision and expected_revision != rev:
+                return dict(bot=bot, job_id=job_id, code='revision_conflict', expected_revision=expected_revision, current_revision=rev, applied=False)
+            return _clear_result(before, rev, False)
+        with b._profile_write_lock(home):
+            before, rev = _read_current()
+            if expected_revision and expected_revision != rev:
+                return dict(bot=bot, job_id=job_id, code='revision_conflict', expected_revision=expected_revision, current_revision=rev, applied=False)
+            path = _checkpoint_path(home, job_id, create_dir=False)
+            if path is not None and path.exists():
+                path.unlink()
+            w.record_audit(bot, 'set_bot_job_checkpoint', 'operate', 'cleared', rev, '')
+            return _clear_result(before, rev, before is not None)
 
     if dry_run:
         before, rev = _read_current()

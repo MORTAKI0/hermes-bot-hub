@@ -9,7 +9,10 @@ import stat
 from urllib.parse import urlsplit
 
 import httpx
-import yaml as _pyyaml
+try:
+    import yaml as _pyyaml
+except ImportError:  # PyYAML missing from the bridge venv: use the bounded fallback parser.
+    _pyyaml = None
 
 import wave1 as w
 import wave3
@@ -28,24 +31,44 @@ FORBIDDEN_RESOURCE_NAME_RE = re.compile(r'(\.env|\.pem|\.key|\.p12|\.pfx|secret|
 
 
 def _gateway_get_json(name, home, path, timeout=3.0):
-    """Best-effort read-only native gateway discovery when a usable API key exists."""
+    """Best-effort read-only native gateway discovery. Returns parsed JSON or None."""
+    data, _reason = _gateway_get_json_with_reason(name, home, path, timeout)
+    return data
+
+
+def _gateway_get_json_with_reason(name, home, path, timeout=3.0):
+    """Same authenticated, profile-scoped request path as bridge._api (/p/<profile>/...).
+
+    Returns (data, '') on success, or (None, reason) with a short redacted reason such as
+    'http_401', 'api_key_missing', 'gateway_unreachable', or 'timeout'. Never includes credentials.
+    """
+    from urllib.parse import quote
     try:
         key = b._existing_key(home)
         if not b._usable_key(key):
-            return None
+            return None, 'api_key_missing'
         base = getattr(b, 'API', '')
         if not isinstance(base, str) or not base.startswith(('http://', 'https://')):
-            return None
-        url = base.rstrip('/') + path
-        headers = {'Authorization': f'Bearer {key}', 'X-Hermes-Profile': name}
-        with httpx.Client(timeout=timeout) as client:
+            return None, 'gateway_url_unconfigured'
+        url = base.rstrip('/') + '/p/' + quote(str(name), safe='') + path
+        headers = {'Authorization': f'Bearer {key}'}
+        with httpx.Client(timeout=timeout, trust_env=False, follow_redirects=False) as client:
             resp = client.get(url, headers=headers)
         if resp.status_code != 200:
-            return None
-        data = resp.json()
-        return w.redact(data) if isinstance(data, (dict, list)) else None
-    except Exception:
-        return None
+            return None, f'http_{int(resp.status_code)}'
+        try:
+            data = resp.json()
+        except ValueError:
+            return None, 'invalid_json'
+        if not isinstance(data, (dict, list)):
+            return None, 'unexpected_payload'
+        return w.redact(data), ''
+    except httpx.TimeoutException:
+        return None, 'timeout'
+    except httpx.RequestError:
+        return None, 'gateway_unreachable'
+    except Exception as exc:
+        return None, 'error_' + type(exc).__name__
 
 
 def _disabled_skills_from_config(config):
@@ -64,12 +87,108 @@ def _disabled_skills_from_config(config):
     return disabled
 
 
+def _strip_yaml_comment(line):
+    out = []
+    quote = ''
+    for i, ch in enumerate(line):
+        if quote:
+            if ch == quote:
+                quote = ''
+        elif ch in ('"', "'") and (i == 0 or line[i - 1] in ' \t[,:'):
+            quote = ch
+        elif ch == '#' and (i == 0 or line[i - 1] in ' \t'):
+            break
+        out.append(ch)
+    return ''.join(out).rstrip()
+
+
+def _yaml_scalar(text):
+    text = text.strip()
+    if len(text) >= 2 and text[0] == text[-1] and text[0] in ('"', "'"):
+        return text[1:-1]
+    return text
+
+
+def _yaml_flow_list(text):
+    inner = text.strip()[1:-1].strip()
+    if not inner:
+        return []
+    return [_yaml_scalar(part) for part in inner.split(',') if part.strip()]
+
+
+def _fallback_disabled_skills_config(raw):
+    """Minimal, dependency-free reader for skills.disabled / disabled_skills lists in config.yaml."""
+    lines = [_strip_yaml_comment(line) for line in raw.splitlines()]
+    result = {}
+
+    def block_list(start, indent):
+        items = []
+        i = start
+        while i < len(lines):
+            line = lines[i]
+            if not line.strip():
+                i += 1
+                continue
+            cur = len(line) - len(line.lstrip(' '))
+            stripped = line.strip()
+            if cur < indent or not (stripped == '-' or stripped.startswith('- ')):
+                break
+            if cur == indent or cur > indent:
+                items.append(_yaml_scalar(stripped[1:]))
+            i += 1
+        return items, i
+
+    i = 0
+    while i < len(lines):
+        line = lines[i]
+        stripped = line.strip()
+        indent = len(line) - len(line.lstrip(' '))
+        if indent == 0 and stripped.startswith('disabled_skills:'):
+            rest = stripped[len('disabled_skills:'):].strip()
+            if rest.startswith('['):
+                result['disabled_skills'] = _yaml_flow_list(rest)
+                i += 1
+            else:
+                result['disabled_skills'], i = block_list(i + 1, 0 if not rest else 1)
+                if not result['disabled_skills'] and not rest:
+                    pass
+            continue
+        if indent == 0 and (stripped == 'skills:' or stripped.startswith('skills:')):
+            j = i + 1
+            while j < len(lines):
+                sub = lines[j]
+                if not sub.strip():
+                    j += 1
+                    continue
+                sub_indent = len(sub) - len(sub.lstrip(' '))
+                if sub_indent == 0:
+                    break
+                sub_stripped = sub.strip()
+                if sub_stripped.startswith('disabled:'):
+                    rest = sub_stripped[len('disabled:'):].strip()
+                    skills_cfg = result.setdefault('skills', {})
+                    if rest.startswith('['):
+                        skills_cfg['disabled'] = _yaml_flow_list(rest)
+                        j += 1
+                    else:
+                        skills_cfg['disabled'], j = block_list(j + 1, sub_indent)
+                    continue
+                j += 1
+            i = j
+            continue
+        i += 1
+    return result
+
+
 def _safe_disabled_skills(home):
     try:
         raw = read_text(home, 'config.yaml')
         if not raw:
             return []
-        parsed = _pyyaml.safe_load(raw)
+        if _pyyaml is not None:
+            parsed = _pyyaml.safe_load(raw)
+        else:
+            parsed = _fallback_disabled_skills_config(raw)
         return _disabled_skills_from_config(parsed if isinstance(parsed, dict) else {})
     except Exception:
         return []
@@ -402,12 +521,16 @@ def list_bot_skills(bot: str, query: str = '', limit: int = 0) -> dict:
     result = dict(bot=name, skills=skills, disabled_skills=sorted(disabled_set),
                   total_matched=len(matched), truncated=len(matched) > len(skills),
                   discovery_source='local', observed_at=w.now())
-    gw = _gateway_get_json(name, home, '/v1/skills')
+    gw, reason = _gateway_get_json_with_reason(name, home, '/v1/skills')
     if gw is not None:
         raw_gw = gw.get('skills', gw.get('data', [])) if isinstance(gw, dict) else gw
         if isinstance(raw_gw, list):
             result['gateway_skills'] = raw_gw[:200]
             result['discovery_source'] = 'local+gateway'
+        else:
+            reason = 'unexpected_payload'
+    if result['discovery_source'] == 'local':
+        result['fallback_reason'] = reason or 'unexpected_payload'
     return result
 
 
@@ -730,12 +853,16 @@ def list_bot_toolsets(bot: str) -> dict:
                   mcp_servers=servers,
                   discovery_source='local',
                   revision=w.profile_revision(home), observed_at=w.now())
-    gw = _gateway_get_json(name, home, '/v1/toolsets')
+    gw, reason = _gateway_get_json_with_reason(name, home, '/v1/toolsets')
     if gw is not None:
         raw_gw = gw.get('toolsets', gw.get('data', [])) if isinstance(gw, dict) else gw
         if isinstance(raw_gw, (list, dict)):
             result['available_toolsets'] = raw_gw[:200] if isinstance(raw_gw, list) else raw_gw
             result['discovery_source'] = 'local+gateway'
+        else:
+            reason = 'unexpected_payload'
+    if result['discovery_source'] == 'local':
+        result['fallback_reason'] = reason or 'unexpected_payload'
     return result
 
 
@@ -965,6 +1092,11 @@ def get_bot_model_routing(bot: str) -> dict:
         auxiliary=auxiliary,
         auxiliary_sources=auxiliary_sources,
         revision=w.profile_revision(home),
+        gateway_supported=dict(
+            reasoning_effort='config_persisted' if reasoning_effort else 'unset',
+            service_tier='config_persisted' if service_tier else 'unset',
+            source='profile_config',
+        ),
     )
 
 
