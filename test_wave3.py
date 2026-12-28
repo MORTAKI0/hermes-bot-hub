@@ -233,3 +233,111 @@ for _name in list(vars(Wave1Tests)):
     if _name.startswith('test_') and _name not in Wave3Tests.__dict__:
         setattr(Wave3Tests, _name, None)
 del Wave1Tests
+
+
+
+import asyncio
+from pathlib import Path
+import tempfile
+import unittest
+import bridge
+import wave1
+import wave2
+import wave3
+
+class CronParityP02Tests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.profiles = self.root / 'profiles'
+        self.profiles.mkdir(mode=0o700)
+        self.base = self.root / 'bridge'
+        self.base.mkdir(mode=0o700)
+        self.home = self.profiles / 'radar'
+        self.home.mkdir(mode=0o700)
+        (self.home / 'SOUL.md').write_text('# Radar\n', encoding='utf-8')
+        (self.home / 'cron').mkdir(mode=0o700)
+        (self.home / 'cron' / 'jobs.json').write_text(
+            json.dumps({'jobs': [
+                {'id': 'job-1', 'name': 'Scan', 'schedule': '0 9 * * *', 'prompt': 'Check updates', 'deliver': 'local', 'timezone': 'UTC', 'enabled': True, 'next_run_at': '2026-12-29T09:00:00Z'},
+            ]}),
+            encoding='utf-8',
+        )
+        self.patches = [
+            mock.patch.object(bridge, 'PROFILES', self.profiles),
+            mock.patch.object(bridge, 'BASE', self.base),
+            mock.patch.object(wave3, 'resolve_schedule', return_value={'kind': 'cron', 'expr': '0 9 * * *'}),
+            mock.patch.object(wave1, 'route', return_value={'provider': 'openrouter', 'model': 'openai/gpt-4.1-mini', 'base_url': ''}),
+        ]
+        for p in self.patches:
+            p.start()
+
+    def tearDown(self):
+        for p in reversed(self.patches):
+            p.stop()
+        self.tmp.cleanup()
+
+    def test_create_and_update_job_expose_native_fields_and_validate(self):
+        preview = asyncio.run(wave3.create_bot_job(
+            'radar', 'Digest', '0 9 * * *', 'Summarize',
+            reasoning_effort='high', context_from=['job-1'], continuation={'mode': 'append'}, repeat=3, dry_run=True,
+        ))
+        self.assertFalse(preview['applied'])
+        self.assertEqual(preview['job']['reasoning_effort'], 'high')
+        self.assertEqual(preview['job']['context_from'], ['job-1'])
+        self.assertEqual(preview['job']['continuation'], {'mode': 'append'})
+        self.assertEqual(preview['job']['repeat'], 3)
+
+        with self.assertRaises(bridge.BridgeError):
+            asyncio.run(wave3.create_bot_job('radar', 'Bad', '0 9 * * *', 'Go', reasoning_effort='turbo', dry_run=True))
+        with self.assertRaises(bridge.BridgeError):
+            asyncio.run(wave3.update_bot_job('radar', 'job-1', context_from='job-1', dry_run=True))
+
+        upd = asyncio.run(wave3.update_bot_job(
+            'radar', 'job-1', reasoning_effort='low', context_from=['job-other'], continuation=True, repeat=2, dry_run=True,
+        ))
+        self.assertEqual(upd['after']['reasoning_effort'], 'low')
+        self.assertEqual(upd['after']['context_from'], ['job-other'])
+        self.assertIs(upd['after']['continuation'], True)
+        self.assertEqual(upd['after']['repeat'], 2)
+
+    def test_cancel_bot_job_run_preview_and_apply_retains_schedule(self):
+        prev = asyncio.run(wave3.cancel_bot_job_run('radar', 'job-1', run_id='run-42', dry_run=True))
+        self.assertFalse(prev['applied'])
+        self.assertTrue(prev['retains_schedule'])
+        self.assertEqual(prev['next_run'], '2026-12-29T09:00:00Z')
+
+        with mock.patch.object(wave2, 'api', new=mock.AsyncMock(return_value={'ok': True, 'run_id': 'run-42', 'status': 'cancelled'})) as api_mock:
+            res = asyncio.run(wave3.cancel_bot_job_run('radar', 'job-1', run_id='run-42', reason='operator stop', dry_run=False))
+        self.assertTrue(res['applied'])
+        self.assertTrue(res['retains_schedule'])
+        api_mock.assert_awaited_once()
+
+    def test_job_checkpoint_crud_concurrency_and_secret_rejection(self):
+        empty = wave3.get_bot_job_checkpoint('radar', 'job-1')
+        self.assertFalse(empty['exists'])
+        self.assertEqual(empty['revision'], '')
+
+        prev = wave3.set_bot_job_checkpoint('radar', 'job-1', last_seen_id='item-10', cursor='cur-1', run_id='run-1', state={'count': 2}, dry_run=True)
+        self.assertFalse(prev['applied'])
+        self.assertEqual(prev['after']['last_seen_id'], 'item-10')
+
+        applied = wave3.set_bot_job_checkpoint('radar', 'job-1', last_seen_id='item-10', cursor='cur-1', run_id='run-1', state={'count': 2}, dry_run=False)
+        self.assertTrue(applied['applied'])
+        rev1 = applied['revision']
+        self.assertEqual(len(rev1), 64)
+
+        loaded = wave3.get_bot_job_checkpoint('radar', 'job-1')
+        self.assertTrue(loaded['exists'])
+        self.assertEqual(loaded['checkpoint']['last_seen_id'], 'item-10')
+        self.assertEqual(loaded['revision'], rev1)
+
+        conflict = wave3.set_bot_job_checkpoint('radar', 'job-1', last_seen_id='item-11', expected_revision='0' * 64, dry_run=False)
+        self.assertEqual(conflict['code'], 'revision_conflict')
+        self.assertFalse(conflict['applied'])
+
+        with self.assertRaises(bridge.BridgeError):
+            wave3.set_bot_job_checkpoint('radar', 'job-1', state={'api_key': 'nope'}, dry_run=False)
+        with self.assertRaises(bridge.BridgeError):
+            wave3.set_bot_job_checkpoint('radar', 'job-1', cursor='sk-1234567890abcdef', dry_run=False)
+
