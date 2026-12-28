@@ -113,7 +113,10 @@ class BridgeTest(unittest.TestCase):
         self.assertTrue(all(row["approved"] for row in b.list_bots()["bots"]))
 
     def test_list_bots_never_provisions_and_never_prints_a_key(self):
-        home = self.profile("alpha")
+        home = self.profiles / "alpha"
+        home.mkdir(parents=True, exist_ok=True)
+        (home / "config.yaml").write_text("model:\n  default: m0\n")
+        (home / "profile.yaml").write_text("{}\n")
         before = sorted(p.name for p in home.iterdir())
         roster = b.list_bots()
         self.assertFalse((home / ".env").exists())
@@ -250,15 +253,15 @@ class BridgeTest(unittest.TestCase):
         home = self.profile("alpha")
         with mock.patch.object(b, "_api", side_effect=AssertionError("network called")):
             with self.assertRaises(b.BridgeError):
-                self._run(b.read_conversation("alpha", "valid-session"))
+                asyncio.run(b.read_conversation("alpha", "valid-session"))
         self.assertFalse((home / ".env").exists())
 
     def test_read_rejects_invalid_bot_and_session(self):
         self.profile("alpha")
         with self.assertRaises(b.BridgeError):
-            self._run(b.read_conversation("alpha", "../bad"))
+            asyncio.run(b.read_conversation("alpha", "../bad"))
         with self.assertRaises(b.BridgeError):
-            self._run(b.read_conversation("missing", "valid-session"))
+            asyncio.run(b.read_conversation("missing", "valid-session"))
 
     # -- ask_bot -----------------------------------------------------------------
 
@@ -573,3 +576,112 @@ class BotProfileFinalAcceptanceTests(unittest.TestCase):
             result = b.create_bot("uncertain2", "Title")
         self.assertIsNone(result["created"])
         self.assertEqual(result["code"], "creation_uncertain")
+
+    def test_read_conversation_gateway_compacted_and_lineage_dedup(self):
+        home = self.profiles / "alpha"
+        home.mkdir(parents=True, exist_ok=True)
+        (home / "config.yaml").write_text("{}\n")
+        (home / ".env").write_text("API_SERVER_KEY=existing-key-0123456789\n")
+        dup_msgs = [
+            {"id": 1, "session_id": "s-parent", "role": "user", "content": "Hello", "timestamp": "2026-12-28T10:00:00Z"},
+            {"id": 2, "session_id": "s-child", "role": "user", "content": "Hello", "timestamp": "2026-12-28T10:00:00Z"},
+            {"id": 3, "session_id": "s-child", "role": "assistant", "content": "Hi there", "timestamp": "2026-12-28T10:00:05Z"},
+        ]
+        with mock.patch.object(b, "_api", new_callable=mock.AsyncMock, return_value={"messages": dup_msgs, "lineage": ["s-parent", "s-child"]}) as api:
+            res = asyncio.run(b.read_conversation("alpha", "s-child", include_compacted=True))
+        self.assertEqual(res["source"], "gateway")
+        self.assertTrue(res["include_compacted"])
+        self.assertTrue(res["deduplicated"])
+        self.assertEqual(res["count"], 2)
+        self.assertIn("include_compacted=true", api.call_args.args[2])
+
+        # Without API key, include_compacted returns unsupported without network
+        (home / ".env").unlink()
+        with mock.patch.object(b, "_api", side_effect=AssertionError("network called")):
+            unsup = asyncio.run(b.read_conversation("alpha", "s-child", include_compacted=True))
+        self.assertEqual(unsup["code"], "unsupported")
+
+        # SQLite multi-session lineage deduplicates repeated compression copies
+        import sqlite3
+        with sqlite3.connect(home / "state.db") as db:
+            db.execute("CREATE TABLE sessions (id TEXT PRIMARY KEY, parent_session_id TEXT, end_reason TEXT, source TEXT, model_config TEXT, started_at TEXT, title TEXT, hidden INTEGER, archived INTEGER)")
+            db.execute("CREATE TABLE messages (id INTEGER PRIMARY KEY, session_id TEXT, role TEXT, content TEXT, tool_name TEXT, timestamp TEXT, finish_reason TEXT, display_kind TEXT, active INTEGER)")
+            db.execute("INSERT INTO sessions VALUES ('s-parent', NULL, 'compression', 'api_server', '{}', '2026-12-28T10:00:00Z', 'T', 0, 0)")
+            db.execute("INSERT INTO sessions VALUES ('s-child', 's-parent', NULL, 'api_server', '{}', '2026-12-28T10:00:01Z', 'T', 0, 0)")
+            db.execute("INSERT INTO messages VALUES (1, 's-parent', 'user', 'Repeated turn', NULL, '2026-12-28T10:00:00Z', NULL, NULL, 1)")
+            db.execute("INSERT INTO messages VALUES (2, 's-child', 'user', 'Repeated turn', NULL, '2026-12-28T10:00:00Z', NULL, NULL, 1)")
+            db.execute("INSERT INTO messages VALUES (3, 's-child', 'assistant', 'Fresh reply', NULL, '2026-12-28T10:00:05Z', 'stop', NULL, 1)")
+        sql_res = asyncio.run(b.read_conversation("alpha", "s-child"))
+        self.assertEqual(sql_res["source"], "sqlite")
+        self.assertTrue(sql_res["deduplicated"])
+        self.assertEqual(sql_res["count"], 2)
+
+    def test_avatar_ui_meta_and_model_options_validation_and_persistence(self):
+        # Reject invalid avatar fields/values
+        for bad in (
+            "not-a-dict",
+            {"unknown_field": "x"},
+            {"style": "malicious"},
+            {"color": "not a color!"},
+            {"label": "<script>alert(1)</script>"},
+            {"seed": "https://evil.example/a.png"},
+            {"icon": "../etc/passwd"},
+        ):
+            with self.assertRaises(b.BridgeError):
+                b._validate_avatar(bad)
+        for bad_re in ("ultra", 123):
+            with self.assertRaises(b.BridgeError):
+                b._validate_reasoning_effort(bad_re)
+        for bad_st in ("turbo", 99):
+            with self.assertRaises(b.BridgeError):
+                b._validate_service_tier(bad_st)
+
+        # Dry-run create_bot with provider+model policy check, avatar, reasoning_effort, service_tier
+        (b.BASE).mkdir(parents=True, exist_ok=True)
+        (b.BASE / "policy.json").write_text(json.dumps({
+            "allowed_bots": ["alpha", "people-radar"],
+            "allowed_tiers": ["read", "operate", "admin"],
+            "allowed_models": ["openrouter/*"],
+            "bot_creation": {"enabled": True, "allowed_patterns": ["people-*"], "auto_register": True},
+        }))
+        preview = b.create_bot(
+            "people-radar",
+            "People Radar",
+            description="Public people updates",
+            soul="Use public sources only.",
+            provider="openrouter",
+            model="qwen/qwen3-32b",
+            reasoning_effort="medium",
+            service_tier="fast",
+            avatar={"style": "geometric", "color": "#2563EB", "accent": "#10B981", "seed": "people-radar"},
+            dry_run=True,
+        )
+        self.assertTrue(preview["dry_run"])
+        self.assertEqual(preview["provider"], "openrouter")
+        self.assertEqual(preview["reasoning_effort"], "medium")
+        self.assertEqual(preview["service_tier"], "fast")
+        self.assertEqual(preview["avatar"]["style"], "geometric")
+        with self.assertRaises(b.BridgeError):
+            b.create_bot("people-radar", "People Radar", provider="openai", model="gpt-5", dry_run=True)
+
+        # Verify _apply_ui_meta_avatar + _apply_model_options persistence and get_bot_profile readback
+        home = self.profiles / "alpha"
+        home.mkdir(parents=True, exist_ok=True)
+        (home / "config.yaml").write_text("model:\n  default: m0\n")
+        (home / "profile.yaml").write_text("{}\n")
+        import yaml as _yaml
+        with mock.patch.object(b.wave1, "parse_config", side_effect=lambda txt: _yaml.safe_load(txt) or {}),              mock.patch.object(b, "_yaml_dump", side_effect=lambda data: _yaml.safe_dump(data, sort_keys=False)),              mock.patch.object(b, "_yaml_load", side_effect=lambda p: (_yaml.safe_load(p.read_text()) or {}) if p.exists() else {}):
+            av = b._validate_avatar({"style": "blob", "color": "#7C3AED", "label": "PR"})
+            b._apply_ui_meta_avatar(home, "alpha", av)
+            b._apply_model_options(home, "high", "priority")
+            prof = b.get_bot_profile("alpha")
+            self.assertEqual(prof["avatar"], av)
+            self.assertEqual(prof["reasoning_effort"], "high")
+            self.assertEqual(prof["service_tier"], "priority")
+            # Clearing avatar & options
+            b._apply_ui_meta_avatar(home, "alpha", {})
+            b._apply_model_options(home, "", "")
+            prof2 = b.get_bot_profile("alpha")
+            self.assertIsNone(prof2["avatar"])
+            self.assertIsNone(prof2["reasoning_effort"])
+            self.assertIsNone(prof2["service_tier"])

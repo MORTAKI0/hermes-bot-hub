@@ -13,6 +13,11 @@ import run_budgets
 
 b = None
 TERMINAL = {'completed', 'failed', 'cancelled'}
+ACTIVE_RUN_STATES = {'queued', 'admitted', 'pending', 'running'}
+BUSY_POLICIES = frozenset({'', 'queue', 'steer', 'interrupt'})
+DELIVERY_STATES = frozenset({'started', 'queued', 'steered', 'interrupted'})
+TARGETS = frozenset({'', 'main', 'new', 'existing'})
+RESOLUTIONS = frozenset({'', 'completed', 'failed', 'cancelled', 'reconcile'})
 POLL_INTERVAL_SECONDS = 0.5
 
 
@@ -77,11 +82,29 @@ async def api(bot, method, path, **kwargs):
     return await b._api(bot, method, path, existing_only=True, **kwargs)
 
 
+def extract_delivery_meta(data):
+    if not isinstance(data, dict):
+        return {}
+    meta = {}
+    delivery = data.get('delivery') or data.get('delivery_status')
+    if isinstance(delivery, str) and delivery.strip().lower() in DELIVERY_STATES:
+        meta['delivery'] = delivery.strip().lower()
+    message_id = data.get('message_id') or (data.get('message') or {}).get('id')
+    if isinstance(message_id, str) and message_id.strip():
+        meta['message_id'] = message_id.strip()[:256]
+    return meta
+
+
 def project(data):
     runtime = data.get('runtime') or {}
-    status = data.get('status', 'unknown')
-    if status not in TERMINAL | {'pending', 'running', 'unknown'}:
-        status = 'running' if status in ('started', 'accepted', 'queued', 'stopping', 'waiting_approval') else 'unknown'
+    raw_status = data.get('status', 'unknown')
+    status = raw_status.strip().lower() if isinstance(raw_status, str) else 'unknown'
+    if status == 'accepted':
+        status = 'admitted'
+    elif status in ('started', 'stopping', 'waiting_approval'):
+        status = 'running'
+    elif status not in TERMINAL | ACTIVE_RUN_STATES | {'unknown'}:
+        status = 'unknown'
     out = dict(
         status=status,
         actual_provider=runtime.get('provider') or data.get('provider') or None,
@@ -526,7 +549,7 @@ async def wait_for_run(result, wait_seconds):
                     waited_seconds=round(loop.time() - start, 3),
                 )
         fields = project(data)
-        if fields['status'] in TERMINAL | {'pending', 'running'}:
+        if fields['status'] in TERMINAL | ACTIVE_RUN_STATES:
             for field in ('actual_provider', 'actual_model', 'model_lock'):
                 if not fields[field]:
                     fields.pop(field)
@@ -548,23 +571,64 @@ async def wait_for_run(result, wait_seconds):
 
 def can_wait(result, seconds):
     return (seconds and result['mode'] == 'runs' and result['run_id']
-            and result['status'] in ('pending', 'running'))
+            and result['status'] in ACTIVE_RUN_STATES)
 
 
 async def ask_bot(bot: str, message: str, request_id: str = '', session_id: str = '',
                   provider: str = '', model: str = '', strict_model_lock: bool = False,
-                  wait_seconds: int = 0) -> dict:
-    """Start a fresh task, optionally waiting up to 45 seconds for its run result."""
+                  wait_seconds: int = 0, target: str = '', title: str = '',
+                  if_busy: str = '') -> dict:
+    """Start a task or route to main/new/existing conversation, optionally waiting up to 45s."""
     if type(wait_seconds) is not int or not 0 <= wait_seconds <= 45:
         raise b.BridgeError('wait_seconds must be an integer between 0 and 45')
+    if not isinstance(target, str) or target.strip().lower() not in TARGETS:
+        raise b.BridgeError("target must be 'main', 'new', or 'existing'")
+    target = target.strip().lower()
+    if not isinstance(if_busy, str) or if_busy.strip().lower() not in BUSY_POLICIES:
+        raise b.BridgeError("if_busy must be 'queue', 'steer', or 'interrupt'")
+    if_busy = if_busy.strip().lower()
+    if not isinstance(title, str) or len(title) > 200 or any(ord(c) < 32 or ord(c) == 127 for c in title):
+        raise b.BridgeError('title must be a single-line string of at most 200 characters')
+    title = title.strip()
     bot, home = b._profile_home(bot)
     if not isinstance(message, str) or not message.strip() or len(message) > 12000:
         raise b.BridgeError('Message must contain 1-12000 characters')
     if not isinstance(session_id, str):
         raise b.BridgeError('Invalid session_id')
     session_id = session_id.strip()
+    if target == 'main':
+        result = await b.wave4.send_to_conversation(
+            bot, session_id, message, request_id, provider, model, strict_model_lock,
+            target='main', if_busy=if_busy,
+        )
+        if can_wait(result, wait_seconds):
+            result = await wait_for_run(result, wait_seconds)
+        return result
+    if target == 'new' or (target == '' and not session_id and title):
+        if session_id:
+            raise b.BridgeError('session_id cannot be set when target is new')
+        result = await b.wave4.send_to_conversation(
+            bot, '', message, request_id, provider, model, strict_model_lock,
+            target='new', title=title, if_busy=if_busy,
+        )
+        if can_wait(result, wait_seconds):
+            result = await wait_for_run(result, wait_seconds)
+        return result
+    if target == 'existing':
+        if not session_id:
+            raise b.BridgeError('session_id is required when target is existing')
+        result = await b.wave4.send_to_conversation(
+            bot, session_id, message, request_id, provider, model, strict_model_lock,
+            target='existing', if_busy=if_busy,
+        )
+        if can_wait(result, wait_seconds):
+            result = await wait_for_run(result, wait_seconds)
+        return result
     if session_id:
-        return await b.wave4.send_to_conversation(bot, session_id, message, request_id, provider, model, strict_model_lock)
+        return await b.wave4.send_to_conversation(
+            bot, session_id, message, request_id, provider, model, strict_model_lock,
+            target='existing', if_busy=if_busy,
+        )
     if request_id and (not isinstance(request_id, str) or len(request_id) > 255 or any(ord(c) < 33 or ord(c) > 126 for c in request_id)):
         raise b.BridgeError('request_id must be 1-255 visible ASCII characters')
     request_id = request_id or 'hermes-bridge-' + uuid.uuid4().hex
@@ -572,7 +636,10 @@ async def ask_bot(bot: str, message: str, request_id: str = '', session_id: str 
         return dict(status='blocked', code='model_not_allowed')
     if strict_model_lock and not (provider and model):
         return dict(status='blocked', code='model_lock_requires_provider_and_model')
-    digest = hashlib.sha256(json.dumps([message, provider, model, strict_model_lock]).encode()).hexdigest()
+    digest_items = [message, provider, model, strict_model_lock]
+    if if_busy:
+        digest_items.append(if_busy)
+    digest = hashlib.sha256(json.dumps(digest_items).encode()).hexdigest()
     with database('operations') as db:
         db.execute('BEGIN IMMEDIATE')
         row = db.execute('SELECT * FROM operations WHERE bot=? AND request_id=?', (bot, request_id)).fetchone()
@@ -588,7 +655,7 @@ async def ask_bot(bot: str, message: str, request_id: str = '', session_id: str 
                 if max_runs is not None:
                     active = db.execute(
                         "SELECT COUNT(*) FROM operations WHERE bot=? "
-                        "AND status IN ('pending','running','unknown')",
+                        "AND status IN ('queued','admitted','pending','running','unknown')",
                         (bot,),
                     ).fetchone()[0]
                     if active >= max_runs:
@@ -640,8 +707,9 @@ async def ask_bot(bot: str, message: str, request_id: str = '', session_id: str 
                 data = dict(data, status='completed')
         else:
             payload = dict(input=message)
-            payload.update({k: v for k, v in dict(provider=provider, model=model).items() if v})
+            payload.update({k: v for k, v in dict(provider=provider, model=model, if_busy=if_busy).items() if v})
             data = await api(bot, 'POST', '/v1/runs', payload=payload, request_id=request_id)
+        delivery_meta = extract_delivery_meta(data)
         fields = project(data)
         if strict_model_lock:
             fields.pop('session_id', None)
@@ -649,6 +717,8 @@ async def ask_bot(bot: str, message: str, request_id: str = '', session_id: str 
             if data.get(field) and not (strict_model_lock and field == 'session_id'):
                 fields[field] = data[field]
         result = save(bot, request_id, **fields)
+        if delivery_meta:
+            result.update(delivery_meta)
         decision = await _apply_budget_boundary(
             bot, request_id, data,
             run_id=result.get('run_id') or data.get('run_id') or '',
@@ -781,6 +851,149 @@ async def approve_bot_run(bot: str, run_id: str, approval_id: str, decision: str
         raise b.BridgeError('Invalid decision or approval_id')
     data = await api(bot, 'POST', path, payload=dict(request_id=approval_id, choice=decision))
     w.record_audit(bot, 'approve_bot_run', 'operate', outcome='error' if data.get('error') else 'success', error=short(data.get('error')))
+    return w.redact(data)
+
+
+async def resolve_unknown_bot_run(
+    bot: str,
+    run_id: str = '',
+    request_id: str = '',
+    resolution: str = '',
+    reason: str = '',
+) -> dict:
+    """Reconcile or resolve an unknown run outcome fail-closed without resending."""
+    name, home = b._profile_home(bot)
+    if not isinstance(run_id, str) or not isinstance(request_id, str):
+        raise b.BridgeError('run_id and request_id must be strings')
+    rid = run_id.strip()
+    req_id = request_id.strip()
+    if not rid and not req_id:
+        raise b.BridgeError('run_id or request_id is required')
+    if rid:
+        run_id_checked(rid)
+    if req_id and (len(req_id) > 255 or any(ord(c) < 33 or ord(c) > 126 for c in req_id)):
+        raise b.BridgeError('request_id must be 1-255 visible ASCII characters')
+    if not isinstance(resolution, str) or resolution.strip().lower() not in RESOLUTIONS:
+        raise b.BridgeError("resolution must be 'completed', 'failed', 'cancelled', or 'reconcile'")
+    res_choice = resolution.strip().lower()
+    if not isinstance(reason, str) or len(reason) > 500:
+        raise b.BridgeError('reason must be a string of at most 500 characters')
+    try:
+        reason.encode('utf-8')
+    except UnicodeEncodeError:
+        raise b.BridgeError('Invalid reason') from None
+
+    op_row = None
+    with database('operations') as db:
+        if req_id:
+            op_row = db.execute(
+                'SELECT * FROM operations WHERE bot=? AND request_id=?', (name, req_id),
+            ).fetchone()
+            if op_row and not rid and op_row['run_id']:
+                rid = op_row['run_id']
+        elif rid:
+            op_row = db.execute(
+                'SELECT * FROM operations WHERE bot=? AND run_id=? ORDER BY updated_at DESC LIMIT 1',
+                (name, rid),
+            ).fetchone()
+            if op_row:
+                req_id = op_row['request_id']
+
+    if not rid:
+        out = dict(
+            bot=name, request_id=req_id, run_id='', status='unknown',
+            resolved=False, reconcile_required=True, code='run_id_unavailable',
+            error='No gateway run_id recorded; refusing to resend message',
+        )
+        w.record_audit(name, 'resolve_unknown_bot_run', 'operate', outcome='unknown', error='run_id_unavailable')
+        return w.redact(out)
+
+    if not b._usable_key(b._existing_key(home)):
+        out = dict(bot=name, run_id=rid, request_id=req_id, status='blocked', code='api_key_missing',
+                   resolved=False, reconcile_required=True)
+        w.record_audit(name, 'resolve_unknown_bot_run', 'operate', outcome='blocked', error='api_key_missing')
+        return w.redact(out)
+
+    payload = {}
+    if res_choice:
+        payload['resolution'] = res_choice
+    if reason.strip():
+        payload['reason'] = reason.strip()
+    if req_id:
+        payload['request_id'] = req_id
+    path = '/v1/runs/' + run_id_checked(rid) + '/resolve-unknown'
+    try:
+        data = await api(name, 'POST', path, payload=payload)
+    except Exception as exc:
+        out = dict(
+            bot=name, run_id=rid, request_id=req_id, status='unknown',
+            resolved=False, reconcile_required=True, error=short(exc),
+        )
+        w.record_audit(name, 'resolve_unknown_bot_run', 'operate', outcome='unknown', error=short(exc))
+        return w.redact(out)
+
+    if not isinstance(data, dict) or data.get('error'):
+        err_text = short(data.get('error') if isinstance(data, dict) else 'Invalid gateway response')
+        out = dict(
+            bot=name, run_id=rid, request_id=req_id, status='unknown',
+            resolved=False, reconcile_required=True, error=err_text,
+        )
+        if isinstance(data, dict) and data.get('http_status'):
+            out['http_status'] = data['http_status']
+        w.record_audit(name, 'resolve_unknown_bot_run', 'operate', outcome='unknown', error=err_text)
+        return w.redact(out)
+
+    fields = project(data)
+    if fields['status'] == 'unknown':
+        out = dict(
+            bot=name, run_id=rid, request_id=req_id, status='unknown',
+            resolved=False, reconcile_required=True,
+            error=fields.get('error') or 'Run outcome remains unknown',
+        )
+        w.record_audit(name, 'resolve_unknown_bot_run', 'operate', outcome='unknown', error=out['error'])
+        return w.redact(out)
+
+    if op_row is not None:
+        saved = save(name, op_row['request_id'], **fields)
+        out = dict(saved, resolved=fields['status'] in TERMINAL)
+        out.update(extract_delivery_meta(data))
+    else:
+        sync(name, rid, data)
+        out = dict(
+            bot=name, run_id=rid, request_id=req_id,
+            status=fields['status'], resolved=fields['status'] in TERMINAL,
+            reconcile_required=False,
+            result=json.loads(fields['result']) if fields.get('result') else None,
+            error=fields.get('error', ''),
+        )
+        out.update(extract_delivery_meta(data))
+    out['audit'] = dict(action='resolve_unknown_bot_run', outcome=out['status'], request_id=req_id)
+    w.record_audit(name, 'resolve_unknown_bot_run', 'operate', outcome=out['status'], error=out.get('error', ''))
+    return w.redact(out)
+
+
+async def clarify_bot_run(bot: str, run_id: str, clarification_id: str, response: str) -> dict:
+    """Answer a pending clarification request on a live run."""
+    name, _ = b._profile_home(bot)
+    rid = run_id.strip() if isinstance(run_id, str) else ''
+    path = '/v1/runs/' + run_id_checked(run_id) + '/clarify'
+    if not isinstance(clarification_id, str) or not clarification_id.strip() or len(clarification_id.strip()) > 256:
+        raise b.BridgeError('Invalid clarification_id')
+    if not isinstance(response, str) or not response.strip() or len(response) > 4000:
+        raise b.BridgeError('Invalid clarification response')
+    try:
+        response.encode('utf-8')
+    except UnicodeEncodeError:
+        raise b.BridgeError('Invalid clarification response') from None
+    cid = clarification_id.strip()
+    data = await api(name, 'POST', path, payload=dict(
+        request_id=cid, clarification_id=cid, response=response.strip(),
+    ))
+    if isinstance(data, dict):
+        sync(name, rid, data)
+    outcome = 'error' if (not isinstance(data, dict) or data.get('error') or data.get('accepted') is False) else 'success'
+    w.record_audit(name, 'clarify_bot_run', 'operate', outcome=outcome,
+                   error=short(data.get('error') if isinstance(data, dict) else 'Invalid gateway response'))
     return w.redact(data)
 
 

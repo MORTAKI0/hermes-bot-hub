@@ -46,6 +46,153 @@ def audit(bot, action, result, tier='operate'):
     return w.redact(result)
 
 
+def _validate_title(title):
+    if not isinstance(title, str) or len(title) > 200 or any(ord(c) < 32 or ord(c) == 127 for c in title):
+        raise b.BridgeError('title must be a single-line string of at most 200 characters')
+    return title.strip()
+
+
+def _ui_meta_main_session_id(bot, home):
+    try:
+        meta = b._yaml_load(home / 'profile.yaml')
+    except Exception:
+        return ''
+    if not isinstance(meta, dict):
+        return ''
+    ui_meta = meta.get('ui_meta')
+    if not isinstance(ui_meta, dict):
+        return ''
+    bots = ui_meta.get('hermes-bots')
+    if not isinstance(bots, dict):
+        return ''
+    candidates = [bots]
+    per_bot = bots.get(bot)
+    if isinstance(per_bot, dict):
+        candidates.insert(0, per_bot)
+    for mapping in candidates:
+        for key in ('bot_chat_session_id', 'main_session_id', 'canonical_session_id'):
+            val = mapping.get(key)
+            if isinstance(val, str) and b.SESSION_ID.fullmatch(val.strip()):
+                return val.strip()
+    return ''
+
+
+def _session_visible(item):
+    if not isinstance(item, dict):
+        return False
+    if item.get('hidden') in (1, True) or item.get('archived') in (1, True):
+        return False
+    sid = item.get('session_id') or item.get('id')
+    return isinstance(sid, str) and bool(b.SESSION_ID.fullmatch(sid.strip()))
+
+
+def _session_id_of(item):
+    sid = item.get('session_id') or item.get('id')
+    return sid.strip() if isinstance(sid, str) else ''
+
+
+async def _resolve_main_session(bot, home):
+    """Resolve canonical Bot Chat via gateway authority and/or profile ui_meta; never title alone."""
+    policy = w.policy() if hasattr(w, 'policy') else {}
+    if isinstance(policy, dict) and policy.get('allow_bot_chat') is False:
+        return None, dict(bot=bot, status='blocked', code='bot_chat_policy_denied',
+                          error='Policy denies sending to main Bot Chat')
+    if not b._usable_key(b._existing_key(home)):
+        return None, dict(bot=bot, status='blocked', code='api_key_missing')
+    try:
+        data = await v.api(bot, 'GET', '/api/sessions')
+    except Exception as exc:
+        return None, dict(bot=bot, status='blocked', code='gateway_sessions_unavailable', error=v.short(exc))
+    if not isinstance(data, dict) or data.get('error'):
+        return None, dict(bot=bot, status='blocked', code='gateway_sessions_unavailable',
+                          error=v.short(data.get('error') if isinstance(data, dict) else 'Gateway did not return sessions'))
+    raw_sessions = data.get('sessions') if isinstance(data.get('sessions'), list) else (
+        data.get('data') if isinstance(data.get('data'), list) else None
+    )
+    if raw_sessions is None:
+        return None, dict(bot=bot, status='blocked', code='gateway_sessions_unavailable',
+                          error='Gateway did not advertise a sessions list')
+    visible = [item for item in raw_sessions if _session_visible(item)]
+    canonical = [
+        item for item in visible
+        if (item.get('is_bot_chat') is True or item.get('canonical_bot_chat') is True
+            or item.get('is_main') is True or item.get('kind') == 'bot_chat'
+            or item.get('role') == 'main')
+    ]
+    if not canonical:
+        bound_id = _ui_meta_main_session_id(bot, home)
+        if bound_id:
+            canonical = [item for item in visible if _session_id_of(item) == bound_id]
+    unique_ids = []
+    unique_items = []
+    for item in canonical:
+        sid = _session_id_of(item)
+        if sid and sid not in unique_ids:
+            unique_ids.append(sid)
+            unique_items.append(item)
+    if len(unique_items) > 1:
+        return None, dict(
+            bot=bot, status='blocked', code='ambiguous_main_session',
+            session_ids=unique_ids[:10],
+            error='Multiple canonical main sessions reported by gateway authority',
+        )
+    if not unique_items:
+        return None, dict(
+            bot=bot, status='blocked', code='main_session_not_found',
+            error='No canonical Bot Chat session advertised by gateway authority or profile ui_meta; title-only matching is refused',
+        )
+    return unique_items[0], None
+
+
+async def create_conversation(bot: str, title: str = '', provider: str = '', model: str = '') -> dict:
+    """Create a named independent side conversation through gateway authority."""
+    bot, home = b._profile_home(bot)
+    clean_title = _validate_title(title) or 'Bridge conversation'
+    failure = model_gate(bot, provider, model, False)
+    if failure:
+        return audit(bot, 'create_conversation', failure)
+    if not b._usable_key(b._existing_key(home)):
+        return audit(bot, 'create_conversation', dict(bot=bot, status='blocked', code='api_key_missing'))
+    payload = dict(title=clean_title, source='api_server')
+    if provider:
+        payload['provider'] = provider
+    if model:
+        payload['model'] = model
+    try:
+        data = await v.api(bot, 'POST', '/api/sessions', payload=payload)
+    except Exception as exc:
+        return audit(bot, 'create_conversation', dict(bot=bot, status='unknown', code='session_creation_unconfirmed', error=v.short(exc)))
+    if not isinstance(data, dict) or data.get('error'):
+        http_status = data.get('http_status') if isinstance(data, dict) else None
+        unsupported = http_status in (404, 405, 501)
+        out = dict(
+            bot=bot,
+            status='blocked' if unsupported else 'unknown',
+            code='gateway_sessions_unavailable' if unsupported else 'session_creation_unconfirmed',
+            error=v.short(data.get('error') if isinstance(data, dict) else 'Invalid gateway response'),
+        )
+        if http_status:
+            out['http_status'] = http_status
+        return audit(bot, 'create_conversation', out)
+    sid = data.get('session_id') or data.get('id') or (data.get('session') or {}).get('id')
+    if not isinstance(sid, str) or not b.SESSION_ID.fullmatch(sid.strip()):
+        return audit(bot, 'create_conversation', dict(
+            bot=bot, status='unknown', code='session_creation_unconfirmed',
+            error='Gateway did not return a valid session_id',
+        ))
+    sid = sid.strip()
+    out = dict(
+        bot=bot,
+        session_id=sid,
+        title=data.get('title') if isinstance(data.get('title'), str) and data.get('title').strip() else clean_title,
+        source='api_server',
+        status='created',
+        session=w.redact(data),
+        audit=dict(action='create_conversation', outcome='created', session_id=sid),
+    )
+    return audit(bot, 'create_conversation', out)
+
+
 def send_receipt(row):
     result = v.receipt(row)
     result['audit']['action'] = 'send_to_conversation'
@@ -54,14 +201,43 @@ def send_receipt(row):
     return result
 
 
-async def send_to_conversation(bot: str, session_id: str, message: str, request_id: str = '',
-                               provider: str = '', model: str = '', strict_model_lock: bool = False) -> dict:
-    """Reply only to a proven API-owned session; uncertain retries never resend."""
-    row, failure = ownership(bot, session_id)
-    if failure:
-        return audit(bot, 'send_to_conversation', failure)
-    bot, home = b._profile_home(bot)
-    sid = row['id']
+async def send_to_conversation(
+    bot: str,
+    session_id: str = '',
+    message: str = '',
+    request_id: str = '',
+    provider: str = '',
+    model: str = '',
+    strict_model_lock: bool = False,
+    target: str = 'existing',
+    title: str = '',
+    if_busy: str = '',
+) -> dict:
+    """Route a message to main Bot Chat, a new named side conversation, or an owned existing session."""
+    if not isinstance(target, str) or target.strip().lower() not in ('main', 'new', 'existing'):
+        raise b.BridgeError("target must be 'main', 'new', or 'existing'")
+    target = target.strip().lower()
+    if not isinstance(if_busy, str) or if_busy.strip().lower() not in v.BUSY_POLICIES:
+        raise b.BridgeError("if_busy must be 'queue', 'steer', or 'interrupt'")
+    if_busy = if_busy.strip().lower()
+    clean_title = _validate_title(title)
+
+    if target == 'existing':
+        row, failure = ownership(bot, session_id)
+        if failure:
+            return audit(bot, 'send_to_conversation', failure)
+        bot, home = b._profile_home(bot)
+        sid = row['id']
+    else:
+        bot, home = b._profile_home(bot)
+        if not isinstance(session_id, str):
+            raise b.BridgeError('Invalid session_id')
+        sid = session_id.strip()
+        if target == 'new' and sid:
+            raise b.BridgeError('session_id cannot be set when target is new')
+        if target == 'main' and sid and not b.SESSION_ID.fullmatch(sid):
+            raise b.BridgeError('Invalid session_id')
+
     if not isinstance(message, str) or not message.strip() or len(message) > 12000:
         raise b.BridgeError('Message must contain 1-12000 characters')
     if request_id and (not isinstance(request_id, str) or len(request_id) > 255 or any(ord(c) < 33 or ord(c) > 126 for c in request_id)):
@@ -69,18 +245,46 @@ async def send_to_conversation(bot: str, session_id: str, message: str, request_
     failure = model_gate(bot, provider, model, strict_model_lock)
     if failure:
         return audit(bot, 'send_to_conversation', failure)
+
+    resolved_title = clean_title
+    if target == 'main':
+        main_session, main_failure = await _resolve_main_session(bot, home)
+        if main_failure:
+            return audit(bot, 'send_to_conversation', main_failure)
+        resolved_sid = _session_id_of(main_session)
+        if sid and sid != resolved_sid:
+            return audit(bot, 'send_to_conversation', dict(
+                bot=bot, session_id=sid, resolved_session_id=resolved_sid,
+                status='blocked', code='session_mismatch',
+                error='Provided session_id does not match canonical Bot Chat session',
+            ))
+        sid = resolved_sid
+        resolved_title = main_session.get('title') if isinstance(main_session.get('title'), str) else 'Bot Chat'
+
     request_id = request_id or 'hermes-bridge-' + uuid.uuid4().hex
-    digest = hashlib.sha256(json.dumps(['send_to_conversation', sid, message, provider, model, strict_model_lock]).encode()).hexdigest()
+    if target == 'existing':
+        digest_items = ['send_to_conversation', sid, message, provider, model, strict_model_lock]
+        if if_busy:
+            digest_items.append(if_busy)
+    elif target == 'main':
+        digest_items = ['send_to_conversation', 'main', sid, message, provider, model, strict_model_lock, if_busy]
+    else:
+        digest_items = ['send_to_conversation', 'new', clean_title, message, provider, model, strict_model_lock, if_busy]
+    digest = hashlib.sha256(json.dumps(digest_items).encode()).hexdigest()
+
+    use_runs_api = (target in ('main', 'new') or bool(if_busy)) and not strict_model_lock
+    op_mode = 'runs' if use_runs_api else ('owned_session' if target == 'existing' else 'session_lock')
+
     with v.database('operations') as db:
         db.execute('BEGIN IMMEDIATE')
         old = db.execute('SELECT * FROM operations WHERE bot=? AND request_id=?', (bot, request_id)).fetchone()
         if old:
             if old['payload_hash'] != digest:
                 return audit(bot, 'send_to_conversation', dict(status='conflict', code='idempotency_key_conflict', http_status=409))
-            # No request-correlated chat receipt endpoint exists. Old assistant turns are not proof.
             result = send_receipt(old)
             if result['status'] == 'pending':
                 result.update(status='unknown', reconcile_required=True)
+            result['target'] = target
             return dict(result, replayed=True)
         if not b._usable_key(b._existing_key(home)):
             return audit(bot, 'send_to_conversation', dict(status='blocked', code='api_key_missing'))
@@ -90,7 +294,7 @@ async def send_to_conversation(bot: str, session_id: str, message: str, request_
             if max_runs is not None:
                 active = db.execute(
                     "SELECT COUNT(*) FROM operations WHERE bot=? "
-                    "AND status IN ('pending','running','unknown')",
+                    "AND status IN ('queued','admitted','pending','running','unknown')",
                     (bot,),
                 ).fetchone()[0]
                 if active >= max_runs:
@@ -105,22 +309,55 @@ async def send_to_conversation(bot: str, session_id: str, message: str, request_
                     )
         stamp = w.now()
         db.execute('INSERT INTO operations VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
-                   (bot, request_id, digest, 'owned_session', sid, '', provider, model, '', '', '', 'pending', None, '', stamp, stamp))
-    payload = dict(message=message)
-    payload.update({k: val for k, val in dict(provider=provider, model=model).items() if val})
-    if strict_model_lock:
-        payload['require_model_lock'] = True
+                   (bot, request_id, digest, op_mode, sid, '', provider, model, '', '', '', 'pending', None, '', stamp, stamp))
+
+    delivery_meta = {}
     try:
-        data = await v.api(bot, 'POST', '/api/sessions/' + quote(sid, safe='') + '/chat', payload=payload, request_id=request_id, timeout=b.CHAT_TIMEOUT_SECONDS)
-        if data.get('session_id') and data['session_id'] != sid:
+        if target == 'new':
+            resolved_title = clean_title or ('Bridge task ' + request_id[:64])
+            created = await v.api(bot, 'POST', '/api/sessions', payload=dict(title=resolved_title, source='api_server'))
+            created_sid = (created.get('session_id') or created.get('id') or (created.get('session') or {}).get('id')) if isinstance(created, dict) else None
+            if not isinstance(created_sid, str) or not b.SESSION_ID.fullmatch(created_sid.strip()):
+                result = v.save(bot, request_id, status='unknown', error=v.short(
+                    created.get('error', 'Session creation unconfirmed') if isinstance(created, dict) else 'Session creation unconfirmed'
+                ))
+                result['target'] = 'new'
+                result['audit']['action'] = 'send_to_conversation'
+                return audit(bot, 'send_to_conversation', result)
+            sid = created_sid.strip()
+            v.save(bot, request_id, session_id=sid)
+
+        if use_runs_api:
+            payload = dict(input=message, session_id=sid)
+            payload.update({k: val for k, val in dict(provider=provider, model=model, if_busy=if_busy).items() if val})
+            data = await v.api(bot, 'POST', '/v1/runs', payload=payload, request_id=request_id)
+        else:
+            payload = dict(message=message)
+            payload.update({k: val for k, val in dict(provider=provider, model=model).items() if val})
+            if strict_model_lock:
+                payload['require_model_lock'] = True
+            data = await v.api(bot, 'POST', '/api/sessions/' + quote(sid, safe='') + '/chat',
+                               payload=payload, request_id=request_id, timeout=b.CHAT_TIMEOUT_SECONDS)
+
+        delivery_meta = v.extract_delivery_meta(data)
+        if isinstance(data, dict) and data.get('session_id') and data['session_id'] != sid:
             result = v.save(bot, request_id, status='unknown', error='target_retargeted')
             result['code'] = 'target_retargeted'
         else:
-            if not data.get('error') and any(k in data for k in ('response', 'result', 'message')):
+            if not use_runs_api and isinstance(data, dict) and not data.get('error') and any(k in data for k in ('response', 'result', 'message')):
                 data = dict(data, status='completed')
-            result = v.save(bot, request_id, **v.project(data))
+            fields = v.project(data if isinstance(data, dict) else {})
+            if isinstance(data, dict) and data.get('run_id'):
+                fields['run_id'] = data['run_id']
+            result = v.save(bot, request_id, **fields)
     except Exception as exc:
         result = v.save(bot, request_id, status='unknown', error=v.short(exc))
+    if delivery_meta:
+        result.update(delivery_meta)
+    if target != 'existing':
+        result['target'] = target
+        if resolved_title:
+            result['title'] = resolved_title
     result['audit']['action'] = 'send_to_conversation'
     return audit(bot, 'send_to_conversation', result)
 

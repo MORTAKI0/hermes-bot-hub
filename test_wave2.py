@@ -173,6 +173,75 @@ class Wave2Tests(Wave1Tests):
             self.call(b.get_bot_run('alpha', '../bad'))
 
 
+    def test_ask_bot_if_busy_and_distinct_run_states(self):
+        for state, expected in (
+            ('queued', 'queued'), ('admitted', 'admitted'), ('accepted', 'admitted'),
+            ('running', 'running'), ('completed', 'completed'), ('failed', 'failed'),
+            ('cancelled', 'cancelled'), ('mystery', 'unknown'),
+        ):
+            self.assertEqual(v.project({'status': state})['status'], expected)
+        with self.assertRaises(b.BridgeError):
+            self.call(b.ask_bot('alpha', 'hi', if_busy='explode'))
+        with self.assertRaises(b.BridgeError):
+            self.call(b.ask_bot('alpha', 'hi', target='invalid'))
+        for policy_val, delivery_val in (('queue', 'queued'), ('steer', 'steered'), ('interrupt', 'interrupted')):
+            with mock.patch.object(b, '_api', new_callable=mock.AsyncMock, return_value=dict(
+                run_id='run_' + policy_val, session_id='sess_' + policy_val,
+                status='queued' if policy_val == 'queue' else 'running',
+                delivery=delivery_val, message_id='msg_' + policy_val,
+            )) as api:
+                res = self.call(b.ask_bot('alpha', 'busy msg', request_id='req-' + policy_val, if_busy=policy_val))
+            self.assertEqual(res['delivery'], delivery_val)
+            self.assertEqual(res['message_id'], 'msg_' + policy_val)
+            self.assertEqual(api.call_args.kwargs['payload']['if_busy'], policy_val)
+
+    def test_resolve_unknown_bot_run_fail_closed_and_reconcile(self):
+        # Record an unknown operation with a run_id
+        with mock.patch.object(b, '_api', new_callable=mock.AsyncMock, return_value=dict(run_id='run_u1', status='unknown')):
+            unk = self.call(b.ask_bot('alpha', 'did it land?', request_id='req-unk-1'))
+        self.assertEqual(unk['status'], 'unknown')
+        self.assertTrue(unk['reconcile_required'])
+
+        # Fail-closed when gateway errors
+        with mock.patch.object(b, '_api', new_callable=mock.AsyncMock, return_value=dict(error='gateway timeout', http_status=504)):
+            still_unk = self.call(b.resolve_unknown_bot_run('alpha', request_id='req-unk-1', resolution='reconcile'))
+        self.assertEqual(still_unk['status'], 'unknown')
+        self.assertFalse(still_unk['resolved'])
+        self.assertTrue(still_unk['reconcile_required'])
+
+        # Confirmed terminal resolution clears reconcile_required without resending
+        with mock.patch.object(b, '_api', new_callable=mock.AsyncMock, return_value=dict(
+            run_id='run_u1', status='completed', output='confirmed answer',
+        )) as api:
+            resolved = self.call(b.resolve_unknown_bot_run('alpha', request_id='req-unk-1', resolution='reconcile', reason='operator check'))
+        self.assertEqual(resolved['status'], 'completed')
+        self.assertTrue(resolved['resolved'])
+        self.assertFalse(resolved['reconcile_required'])
+        self.assertEqual(api.call_args.args[1:3], ('POST', '/v1/runs/run_u1/resolve-unknown'))
+
+        # Missing run_id fails closed with run_id_unavailable
+        with mock.patch.object(b, '_api', side_effect=RuntimeError('network drop')):
+            no_rid = self.call(b.ask_bot('alpha', 'dropped', request_id='req-norid'))
+        self.assertEqual(no_rid['status'], 'unknown')
+        with mock.patch.object(b, '_api', new_callable=mock.AsyncMock) as api:
+            unres = self.call(b.resolve_unknown_bot_run('alpha', request_id='req-norid'))
+        self.assertEqual(unres['code'], 'run_id_unavailable')
+        self.assertTrue(unres['reconcile_required'])
+        api.assert_not_called()
+
+    def test_clarify_bot_run_success_and_validation(self):
+        with self.assertRaises(b.BridgeError):
+            self.call(b.clarify_bot_run('alpha', 'run_1', '', 'yes'))
+        with self.assertRaises(b.BridgeError):
+            self.call(b.clarify_bot_run('alpha', 'run_1', 'clar-1', '   '))
+        with mock.patch.object(b, '_api', new_callable=mock.AsyncMock, return_value=dict(
+            accepted=True, status='running', run_id='run_1',
+        )) as api:
+            res = self.call(b.clarify_bot_run('alpha', 'run_1', 'clar-1', 'Use public sources only'))
+        self.assertTrue(res['accepted'])
+        self.assertEqual(api.call_args.args[1:3], ('POST', '/v1/runs/run_1/clarify'))
+        self.assertEqual(api.call_args.kwargs['payload']['response'], 'Use public sources only')
+
 # Fixture inheritance should not duplicate the Wave 1 suite.
 for _name in list(vars(Wave1Tests)):
     if _name.startswith('test_') and _name not in Wave2Tests.__dict__:

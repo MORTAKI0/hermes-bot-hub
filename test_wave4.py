@@ -235,6 +235,124 @@ class Wave4Tests(Wave1Tests):
         self.assertEqual(ready['latest_cursor'], 1)
 
 
+    def test_create_conversation_success_and_validation(self):
+        self.policy()
+        with mock.patch.object(b, '_api', new_callable=mock.AsyncMock, return_value=dict(id='side-1', title='People Radar Thread')) as api:
+            created = self.call(b.create_conversation('alpha', title='People Radar Thread', provider='old', model='m0'))
+        self.assertEqual(created['status'], 'created')
+        self.assertEqual(created['session_id'], 'side-1')
+        self.assertEqual(created['title'], 'People Radar Thread')
+        self.assertEqual(created['source'], 'api_server')
+        self.assertEqual(api.call_args.args[1:3], ('POST', '/api/sessions'))
+        with self.assertRaises(b.BridgeError):
+            self.call(b.create_conversation('alpha', title='bad\nline'))
+        with mock.patch.object(b, '_api', new_callable=mock.AsyncMock) as api:
+            blocked = self.call(b.create_conversation('alpha', title='Bad Model', provider='bad', model='bad'))
+            self.assertEqual(blocked['code'], 'model_not_allowed')
+            (self.home / '.env').unlink()
+            no_key = self.call(b.create_conversation('alpha', title='No Key'))
+            self.assertEqual(no_key['code'], 'api_key_missing')
+        api.assert_not_called()
+
+    def test_target_main_resolves_gateway_authority_and_never_guesses_by_title(self):
+        # Title-only 'Bot Chat' without canonical marker or ui_meta binding must be refused.
+        title_only = dict(sessions=[dict(id='fake-main', title='Bot Chat', hidden=0, archived=0)])
+        with mock.patch.object(b, '_api', new_callable=mock.AsyncMock, return_value=title_only) as api:
+            res = self.call(b.send_to_conversation('alpha', '', 'ping main', request_id='main-1', target='main'))
+        self.assertEqual(res['status'], 'blocked')
+        self.assertEqual(res['code'], 'main_session_not_found')
+        self.assertEqual(api.call_count, 1)
+
+        # Multiple canonical candidates -> ambiguous_main_session
+        ambiguous = dict(sessions=[
+            dict(id='main-a', title='Bot Chat', is_bot_chat=True, hidden=0, archived=0),
+            dict(id='main-b', title='Bot Chat', is_bot_chat=True, hidden=0, archived=0),
+        ])
+        with mock.patch.object(b, '_api', new_callable=mock.AsyncMock, return_value=ambiguous):
+            res = self.call(b.ask_bot('alpha', 'ping main', request_id='main-2', target='main'))
+        self.assertEqual(res['code'], 'ambiguous_main_session')
+
+        # Policy opt-out blocks main chat with zero network calls
+        self.policy(allow_bot_chat=False)
+        with mock.patch.object(b, '_api', new_callable=mock.AsyncMock) as api:
+            res = self.call(b.send_to_conversation('alpha', '', 'ping main', request_id='main-3', target='main'))
+        self.assertEqual(res['code'], 'bot_chat_policy_denied')
+        api.assert_not_called()
+
+        # Gateway canonical marker succeeds + idempotent replay sends once
+        self.policy(allow_bot_chat=True)
+        calls = []
+        async def fake_api(bot, method, path, **kwargs):
+            calls.append((method, path, kwargs.get('payload')))
+            if method == 'GET' and path == '/api/sessions':
+                return dict(sessions=[dict(id='canon-main', title='Bot Chat', is_bot_chat=True, hidden=0, archived=0)])
+            return dict(run_id='run-main-1', session_id='canon-main', status='queued', delivery='queued', message_id='msg-m1')
+
+        with mock.patch.object(b, '_api', side_effect=fake_api):
+            mismatch = self.call(b.send_to_conversation('alpha', 'wrong-id', 'hi', request_id='main-mm', target='main'))
+            self.assertEqual(mismatch['code'], 'session_mismatch')
+            first = self.call(b.ask_bot('alpha', 'hello main', request_id='main-ok', target='main', if_busy='queue'))
+            second = self.call(b.ask_bot('alpha', 'hello main', request_id='main-ok', target='main', if_busy='queue'))
+        self.assertEqual(first['session_id'], 'canon-main')
+        self.assertEqual(first['run_id'], 'run-main-1')
+        self.assertEqual(first['status'], 'queued')
+        self.assertEqual(first['delivery'], 'queued')
+        self.assertEqual(first['message_id'], 'msg-m1')
+        self.assertEqual(first['target'], 'main')
+        self.assertTrue(second['replayed'])
+        self.assertEqual(sum(1 for m, p, _ in calls if m == 'POST' and p == '/v1/runs'), 1)
+
+        # Profile ui_meta canonical binding matched against visible gateway session also works
+        (self.home / 'profile.yaml').write_text(json.dumps({
+            'ui_meta': {'hermes-bots': {'alpha': {'bot_chat_session_id': 'bound-main'}}},
+        }))
+        async def fake_api_bound(bot, method, path, **kwargs):
+            if method == 'GET' and path == '/api/sessions':
+                return dict(sessions=[dict(id='bound-main', title='Bot Chat', hidden=0, archived=0)])
+            return dict(run_id='run-bound-1', session_id='bound-main', status='admitted', delivery='started', message_id='msg-b1')
+        with mock.patch.object(b, '_api', side_effect=fake_api_bound):
+            res = self.call(b.send_to_conversation('alpha', '', 'via ui_meta', request_id='main-bound', target='main'))
+        self.assertEqual(res['session_id'], 'bound-main')
+        self.assertEqual(res['status'], 'admitted')
+        self.assertEqual(res['delivery'], 'started')
+
+    def test_target_new_creates_named_session_and_is_idempotent(self):
+        with self.assertRaises(b.BridgeError):
+            self.call(b.ask_bot('alpha', 'hi', session_id='owned', target='new'))
+        calls = []
+        async def fake_api(bot, method, path, **kwargs):
+            calls.append((method, path, kwargs.get('payload')))
+            if method == 'POST' and path == '/api/sessions':
+                return dict(id='new-side-1', title=kwargs['payload']['title'])
+            return dict(run_id='run-new-1', session_id='new-side-1', status='running', delivery='started', message_id='msg-n1')
+        with mock.patch.object(b, '_api', side_effect=fake_api):
+            first = self.call(b.ask_bot('alpha', 'research topic', request_id='new-req-1', target='new', title='People Radar'))
+            second = self.call(b.ask_bot('alpha', 'research topic', request_id='new-req-1', target='new', title='People Radar'))
+            conflict = self.call(b.ask_bot('alpha', 'different message', request_id='new-req-1', target='new', title='People Radar'))
+        self.assertEqual(first['target'], 'new')
+        self.assertEqual(first['title'], 'People Radar')
+        self.assertEqual(first['session_id'], 'new-side-1')
+        self.assertEqual(first['run_id'], 'run-new-1')
+        self.assertEqual(first['delivery'], 'started')
+        self.assertEqual(first['message_id'], 'msg-n1')
+        self.assertTrue(second['replayed'])
+        self.assertEqual(conflict['http_status'], 409)
+        self.assertEqual(len(calls), 2)
+
+    def test_target_existing_if_busy_and_refusal(self):
+        self.session()
+        with self.assertRaises(b.BridgeError):
+            self.call(b.ask_bot('alpha', 'hi', target='existing'))
+        with mock.patch.object(b, '_api', new_callable=mock.AsyncMock, return_value=dict(
+            run_id='run-busy-1', session_id='owned', status='running', delivery='steered', message_id='msg-s1'
+        )) as api:
+            res = self.call(b.ask_bot('alpha', 'pivot focus', request_id='busy-1', session_id='owned', target='existing', if_busy='steer'))
+        self.assertEqual(res['run_id'], 'run-busy-1')
+        self.assertEqual(res['delivery'], 'steered')
+        self.assertEqual(res['message_id'], 'msg-s1')
+        self.assertEqual(api.call_args.args[1:3], ('POST', '/v1/runs'))
+        self.assertEqual(api.call_args.kwargs['payload']['if_busy'], 'steer')
+
 # Reuse fixture methods without rerunning inherited Wave 1 cases in this module.
 for _name in list(vars(Wave1Tests)):
     if _name.startswith('test_') and _name not in vars(Wave4Tests):
