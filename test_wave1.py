@@ -478,5 +478,73 @@ class Wave1Tests(unittest.TestCase):
         self.assertTrue({'list_bot_models','set_bot_model','rollback_bot_profile','get_gateway_health','get_bot_status','list_bot_jobs','get_job_delivery','get_audit_log'} <= names)
 
 
+
+import bridge
+import wave1
+import wave2
+
+class ModelManagerP1Tests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.profiles = self.root / 'profiles'
+        self.profiles.mkdir(mode=0o700)
+        self.base = self.root / 'bridge'
+        self.base.mkdir(mode=0o700)
+        self.home = self.profiles / 'alpha'
+        self.home.mkdir(mode=0o700)
+        import yaml as _yaml
+        self._yaml = _yaml
+        (self.home / 'config.yaml').write_text(_yaml.safe_dump({'model': {'provider': 'openrouter', 'default': 'openai/gpt-4.1-mini'}}), encoding='utf-8')
+        self.patches = [
+            mock.patch.object(bridge, 'PROFILES', self.profiles),
+            mock.patch.object(bridge, 'BASE', self.base),
+            mock.patch.object(bridge, '_yaml_load', side_effect=lambda p: _yaml.safe_load(p.read_text(encoding='utf-8')) or {} if p.exists() else {}),
+            mock.patch.object(bridge, '_yaml_dump', side_effect=lambda data: _yaml.safe_dump(data, sort_keys=False)),
+            mock.patch.object(wave1, 'parse_config', side_effect=lambda raw: _yaml.safe_load(raw) or {}),
+            mock.patch.object(wave1, 'prepare_model', side_effect=lambda _h, prov, mod, bu: _yaml.safe_dump({'model': {'provider': prov, 'default': mod, 'base_url': bu}})),
+        ]
+        for p in self.patches:
+            p.start()
+
+    def tearDown(self):
+        for p in reversed(self.patches):
+            p.stop()
+        self.tmp.cleanup()
+
+    def test_set_bot_model_reasoning_effort_and_service_tier(self):
+        prev = wave1.set_bot_model('alpha', 'openrouter', 'openai/gpt-4.1', reasoning_effort='high', service_tier='priority', dry_run=True)
+        self.assertFalse(prev['applied'])
+        self.assertEqual(prev['requested_model'], 'openai/gpt-4.1')
+        self.assertEqual(prev['requested_reasoning_effort'], 'high')
+        self.assertEqual(prev['requested_service_tier'], 'priority')
+
+        applied = wave1.set_bot_model('alpha', 'openrouter', 'openai/gpt-4.1', reasoning_effort='high', service_tier='priority', dry_run=False)
+        self.assertTrue(applied['applied'])
+        self.assertEqual(applied['actual_model'], 'openai/gpt-4.1')
+        self.assertEqual(applied['effective_reasoning_effort'], 'high')
+        self.assertEqual(applied['effective_service_tier'], 'priority')
+
+        with self.assertRaises(bridge.BridgeError):
+            wave1.set_bot_model('alpha', 'openrouter', 'openai/gpt-4.1', reasoning_effort='ultra', dry_run=True)
+        with self.assertRaises(bridge.BridgeError):
+            wave1.set_bot_model('alpha', 'openrouter', 'openai/gpt-4.1', service_tier='gold', dry_run=True)
+
+    def test_set_session_model_reasoning_effort_and_gateway_confirmation(self):
+        import wave4
+        row = {'id': 'sess-1', 'model': 'openai/gpt-4.1-mini', 'model_config': {}}
+        with mock.patch.object(wave4, 'ownership', return_value=(row, None)), \
+             mock.patch.object(wave4, 'model_gate', return_value=None), \
+             mock.patch.object(bridge, '_existing_key', return_value='hermes-test-key-1234567890'), \
+             mock.patch.object(bridge, '_usable_key', return_value=True), \
+             mock.patch.object(wave2, 'api', new=mock.AsyncMock(return_value={'session_id': 'sess-1', 'model': 'openai/gpt-4.1', 'reasoning_effort': 'high'})):
+            res = asyncio.run(wave4.set_session_model('alpha', 'sess-1', 'openrouter', 'openai/gpt-4.1', dry_run=False, reasoning_effort='high', service_tier='flex'))
+        self.assertEqual(res['status'], 'applied')
+        self.assertEqual(res['requested_model'], 'openai/gpt-4.1')
+        self.assertEqual(res['actual_model'], 'openai/gpt-4.1')
+        self.assertEqual(res['gateway_supported']['reasoning_effort'], 'confirmed')
+        self.assertEqual(res['gateway_supported']['service_tier'], 'unconfirmed')
+
+
 if __name__ == '__main__':
     unittest.main()

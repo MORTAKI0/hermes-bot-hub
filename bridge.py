@@ -69,6 +69,8 @@ import mcp_connectors
 mcp_connectors.b = sys.modules[__name__]
 import config_bundles
 config_bundles.b = sys.modules[__name__]
+import bot_inspector
+bot_inspector.b = sys.modules[__name__]
 import workflow_recipes
 workflow_recipes.b = sys.modules[__name__]
 import replay_lab
@@ -2110,6 +2112,7 @@ for _tool_name, _tier in (
 for _tool_name, _tier in (
     ('create_bot_job', 'operate'), ('update_bot_job', 'operate'), ('delete_bot_job', 'operate'),
     ('pause_bot_job', 'operate'), ('resume_bot_job', 'operate'), ('run_bot_job', 'operate'),
+    ('cancel_bot_job_run', 'operate'), ('get_bot_job_checkpoint', 'read'), ('set_bot_job_checkpoint', 'operate'),
     ('retry_job_delivery', 'operate'), ('list_bot_templates', 'read'),
     ('preview_bot_update', 'read'),
     ('pause_bot', 'operate'), ('resume_bot', 'operate'), ('archive_bot', 'admin'),
@@ -2137,6 +2140,7 @@ for _tool_name, _tier in (
     ('list_bot_context', 'read'),
     ('list_bot_skills', 'read'), ('read_bot_skill', 'read'),
     ('upsert_bot_skill', 'operate'), ('copy_bot_skill', 'operate'),
+    ('toggle_bot_skill', 'operate'),
     ('delete_bot_skill', 'operate'), ('rollback_bot_skill', 'operate'),
     ('list_bot_toolsets', 'read'), ('set_bot_toolsets', 'operate'), ('toggle_bot_mcp_server', 'operate'),
     ('attach_readonly_fleet_mcp', 'admin'),
@@ -2164,6 +2168,7 @@ for _tool_name, _tier in (
     )
 
 globals()['get_bot_capabilities'] = mcp.tool()(_govern('read')(getattr(capabilities, 'get_bot_capabilities')))
+globals()['inspect_bot'] = mcp.tool()(_govern('read')(getattr(bot_inspector, 'inspect_bot')))
 globals()['get_bot_run_timeline'] = mcp.tool()(_govern('read')(getattr(run_timeline, 'get_bot_run_timeline')))
 globals()['get_bot_run_budget'] = mcp.tool()(_govern('read')(getattr(run_budgets, 'get_bot_run_budget')))
 globals()['set_bot_run_budget'] = mcp.tool()(_govern('operate')(getattr(run_budgets, 'set_bot_run_budget')))
