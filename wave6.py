@@ -1222,6 +1222,43 @@ MAX_SESSION_TOTAL_CHARS = 8000
 MAX_PLUGIN_INSTALL_FILES = 50
 MAX_PLUGIN_FILE_BYTES = 1024 * 1024
 MAX_PLUGIN_TOTAL_BYTES = 4 * 1024 * 1024
+MAX_PLUGIN_WALK_DEPTH = 5
+MAX_PENDING_MEMORY_FILES = 50
+MAX_PENDING_MEMORY_FILE_BYTES = 256 * 1024
+PENDING_SECRET_PATTERNS = (
+    re.compile(r'\bsk-[A-Za-z0-9_-]{16,}\b'),
+    re.compile(r'\bghp_[A-Za-z0-9]{20,}\b'),
+    re.compile(r'\bAKIA[0-9A-Z]{16}\b'),
+    re.compile(r'-----BEGIN [A-Z ]*PRIVATE KEY-----'),
+    re.compile(r'\bBearer\s+[A-Za-z0-9._-]{20,}'),
+)
+
+
+def _content_has_secret(text: str) -> bool:
+    if not isinstance(text, str):
+        return False
+    return any(pat.search(text) for pat in PENDING_SECRET_PATTERNS)
+
+
+def _is_safe_path_within(root: Path, candidate: Path) -> bool:
+    """Return True iff candidate has no symlink components under root and resolves inside root."""
+    try:
+        resolved_root = root.resolve()
+        rel = candidate.relative_to(root)
+    except (OSError, ValueError):
+        return False
+    cur = root
+    if cur.is_symlink():
+        return False
+    for part in rel.parts:
+        cur = cur / part
+        if cur.is_symlink():
+            return False
+    try:
+        resolved = candidate.resolve()
+    except OSError:
+        return False
+    return resolved == resolved_root or resolved_root in resolved.parents
 
 
 def subagent_summary(config):
@@ -1250,6 +1287,12 @@ def set_bot_subagent_config(
     """Preview or update subagent routing and concurrency/turn limits in config.yaml."""
     if all(v is None for v in (provider, model, reasoning_effort, max_concurrent, max_turns)):
         raise b.BridgeError('At least one subagent setting must be provided')
+    if provider is not None and not isinstance(provider, str):
+        raise b.BridgeError('provider must be a string')
+    if model is not None and not isinstance(model, str):
+        raise b.BridgeError('model must be a string')
+    clean_provider = provider.strip() if provider is not None else None
+    clean_model = model.strip() if model is not None else None
     if max_concurrent is not None and (type(max_concurrent) is not int or not (1 <= max_concurrent <= 16)):
         raise b.BridgeError('max_concurrent must be an integer between 1 and 16')
     if max_turns is not None and (type(max_turns) is not int or not (1 <= max_turns <= 200)):
@@ -1265,27 +1308,23 @@ def set_bot_subagent_config(
         if not isinstance(sub, dict):
             raise b.BridgeError('Invalid subagents config')
         before = subagent_summary(config)
-        eff_provider = provider if provider is not None else (sub.get('provider') or '')
-        eff_model = model if model is not None else (sub.get('model') or '')
-        if provider is not None and not isinstance(provider, str):
-            raise b.BridgeError('provider must be a string')
-        if model is not None and not isinstance(model, str):
-            raise b.BridgeError('model must be a string')
-        if (provider is not None or model is not None) and (eff_provider or eff_model):
+        eff_provider = clean_provider if clean_provider is not None else (sub.get('provider') or '')
+        eff_model = clean_model if clean_model is not None else (sub.get('model') or '')
+        if (clean_provider is not None or clean_model is not None) and (eff_provider or eff_model):
             if eff_provider and eff_model:
                 validate_pin(name, eff_provider, eff_model, '')
             else:
                 w.validate_route(eff_provider, eff_model, '')
-        if provider is not None:
-            if provider == '':
+        if clean_provider is not None:
+            if clean_provider == '':
                 sub.pop('provider', None)
             else:
-                sub['provider'] = provider
-        if model is not None:
-            if model == '':
+                sub['provider'] = clean_provider
+        if clean_model is not None:
+            if clean_model == '':
                 sub.pop('model', None)
             else:
-                sub['model'] = model
+                sub['model'] = clean_model
         if validated_effort is not None:
             if validated_effort == '':
                 sub.pop('reasoning_effort', None)
@@ -1310,6 +1349,14 @@ def _fts5_safe_query(query: str) -> str:
 def _clip_snippet(text: str, query: str) -> str:
     if not isinstance(text, str):
         return ''
+    if len(text) > 16_000:
+        qlow = query.strip().lower()
+        idx_raw = text.lower().find(qlow) if qlow else -1
+        if idx_raw >= 0:
+            wstart = max(0, idx_raw - 400)
+            text = text[wstart:wstart + 2000]
+        else:
+            text = text[:2000]
     cleaned = ' '.join(text.split())
     if len(cleaned) <= MAX_SESSION_SNIPPET_CHARS:
         return cleaned
@@ -1325,7 +1372,7 @@ def _clip_snippet(text: str, query: str) -> str:
 
 def search_bot_sessions(bot: str, query: str, limit: int = 10, include_archived: bool = False) -> dict:
     """Read-only FTS5 cross-session search across state.db with LIKE fallback."""
-    if not isinstance(query, str) or not query.strip() or len(query) > 500:
+    if not isinstance(query, str) or not query.strip() or len(query) > 500 or '\x00' in query:
         raise b.BridgeError('query must be a non-empty string up to 500 characters')
     if type(limit) is not int or not (1 <= limit <= 50):
         raise b.BridgeError('limit must be an integer between 1 and 50')
@@ -1348,7 +1395,7 @@ def search_bot_sessions(bot: str, query: str, limit: int = 10, include_archived:
     rows = []
     search_mode = 'like'
     truncated = False
-    with b._read_sqlite(db_path) as db:
+    with b._read_sqlite(db_path, allow_closed_wal=True) as db:
         tables = {
             r[0]: (r[1] or '')
             for r in db.execute("SELECT name, sql FROM sqlite_master WHERE type IN ('table', 'view')").fetchall()
@@ -1366,6 +1413,7 @@ def search_bot_sessions(bot: str, query: str, limit: int = 10, include_archived:
                 observed_at=w.now(),
             )
         msg_cols = {r[1] for r in db.execute('PRAGMA table_info(messages)').fetchall()}
+        id_col = 'm.id' if 'id' in msg_cols else 'm.rowid'
         ts_expr = 'm.timestamp' if 'timestamp' in msg_cols else ('m.created_at' if 'created_at' in msg_cols else "''")
         role_expr = 'm.role' if 'role' in msg_cols else "''"
         archive_join = ''
@@ -1399,11 +1447,11 @@ def search_bot_sessions(bot: str, query: str, limit: int = 10, include_archived:
                     if fts_table == 'messages_fts' or 'content' in fts_cols:
                         sql = (
                             f"SELECT m.session_id, {role_expr} AS role, {ts_expr} AS ts, m.content "
-                            f"FROM {fts_table} f "
-                            f"JOIN messages m ON m.id = f.rowid "
+                            f"FROM {fts_table} "
+                            f"JOIN messages m ON {id_col} = {fts_table}.rowid "
                             f"{archive_join} "
                             f"WHERE {fts_table} MATCH ? {archive_where} "
-                            f"ORDER BY bm25({fts_table}), m.id DESC LIMIT ?"
+                            f"ORDER BY bm25({fts_table}), {id_col} DESC LIMIT ?"
                         )
                         rows = db.execute(sql, (fts_q, limit + 1)).fetchall()
                         search_mode = 'fts5'
@@ -1417,7 +1465,7 @@ def search_bot_sessions(bot: str, query: str, limit: int = 10, include_archived:
                 f"SELECT m.session_id, {role_expr} AS role, {ts_expr} AS ts, m.content "
                 f"FROM messages m {archive_join} "
                 f"WHERE m.content LIKE ? ESCAPE '\\' {archive_where} "
-                f"ORDER BY m.id DESC LIMIT ?"
+                f"ORDER BY {id_col} DESC LIMIT ?"
             )
             rows = db.execute(sql, (f'%{escaped}%', limit + 1)).fetchall()
             search_mode = 'like'
@@ -1466,7 +1514,14 @@ def _pending_memory_files(home):
             if entry.is_symlink() or not entry.is_file():
                 continue
             if entry.name == 'pending_memory.json' or (entry.name.startswith('pending') and entry.name.endswith('.json')):
+                try:
+                    if entry.stat().st_size > MAX_PENDING_MEMORY_FILE_BYTES:
+                        continue
+                except OSError:
+                    continue
                 found.append(entry)
+                if len(found) >= MAX_PENDING_MEMORY_FILES:
+                    return found
     return found
 
 
@@ -1525,6 +1580,8 @@ def _load_pending_memory_items(home):
 
 def _remove_pending_item(match):
     path = match['_path']
+    if path.is_symlink():
+        raise b.BridgeError('Refusing symlink pending memory file')
     container = match['_container']
     raw_data = match['_raw_data']
     idx = match['_raw_index']
@@ -1554,8 +1611,9 @@ def review_pending_memory(bot: str, action: str = 'list', item_id: str | None = 
     if type(dry_run) is not bool:
         raise b.BridgeError('dry_run must be a boolean')
     if action in ('approve', 'reject'):
-        if not isinstance(item_id, str) or not item_id.strip() or len(item_id) > 128:
+        if not isinstance(item_id, str) or not item_id.strip() or len(item_id) > 128 or any(ord(c) < 32 for c in item_id):
             raise b.BridgeError('item_id is required for approve/reject')
+        item_id = item_id.strip()
     name, home = b._profile_home(bot)
 
     def _public_item(it):
@@ -1608,17 +1666,28 @@ def review_pending_memory(bot: str, action: str = 'list', item_id: str | None = 
             return dict(bot=name, action='reject', item_id=item_id, target=match['target'], applied=True)
         # approve
         validate_content(match['content'], allow_empty=False)
+        if _content_has_secret(match['content']):
+            return dict(
+                bot=name,
+                action='approve',
+                item_id=item_id,
+                target=match['target'],
+                code='secret_content_refused',
+                error='Refusing to approve pending memory entry containing a secret/token pattern',
+                applied=False,
+            )
         target = match['target']
         with directory(home, 'memories') as parent:
             files = memory_files(parent)
             previous = w.revision_for(files)
             private_snapshot('memory_revisions', (name,), previous, files)
             existing = files.get(target) or ''
-            sep = '\n\n' if existing and not existing.endswith('\n\n') else ('' if not existing else '')
-            if existing and not existing.endswith('\n'):
-                sep = '\n\n'
-            elif existing and existing.endswith('\n') and not existing.endswith('\n\n'):
+            if not existing or existing.endswith('\n\n'):
+                sep = ''
+            elif existing.endswith('\n'):
                 sep = '\n'
+            else:
+                sep = '\n\n'
             new_content = existing + sep + match['content'].strip() + '\n'
             if parent is None:
                 with directory(home, 'memories', create=True) as new_parent:
@@ -1658,6 +1727,7 @@ def reset_bot_skills(bot: str, skill_name: str | None = None, dry_run: bool = Tr
         skills_cfg = config.get('skills')
         corrupted = (
             (skills_cfg is not None and not isinstance(skills_cfg, dict))
+            or (isinstance(skills_cfg, dict) and 'disabled' in skills_cfg and not isinstance(skills_cfg.get('disabled'), list))
             or (isinstance(skills_cfg, dict) and 'disabled_skills' in skills_cfg and not isinstance(skills_cfg.get('disabled_skills'), list))
             or ('disabled_skills' in config and not isinstance(config.get('disabled_skills'), list))
         )
@@ -1673,11 +1743,11 @@ def reset_bot_skills(bot: str, skill_name: str | None = None, dry_run: bool = Tr
         if skills_dir.is_dir() and not skills_dir.is_symlink():
             if target_skill is not None:
                 cand = skills_dir / target_skill / '.disabled'
-                if cand.is_file() and not cand.is_symlink():
+                if _is_safe_path_within(skills_dir, cand) and cand.is_file():
                     marker_paths.append(cand)
             else:
                 for p in skills_dir.rglob('.disabled'):
-                    if p.is_file() and not p.is_symlink():
+                    if _is_safe_path_within(skills_dir, p) and p.is_file():
                         marker_paths.append(p)
 
         result = dict(
@@ -1859,8 +1929,19 @@ def search_plugin_catalog(query: str = '', category: str | None = None, limit: i
 def _collect_safe_plugin_files(source_dir: Path):
     files = []
     total_bytes = 0
+    resolved_src = source_dir.resolve()
     for root, dirs, filenames in os.walk(source_dir, followlinks=False):
-        dirs[:] = sorted(d for d in dirs if not d.startswith('.') and not (Path(root) / d).is_symlink())
+        rel_root = Path(root).relative_to(source_dir)
+        depth = len(rel_root.parts)
+        if depth >= MAX_PLUGIN_WALK_DEPTH:
+            dirs[:] = []
+        else:
+            dirs[:] = sorted(
+                d for d in dirs
+                if not d.startswith('.')
+                and not FORBIDDEN_RESOURCE_NAME_RE.search(d)
+                and not (Path(root) / d).is_symlink()
+            )
         for fname in sorted(filenames):
             if fname.startswith('.'):
                 continue
@@ -1869,6 +1950,10 @@ def _collect_safe_plugin_files(source_dir: Path):
                 continue
             if FORBIDDEN_RESOURCE_NAME_RE.search(fname):
                 continue
+            if not _is_safe_path_within(source_dir, fpath) or resolved_src not in fpath.resolve().parents:
+                continue
+            if len(files) >= MAX_PLUGIN_INSTALL_FILES:
+                raise b.BridgeError('Plugin package exceeds file count limit')
             size = fpath.stat().st_size
             if size > MAX_PLUGIN_FILE_BYTES:
                 raise b.BridgeError(f'Plugin file exceeds size limit: {fname}')
@@ -1877,8 +1962,6 @@ def _collect_safe_plugin_files(source_dir: Path):
                 raise b.BridgeError('Plugin package exceeds total size limit')
             rel = fpath.relative_to(source_dir)
             files.append((rel, fpath.read_bytes()))
-            if len(files) > MAX_PLUGIN_INSTALL_FILES:
-                raise b.BridgeError('Plugin package exceeds file count limit')
     return files
 
 
@@ -1929,13 +2012,26 @@ def install_bot_plugin(bot: str, plugin_name: str, dry_run: bool = True) -> dict
             applied=False,
         )
     with b._profile_write_lock(home):
+        plugins_root = home / 'plugins'
+        if plugins_root.is_symlink() or (plugins_root.exists() and not plugins_root.is_dir()):
+            raise b.BridgeError('Refusing untrusted plugins directory')
+        plugins_root.mkdir(parents=True, exist_ok=True, mode=0o700)
+        if not _is_safe_path_within(plugins_root, target_dir):
+            raise b.BridgeError('Refusing symlinked plugin target directory')
         previous = w.snapshot(home)
         target_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
         for rel, data in files:
             dest = target_dir / rel
+            if not _is_safe_path_within(target_dir, dest):
+                raise b.BridgeError(f'Refusing unsafe plugin destination path: {rel}')
             dest.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-            dest.write_bytes(data)
-            os.chmod(dest, 0o600)
+            tmp_path = dest.parent / f'.{dest.name}.{os.getpid()}.tmp'
+            fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, 'O_NOFOLLOW', 0), 0o600)
+            try:
+                os.write(fd, data)
+            finally:
+                os.close(fd)
+            os.replace(tmp_path, dest)
         config = load_config(home)
         plugins_cfg = config.get('plugins')
         if not isinstance(plugins_cfg, dict):

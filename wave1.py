@@ -220,21 +220,29 @@ def hub_sha() -> str:
         except OSError:
             pass
     try:
-        bridge_file = root / 'bridge.py'
-        if bridge_file.is_file():
-            digest = hashlib.sha256(bridge_file.read_bytes()).hexdigest()[:12]
-            return f'file:{digest}'
+        py_files = sorted(
+            p for p in root.iterdir()
+            if p.is_file() and not p.is_symlink() and p.suffix == '.py' and not p.name.startswith('test_')
+        )
+        if py_files:
+            h = hashlib.sha256()
+            for p in py_files:
+                h.update(p.name.encode('utf-8'))
+                h.update(b'\x00')
+                h.update(p.read_bytes())
+                h.update(b'\x00')
+            return f'file:{h.hexdigest()[:12]}'
     except OSError:
         pass
     return 'unknown'
 
 
 def unregister_bot_from_policy(bot_id):
+    policy_path = Path(b.POLICY_PATH or os.environ.get('HERMES_BRIDGE_POLICY') or b.BASE / 'policy.json')
+    if policy_path.is_symlink() or not policy_path.is_file():
+        return False
     p = policy()
     if p is None:
-        return False
-    policy_path = Path(b.POLICY_PATH or os.environ.get('HERMES_BRIDGE_POLICY') or b.BASE / 'policy.json')
-    if not policy_path.is_file():
         return False
     policy_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     lock_path = policy_path.parent / '.policy.lock'
