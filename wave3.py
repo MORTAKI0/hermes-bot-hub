@@ -348,6 +348,37 @@ def verify_pin(result, expected):
     return result
 
 
+GATEWAY_EXTENDED_JOB_FIELDS = (
+    'provider', 'model', 'reasoning_effort', 'context_from', 'continuation',
+    'enabled_toolsets', 'monitor', 'wake_agent', 'no_agent', 'continuity',
+)
+
+
+def _gateway_fields_unsupported(data, patch):
+    """Turn gateway HTTP 400 'No valid fields to update' into a structured result.
+
+    Hermes gateway v1.1.1 ignores the extended per-job fields, so a PATCH carrying only those
+    fields looks empty to it. Only convert when every requested field is an extended field.
+    """
+    if not isinstance(data, dict) or not patch:
+        return None
+    if data.get('http_status') != 400:
+        return None
+    if 'no valid fields to update' not in str(data.get('error') or '').lower():
+        return None
+    if not all(k in GATEWAY_EXTENDED_JOB_FIELDS for k in patch):
+        return None
+    dropped = [k for k in GATEWAY_EXTENDED_JOB_FIELDS if k in patch]
+    return dict(
+        data,
+        applied=False,
+        status='unsupported',
+        code='gateway_fields_unsupported',
+        gateway_dropped_fields=dropped,
+        gateway_note='Gateway /api/jobs update handler does not support these fields yet; no job fields were modified.',
+    )
+
+
 async def update_bot_job(bot: str, job_id: str, name: str | None = None, schedule: str | None = None, prompt: str | None = None, deliver: str | None = None, timezone: str | None = None, provider: str | None = None, model: str | None = None, clear_model_pin: bool = False, reasoning_effort: str | None = None, context_from: str | list[str] | None = None, repeat: int | None = None, continuation: dict | bool | None = None, enabled_toolsets: list[str] | None = None, monitor: bool | None = None, wake_agent: bool | None = None, no_agent: bool | None = None, continuity: bool | None = None, dry_run: bool = True) -> dict:
     """Preview a routine diff or patch it, including explicit model inheritance."""
     bot, home = b._profile_home(bot)
@@ -389,6 +420,9 @@ async def update_bot_job(bot: str, job_id: str, name: str | None = None, schedul
     if dry_run:
         return result
     data = await v.api(bot, 'PATCH', '/api/jobs/' + quote(job_id, safe=''), payload=patch)
+    unsupported = _gateway_fields_unsupported(data, patch)
+    if unsupported is not None:
+        return audit(bot, 'update_bot_job', unsupported)
     return audit(bot, 'update_bot_job', verify_pin(data, patch))
 
 
@@ -937,8 +971,96 @@ async def rearm_bot_job(bot: str, job_id: str, schedule: str | None = None, dry_
     return audit(bot, 'rearm_bot_job', result)
 
 
+def _purge_authorize(name):
+    """Admin gate for purge_test_bot.
+
+    Registered bots keep the normal per-bot admin check. A disposable test profile that is
+    no longer listed in policy (orphaned after a previous purge unregistered it) may still be
+    cleaned up, but only when the policy grants the global admin tier (same bar as create_bot).
+    """
+    p = w.policy()
+    if p is None:
+        return False
+    if name in p.get('allowed_bots', []):
+        w.authorize(name, 'admin')
+        return False
+    tiers = w.scope(p, 'allowed_tiers', '', [])
+    if not isinstance(tiers, list) or 'admin' not in tiers:
+        raise b.BridgeError('Policy denies access to this bot')
+    return True
+
+
+def _purge_locate(name):
+    """Return the disposable profile path if it exists on disk (identity markers not required)."""
+    home = b.PROFILES / name
+    try:
+        info = home.lstat()
+    except FileNotFoundError:
+        return home, False
+    except OSError as exc:
+        raise b.BridgeError(f'Cannot inspect Hermes profile {name}: {exc.strerror or "I/O error"}') from None
+    if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
+        raise b.BridgeError(f'Refusing {name}: profile path is not a real directory')
+    if info.st_uid != os.getuid():
+        raise b.BridgeError(f'Refusing {name}: profile is not owned by the current user')
+    try:
+        root = b.PROFILES.resolve(strict=True)
+        resolved = home.resolve(strict=True)
+    except OSError:
+        raise b.BridgeError(f'Cannot resolve Hermes profile {name}') from None
+    if resolved.parent != root or resolved == root:
+        raise b.BridgeError('Refusing to purge path outside profiles directory')
+    return home, True
+
+
+def _purge_remove_tree(path):
+    if path.is_symlink():
+        raise b.BridgeError('Refusing to purge symlinked path')
+    if path.exists():
+        shutil.rmtree(path)
+
+
+def _purge_sweep_leftovers(name, home):
+    """Remove disposable-test artifacts that would make create_bot report 'already exists'.
+
+    Only touches PROFILES/<name>, PROFILES/.deleted/<name> and PROFILES/.<name>.staging-* for the
+    exact disposable test id being purged.
+    """
+    removed = []
+    root = home.parent
+    if home.exists() or home.is_symlink():
+        if home.is_symlink():
+            home.unlink()
+        else:
+            shutil.rmtree(home)
+        removed.append(str(home))
+    tomb = root / '.deleted' / name
+    if tomb.is_symlink() or tomb.is_file():
+        tomb.unlink()
+        removed.append(str(tomb))
+    elif tomb.is_dir():
+        shutil.rmtree(tomb)
+        removed.append(str(tomb))
+    try:
+        staging = sorted(root.glob(f'.{name}.staging-*'))
+    except OSError:
+        staging = []
+    for path in staging:
+        if path.is_symlink() or path.is_file():
+            path.unlink()
+            removed.append(str(path))
+        elif path.is_dir():
+            shutil.rmtree(path)
+            removed.append(str(path))
+    return removed
+
+
 def purge_test_bot(bot: str, confirm: bool = False, dry_run: bool = True) -> dict:
-    """Strictly guarded removal of disposable test bots (ega-test-*, test-*, qa-*, mcp-verify-*)."""
+    """Strictly guarded removal of disposable test bots (ega-test-*, test-*, qa-*, mcp-verify-*).
+
+    Also cleans up an orphaned disposable test profile directory that is no longer registered
+    in policy.json, and verifies the profile path is gone after the profile lock is released.
+    """
     if type(confirm) is not bool:
         raise b.BridgeError('confirm must be a boolean')
     if type(dry_run) is not bool:
@@ -951,15 +1073,15 @@ def purge_test_bot(bot: str, confirm: bool = False, dry_run: bool = True) -> dic
             'purge_test_bot only allows disposable test prefixes: '
             + ', '.join(p + '*' for p in PURGE_ALLOWED_PREFIXES)
         )
-    name, home = b._profile_home(cleaned)
-    if not any(name.startswith(prefix) for prefix in PURGE_ALLOWED_PREFIXES):
-        raise b.BridgeError('Resolved bot name is not an allowed disposable test prefix')
-    profiles_root = b.PROFILES.resolve()
-    resolved_home = home.resolve()
-    if home.is_symlink() or resolved_home == profiles_root or resolved_home.parent != profiles_root:
-        raise b.BridgeError('Refusing to purge path outside profiles directory')
+    if not b.PROFILE_ID.fullmatch(cleaned) or cleaned == 'default':
+        raise b.BridgeError('Invalid bot name')
+    name = cleaned
+    orphan = _purge_authorize(name)
+    home, exists = _purge_locate(name)
 
     def _check_safe_to_purge():
+        if not (home.exists() and home.is_dir() and not home.is_symlink()):
+            return None
         try:
             act = activity(name, home)
         except b.BridgeError as exc:
@@ -995,6 +1117,8 @@ def purge_test_bot(bot: str, confirm: bool = False, dry_run: bool = True) -> dic
             bot=name,
             prefix_allowed=True,
             profile_dir=str(home),
+            profile_exists=exists,
+            orphan=orphan,
             confirm_required=True,
             in_flight=[],
             enabled_jobs=[],
@@ -1007,11 +1131,31 @@ def purge_test_bot(bot: str, confirm: bool = False, dry_run: bool = True) -> dic
             error='purge_test_bot requires confirm=True when dry_run=False',
             applied=False,
         )
-    with b._profile_write_lock(home):
-        blocked = _check_safe_to_purge()
-        if blocked is not None:
-            return blocked
-        shutil.rmtree(home)
+
+    quarantine = None
+    if exists:
+        with b._profile_write_lock(home):
+            blocked = _check_safe_to_purge()
+            if blocked is not None:
+                return blocked
+            # Move the profile out of PROFILES/<name> while holding the lock, then delete the
+            # moved copy after the lock is released, so the lock file (home/.bridge.lock) can
+            # never be left behind or recreated at the original profile path.
+            quarantine = home.parent / f'.purged-{name}-{uuid.uuid4().hex}'
+            os.rename(home, quarantine)
+    # Lock released here. Sweep anything still (or again) present at the original path.
+    leftovers = []
+    if quarantine is not None:
+        _purge_remove_tree(quarantine)
+    leftovers = _purge_sweep_leftovers(name, home)
+    if home.exists() or home.is_symlink():
+        return dict(
+            bot=name,
+            code='purge_incomplete',
+            error='Profile path still exists after purge',
+            purged=False,
+            applied=False,
+        )
     policy_warning = None
     try:
         unregistered = w.unregister_bot_from_policy(name)
@@ -1023,8 +1167,13 @@ def purge_test_bot(bot: str, confirm: bool = False, dry_run: bool = True) -> dic
         bot=name,
         purged=True,
         unregistered=unregistered,
+        profile_removed=exists,
+        profile_path_exists=False,
+        orphan_cleanup=orphan,
         applied=True,
     )
+    if leftovers:
+        out['leftovers_removed'] = leftovers
     if policy_warning:
         out['policy_warning'] = policy_warning
     return out
