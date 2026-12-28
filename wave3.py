@@ -2,6 +2,7 @@
 import asyncio
 import hashlib
 import json
+import shutil
 import os
 import re
 import stat
@@ -18,6 +19,36 @@ SAFE_JOB_ID_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$')
 CHECKPOINT_SECRET_KEY_RE = re.compile(r'(api[_-]?key|token|secret|password|passwd|authorization|cookie|bearer|private[_-]?key)', re.IGNORECASE)
 CHECKPOINT_SECRET_VAL_RE = re.compile(r'(sk-[A-Za-z0-9_-]{10,}|Bearer\s+\S+|ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|AIza[A-Za-z0-9_-]{20,})', re.IGNORECASE)
 MAX_CHECKPOINT_BYTES = 32 * 1024
+
+
+
+SAFE_TOOLSET_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._:/-]{0,63}$')
+PURGE_ALLOWED_PREFIXES = ('ega-test-', 'test-', 'qa-', 'mcp-verify-')
+
+
+def _validate_enabled_toolsets(value):
+    if value is None:
+        return None
+    if not isinstance(value, list) or len(value) > 50:
+        raise b.BridgeError('enabled_toolsets must be a list of up to 50 toolset names')
+    seen = set()
+    cleaned = []
+    for item in value:
+        if not isinstance(item, str) or not SAFE_TOOLSET_RE.fullmatch(item.strip()):
+            raise b.BridgeError('Invalid toolset name in enabled_toolsets')
+        name = item.strip()
+        if name not in seen:
+            seen.add(name)
+            cleaned.append(name)
+    return cleaned
+
+
+def _validate_optional_bool(field_name, value):
+    if value is None:
+        return None
+    if type(value) is not bool:
+        raise b.BridgeError(f'{field_name} must be a boolean')
+    return value
 
 
 def _validate_context_from(value, *, self_job_id=''):
@@ -212,7 +243,7 @@ async def get_job(bot, home, job_id, *, local_only=False):
     return data.get('job') or dict(code=data.get('code', 'job_not_found'), error=data.get('error', 'Job not found'))
 
 
-async def create_bot_job(bot: str, name: str, schedule: str, prompt: str, deliver: str = 'local', timezone: str = 'UTC', provider: str = '', model: str = '', paused: bool = False, skills: list[str] | None = None, repeat: int | None = None, reasoning_effort: str = '', context_from: str | list[str] | None = None, continuation: dict | bool | None = None, dry_run: bool = True) -> dict:
+async def create_bot_job(bot: str, name: str, schedule: str, prompt: str, deliver: str = 'local', timezone: str = 'UTC', provider: str = '', model: str = '', paused: bool = False, skills: list[str] | None = None, repeat: int | None = None, reasoning_effort: str = '', context_from: str | list[str] | None = None, continuation: dict | bool | None = None, enabled_toolsets: list[str] | None = None, monitor: bool | None = None, wake_agent: bool | None = None, no_agent: bool | None = None, continuity: bool | None = None, dry_run: bool = True) -> dict:
     """Preview or create a profile-scoped routine using an existing API key."""
     bot, home = b._profile_home(bot)
     job = dict(name=name, schedule=schedule, prompt=prompt, deliver=deliver, timezone=timezone, paused=paused)
@@ -238,6 +269,13 @@ async def create_bot_job(bot: str, name: str, schedule: str, prompt: str, delive
     validated_continuation = _validate_continuation(continuation)
     if validated_continuation is not None:
         job['continuation'] = validated_continuation
+    validated_toolsets = _validate_enabled_toolsets(enabled_toolsets)
+    if validated_toolsets is not None:
+        job['enabled_toolsets'] = validated_toolsets
+    for _flag_name, _flag_val in (('monitor', monitor), ('wake_agent', wake_agent), ('no_agent', no_agent), ('continuity', continuity)):
+        _checked = _validate_optional_bool(_flag_name, _flag_val)
+        if _checked is not None:
+            job[_flag_name] = _checked
     validate_job(bot, job)
     resolved = resolve_schedule(schedule, timezone)
     preview = dict(bot=bot, job=job, destination=deliver, resolved_schedule=resolved, timezone=timezone, validation='valid', applied=False, **model_preview(home, job))
@@ -274,6 +312,8 @@ def _field_confirmed(key, expected, actual):
         return _normalize_repeat(actual) == _normalize_repeat(expected)
     if key == 'context_from':
         return _normalize_context_from(actual) == _normalize_context_from(expected)
+    if key == 'enabled_toolsets':
+        return isinstance(actual, list) and list(actual) == list(expected)
     return actual == expected
 
 
@@ -290,8 +330,8 @@ def verify_pin(result, expected):
     if isinstance(result.get('job'), dict) and (not result.get('error') or pin_dropped):
         actual = result['job']
         unconfirmed = [
-            k for k in ('reasoning_effort', 'context_from', 'continuation', 'repeat')
-            if k in expected and expected[k] not in (None, '') and not _field_confirmed(k, expected[k], actual.get(k))
+            k for k in ('reasoning_effort', 'context_from', 'continuation', 'repeat', 'enabled_toolsets', 'monitor', 'wake_agent', 'no_agent', 'continuity')
+            if k in expected and expected[k] is not None and expected[k] != '' and not _field_confirmed(k, expected[k], actual.get(k))
         ]
         if unconfirmed:
             result = dict(result, unconfirmed_fields=unconfirmed)
@@ -306,7 +346,7 @@ def verify_pin(result, expected):
     return result
 
 
-async def update_bot_job(bot: str, job_id: str, name: str | None = None, schedule: str | None = None, prompt: str | None = None, deliver: str | None = None, timezone: str | None = None, provider: str | None = None, model: str | None = None, clear_model_pin: bool = False, reasoning_effort: str | None = None, context_from: str | list[str] | None = None, repeat: int | None = None, continuation: dict | bool | None = None, dry_run: bool = True) -> dict:
+async def update_bot_job(bot: str, job_id: str, name: str | None = None, schedule: str | None = None, prompt: str | None = None, deliver: str | None = None, timezone: str | None = None, provider: str | None = None, model: str | None = None, clear_model_pin: bool = False, reasoning_effort: str | None = None, context_from: str | list[str] | None = None, repeat: int | None = None, continuation: dict | bool | None = None, enabled_toolsets: list[str] | None = None, monitor: bool | None = None, wake_agent: bool | None = None, no_agent: bool | None = None, continuity: bool | None = None, dry_run: bool = True) -> dict:
     """Preview a routine diff or patch it, including explicit model inheritance."""
     bot, home = b._profile_home(bot)
     before = await get_job(bot, home, job_id)
@@ -323,6 +363,11 @@ async def update_bot_job(bot: str, job_id: str, name: str | None = None, schedul
         patch['repeat'] = repeat
     if continuation is not None:
         patch['continuation'] = _validate_continuation(continuation)
+    if enabled_toolsets is not None:
+        patch['enabled_toolsets'] = _validate_enabled_toolsets(enabled_toolsets)
+    for _flag_name, _flag_val in (('monitor', monitor), ('wake_agent', wake_agent), ('no_agent', no_agent), ('continuity', continuity)):
+        if _flag_val is not None:
+            patch[_flag_name] = _validate_optional_bool(_flag_name, _flag_val)
     if clear_model_pin:
         if provider or model:
             raise b.BridgeError('Cannot pin and clear model together')
@@ -825,3 +870,108 @@ def resume_bot(bot: str, dry_run: bool = True) -> dict:
 def archive_bot(bot: str, reason: str = '', dry_run: bool = True) -> dict:
     """Park and mark a profile archived, preserving all profile data."""
     return lifecycle(bot, 'archive', reason, dry_run)
+
+
+async def rearm_bot_job(bot: str, job_id: str, schedule: str | None = None, dry_run: bool = False) -> dict:
+    """Re-arm a completed or disabled one-shot job via gateway update/resume."""
+    if type(dry_run) is not bool:
+        raise b.BridgeError('dry_run must be a boolean')
+    bot, home = b._profile_home(bot)
+    before = await get_job(bot, home, job_id)
+    if before.get('error') or before.get('code'):
+        return dict(w.redact(before), bot=bot, job_id=job_id, applied=False)
+    destination = before.get('deliver', 'local')
+    destination_allowed(bot, destination)
+    tz = before.get('timezone') or 'UTC'
+    patch = dict(enabled=True, paused=False, rearm=True)
+    resolved_schedule = None
+    if schedule is not None:
+        if not isinstance(schedule, str) or not schedule.strip():
+            raise b.BridgeError('schedule must be a non-empty string')
+        resolved_schedule = resolve_schedule(schedule, tz)
+        patch['schedule'] = schedule
+    if dry_run:
+        return dict(
+            bot=bot,
+            job_id=job_id,
+            before=w.redact(before),
+            patch=patch,
+            resolved_schedule=resolved_schedule,
+            destination=destination,
+            status='preview',
+            applied=False,
+        )
+    data = await v.api(bot, 'PATCH', '/api/jobs/' + quote(job_id, safe=''), payload=patch)
+    if not data.get('error'):
+        job_after = data.get('job') if isinstance(data.get('job'), dict) else {}
+        if job_after.get('enabled') is False or job_after.get('paused') is True:
+            resumed = await v.api(bot, 'POST', '/api/jobs/' + quote(job_id, safe='') + '/resume')
+            if not resumed.get('error'):
+                data = resumed
+    result = dict(
+        w.redact(data),
+        bot=bot,
+        job_id=job_id,
+        status='error' if data.get('error') else 'rearmed',
+        applied=not bool(data.get('error')),
+    )
+    return audit(bot, 'rearm_bot_job', result)
+
+
+def purge_test_bot(bot: str, confirm: bool = False, dry_run: bool = True) -> dict:
+    """Strictly guarded removal of disposable test bots (ega-test-*, test-*, qa-*, mcp-verify-*)."""
+    if type(confirm) is not bool:
+        raise b.BridgeError('confirm must be a boolean')
+    if type(dry_run) is not bool:
+        raise b.BridgeError('dry_run must be a boolean')
+    if not isinstance(bot, str) or not bot.strip():
+        raise b.BridgeError('Invalid bot name')
+    cleaned = bot.strip()
+    if not any(cleaned.startswith(prefix) for prefix in PURGE_ALLOWED_PREFIXES):
+        raise b.BridgeError(
+            'purge_test_bot only allows disposable test prefixes: '
+            + ', '.join(p + '*' for p in PURGE_ALLOWED_PREFIXES)
+        )
+    name, home = b._profile_home(cleaned)
+    if not any(name.startswith(prefix) for prefix in PURGE_ALLOWED_PREFIXES):
+        raise b.BridgeError('Resolved bot name is not an allowed disposable test prefix')
+    profiles_root = b.PROFILES.resolve()
+    resolved_home = home.resolve()
+    if home.is_symlink() or resolved_home == profiles_root or profiles_root not in resolved_home.parents:
+        raise b.BridgeError('Refusing to purge path outside profiles directory')
+    act = activity(name, home)
+    if act.get('in_flight') or act.get('enabled_jobs'):
+        return dict(
+            bot=name,
+            code='active_bot_refused',
+            error='Refusing to purge test bot with active in-flight runs or enabled cron jobs; stop/delete them first',
+            in_flight=act.get('in_flight', []),
+            enabled_jobs=act.get('enabled_jobs', []),
+            applied=False,
+        )
+    if dry_run:
+        return dict(
+            bot=name,
+            prefix_allowed=True,
+            profile_dir=str(home),
+            confirm_required=True,
+            in_flight=[],
+            enabled_jobs=[],
+            applied=False,
+        )
+    if not confirm:
+        return dict(
+            bot=name,
+            code='confirmation_required',
+            error='purge_test_bot requires confirm=True when dry_run=False',
+            applied=False,
+        )
+    shutil.rmtree(home)
+    unregistered = w.unregister_bot_from_policy(name)
+    w.record_audit(name, 'purge_test_bot', 'admin', outcome='success')
+    return dict(
+        bot=name,
+        purged=True,
+        unregistered=unregistered,
+        applied=True,
+    )

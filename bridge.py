@@ -2206,6 +2206,7 @@ for _tool_name, _tier in (
     ('create_bot_job', 'operate'), ('update_bot_job', 'operate'), ('delete_bot_job', 'operate'),
     ('pause_bot_job', 'operate'), ('resume_bot_job', 'operate'), ('run_bot_job', 'operate'),
     ('cancel_bot_job_run', 'operate'), ('get_bot_job_checkpoint', 'read'), ('set_bot_job_checkpoint', 'operate'),
+    ('rearm_bot_job', 'operate'), ('purge_test_bot', 'admin'),
     ('retry_job_delivery', 'operate'), ('list_bot_templates', 'read'),
     ('preview_bot_update', 'read'),
     ('pause_bot', 'operate'), ('resume_bot', 'operate'), ('archive_bot', 'admin'),
@@ -2347,6 +2348,16 @@ globals()['draft_skill_from_run'] = mcp.tool()(
         getattr(skill_drafts, 'draft_skill_from_run')))
 globals()['get_skill_draft'] = mcp.tool()(
     _govern('read')(getattr(skill_drafts, 'get_skill_draft')))
+
+for _tool_name, _tier in (
+    ('search_bot_sessions', 'read'),
+    ('review_pending_memory', 'operate'),
+    ('set_bot_subagent_config', 'operate'),
+    ('reset_bot_skills', 'operate'),
+    ('search_plugin_catalog', 'read'),
+    ('install_bot_plugin', 'operate'),
+):
+    globals()[_tool_name] = mcp.tool()(_govern(_tier)(getattr(wave6, _tool_name)))
 
 if __name__ == "__main__":
     if len(sys.argv) == 2 and sys.argv[1] == "--check":

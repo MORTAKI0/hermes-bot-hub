@@ -261,7 +261,7 @@ class YamlFallbackTests(_ProfileFixture):
 class UiMetaBuilderTests(_ProfileFixture):
     def test_schema_exposes_ui_meta_and_clear(self):
         tools = {t.name: t for t in asyncio.run(bridge.mcp.list_tools())}
-        self.assertEqual(len(tools), 127)
+        self.assertEqual(len(tools), 135)
         self.assertIn('ui_meta', tools['create_bot'].input_schema['properties'])
         self.assertIn('ui_meta', tools['update_bot'].input_schema['properties'])
         self.assertIn('clear', tools['set_bot_job_checkpoint'].input_schema['properties'])

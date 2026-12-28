@@ -574,11 +574,69 @@ def edit_skill(name, home, skill, content, expected_revision, dry_run, *, source
         return dict(result, applied=True, revision=revision)
 
 
+def lint_skill_markdown(content: str) -> list[str]:
+    """Advisory SKILL.md linter: frontmatter, name/description, size, secret patterns, headings."""
+    if not isinstance(content, str):
+        return []
+    warnings = []
+    stripped = content.lstrip()
+    if len(content) > 32_000:
+        warnings.append(f'SKILL.md is large ({len(content)} chars > 32000 recommended); consider splitting into resources')
+    fm_block = None
+    if stripped.startswith('---\n') or stripped.startswith('---\r\n'):
+        lines = stripped.splitlines()
+        end_idx = None
+        for idx in range(1, min(len(lines), 120)):
+            if lines[idx].strip() == '---':
+                end_idx = idx
+                break
+        if end_idx is None:
+            warnings.append('YAML frontmatter opening "---" has no closing "---"')
+        else:
+            fm_block = '\n'.join(lines[1:end_idx])
+    else:
+        warnings.append('Missing YAML frontmatter ("---" header with name and description)')
+    if fm_block is not None:
+        has_name = bool(re.search(r'^name\s*:\s*\S+', fm_block, re.MULTILINE))
+        has_desc = bool(re.search(r'^description\s*:\s*\S+', fm_block, re.MULTILINE))
+        if not has_name:
+            warnings.append('Frontmatter is missing required "name" field')
+        if not has_desc:
+            warnings.append('Frontmatter is missing recommended "description" field')
+    secret_patterns = (
+        (r'\bsk-[A-Za-z0-9_-]{16,}\b', 'Suspicious API key pattern (sk-...) detected in SKILL.md'),
+        (r'\bghp_[A-Za-z0-9]{20,}\b', 'Suspicious GitHub token pattern (ghp_...) detected in SKILL.md'),
+        (r'\bAKIA[0-9A-Z]{16}\b', 'Suspicious AWS access key pattern detected in SKILL.md'),
+        (r'-----BEGIN [A-Z ]*PRIVATE KEY-----', 'Private key header detected in SKILL.md'),
+        (r'\bBearer\s+[A-Za-z0-9._-]{20,}', 'Suspicious Bearer token detected in SKILL.md'),
+    )
+    for pattern, msg in secret_patterns:
+        if re.search(pattern, content):
+            warnings.append(msg)
+    in_fence = False
+    broken_headings = 0
+    for line in content.splitlines():
+        s = line.strip()
+        if s.startswith('```') or s.startswith('~~~'):
+            in_fence = not in_fence
+            continue
+        if in_fence:
+            continue
+        if re.match(r'^#{1,6}[^#\s]', line):
+            broken_headings += 1
+        elif re.match(r'^#{1,6}\s*$', line):
+            broken_headings += 1
+    if broken_headings:
+        warnings.append(f'Found {broken_headings} malformed markdown heading(s) (missing space or empty heading)')
+    return warnings[:15]
+
+
 def upsert_bot_skill(bot: str, skill: str, content: str, expected_revision: str = '', dry_run: bool = True) -> dict:
-    """Preview or write one skill document."""
+    """Preview or write one skill document, including advisory SKILL.md lint warnings."""
     validate_edit(expected_revision, dry_run)
     name, home = b._profile_home(bot)
-    return edit_skill(name, home, skill, content, expected_revision, dry_run)
+    result = edit_skill(name, home, skill, content, expected_revision, dry_run)
+    return dict(result, lint_warnings=lint_skill_markdown(content))
 
 
 def copy_bot_skill(source_bot: str, target_bot: str, skill: str, overwrite: bool = False, dry_run: bool = True, include_resources: bool = False) -> dict:
@@ -1091,6 +1149,7 @@ def get_bot_model_routing(bot: str) -> dict:
         fallback_providers=fallbacks(config),
         auxiliary=auxiliary,
         auxiliary_sources=auxiliary_sources,
+        subagent_routing=subagent_summary(config),
         revision=w.profile_revision(home),
         gateway_supported=dict(
             reasoning_effort='config_persisted' if reasoning_effort else 'unset',
@@ -1153,3 +1212,753 @@ def set_bot_auxiliary_model(bot: str, task: str, provider: str = 'auto', model: 
         return dict(task=task, before=before, after=route_summary(route))
 
     return edit_config(bot, expected_revision, dry_run, 'set_bot_auxiliary_model', update)
+
+
+# --- Hermes v1.1.2 Hub parity: subagent routing, session search, pending memory, skill reset, plugin catalog ---
+
+SAFE_PLUGIN_NAME_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$')
+MAX_SESSION_SNIPPET_CHARS = 300
+MAX_SESSION_TOTAL_CHARS = 8000
+MAX_PLUGIN_INSTALL_FILES = 50
+MAX_PLUGIN_FILE_BYTES = 1024 * 1024
+MAX_PLUGIN_TOTAL_BYTES = 4 * 1024 * 1024
+
+
+def subagent_summary(config):
+    sub = mapping(config.get('subagents')) if isinstance(config, dict) else {}
+    max_c = sub.get('max_concurrent')
+    max_t = sub.get('max_turns')
+    return dict(
+        provider=w.redact(sub.get('provider') or ''),
+        model=w.redact(sub.get('model') or ''),
+        reasoning_effort=w.redact(sub.get('reasoning_effort') or ''),
+        max_concurrent=max_c if type(max_c) is int else None,
+        max_turns=max_t if type(max_t) is int else None,
+    )
+
+
+def set_bot_subagent_config(
+    bot: str,
+    provider: str | None = None,
+    model: str | None = None,
+    reasoning_effort: str | None = None,
+    max_concurrent: int | None = None,
+    max_turns: int | None = None,
+    expected_revision: str = '',
+    dry_run: bool = True,
+) -> dict:
+    """Preview or update subagent routing and concurrency/turn limits in config.yaml."""
+    if all(v is None for v in (provider, model, reasoning_effort, max_concurrent, max_turns)):
+        raise b.BridgeError('At least one subagent setting must be provided')
+    if max_concurrent is not None and (type(max_concurrent) is not int or not (1 <= max_concurrent <= 16)):
+        raise b.BridgeError('max_concurrent must be an integer between 1 and 16')
+    if max_turns is not None and (type(max_turns) is not int or not (1 <= max_turns <= 200)):
+        raise b.BridgeError('max_turns must be an integer between 1 and 200')
+    validated_effort = None
+    if reasoning_effort is not None:
+        validated_effort = b._validate_reasoning_effort(reasoning_effort)
+
+    def update(name, config):
+        sub = config.get('subagents')
+        if sub is None:
+            sub = config['subagents'] = {}
+        if not isinstance(sub, dict):
+            raise b.BridgeError('Invalid subagents config')
+        before = subagent_summary(config)
+        eff_provider = provider if provider is not None else (sub.get('provider') or '')
+        eff_model = model if model is not None else (sub.get('model') or '')
+        if provider is not None and not isinstance(provider, str):
+            raise b.BridgeError('provider must be a string')
+        if model is not None and not isinstance(model, str):
+            raise b.BridgeError('model must be a string')
+        if (provider is not None or model is not None) and (eff_provider or eff_model):
+            if eff_provider and eff_model:
+                validate_pin(name, eff_provider, eff_model, '')
+            else:
+                w.validate_route(eff_provider, eff_model, '')
+        if provider is not None:
+            if provider == '':
+                sub.pop('provider', None)
+            else:
+                sub['provider'] = provider
+        if model is not None:
+            if model == '':
+                sub.pop('model', None)
+            else:
+                sub['model'] = model
+        if validated_effort is not None:
+            if validated_effort == '':
+                sub.pop('reasoning_effort', None)
+            else:
+                sub['reasoning_effort'] = validated_effort
+        if max_concurrent is not None:
+            sub['max_concurrent'] = max_concurrent
+        if max_turns is not None:
+            sub['max_turns'] = max_turns
+        return dict(before=before, after=subagent_summary(config))
+
+    return edit_config(bot, expected_revision, dry_run, 'set_bot_subagent_config', update)
+
+
+def _fts5_safe_query(query: str) -> str:
+    tokens = [tok.replace('"', '""') for tok in re.findall(r'\S+', query.strip())[:12]]
+    if not tokens:
+        return ''
+    return ' '.join(f'"{t}"' for t in tokens)
+
+
+def _clip_snippet(text: str, query: str) -> str:
+    if not isinstance(text, str):
+        return ''
+    cleaned = ' '.join(text.split())
+    if len(cleaned) <= MAX_SESSION_SNIPPET_CHARS:
+        return cleaned
+    idx = cleaned.lower().find(query.strip().lower())
+    if idx < 0:
+        return cleaned[:MAX_SESSION_SNIPPET_CHARS - 3] + '...'
+    start = max(0, idx - 80)
+    end = min(len(cleaned), start + MAX_SESSION_SNIPPET_CHARS - 6)
+    prefix = '...' if start > 0 else ''
+    suffix = '...' if end < len(cleaned) else ''
+    return prefix + cleaned[start:end] + suffix
+
+
+def search_bot_sessions(bot: str, query: str, limit: int = 10, include_archived: bool = False) -> dict:
+    """Read-only FTS5 cross-session search across state.db with LIKE fallback."""
+    if not isinstance(query, str) or not query.strip() or len(query) > 500:
+        raise b.BridgeError('query must be a non-empty string up to 500 characters')
+    if type(limit) is not int or not (1 <= limit <= 50):
+        raise b.BridgeError('limit must be an integer between 1 and 50')
+    if type(include_archived) is not bool:
+        raise b.BridgeError('include_archived must be a boolean')
+    name, home = b._profile_home(bot)
+    db_path = home / 'state.db'
+    if not db_path.is_file():
+        return dict(
+            bot=name,
+            query=w.redact(query),
+            results=[],
+            count=0,
+            limit=limit,
+            include_archived=include_archived,
+            search_mode='none',
+            truncated=False,
+            observed_at=w.now(),
+        )
+    rows = []
+    search_mode = 'like'
+    truncated = False
+    with b._read_sqlite(db_path) as db:
+        tables = {
+            r[0]: (r[1] or '')
+            for r in db.execute("SELECT name, sql FROM sqlite_master WHERE type IN ('table', 'view')").fetchall()
+        }
+        if 'messages' not in tables:
+            return dict(
+                bot=name,
+                query=w.redact(query),
+                results=[],
+                count=0,
+                limit=limit,
+                include_archived=include_archived,
+                search_mode='none',
+                truncated=False,
+                observed_at=w.now(),
+            )
+        msg_cols = {r[1] for r in db.execute('PRAGMA table_info(messages)').fetchall()}
+        ts_expr = 'm.timestamp' if 'timestamp' in msg_cols else ('m.created_at' if 'created_at' in msg_cols else "''")
+        role_expr = 'm.role' if 'role' in msg_cols else "''"
+        archive_join = ''
+        archive_where = ''
+        if not include_archived and 'sessions' in tables:
+            sess_cols = {r[1] for r in db.execute('PRAGMA table_info(sessions)').fetchall()}
+            if 'archived' in sess_cols:
+                archive_join = ' LEFT JOIN sessions s ON s.id = m.session_id '
+                archive_where = ' AND COALESCE(s.archived, 0) = 0 '
+            elif 'status' in sess_cols:
+                archive_join = ' LEFT JOIN sessions s ON s.id = m.session_id '
+                archive_where = " AND COALESCE(lower(s.status), 'active') != 'archived' "
+
+        fts_table = None
+        for tname in ('messages_fts', 'sessions_fts'):
+            if tname in tables and 'fts5' in tables[tname].lower():
+                fts_table = tname
+                break
+        if fts_table is None:
+            for tname, tsql in tables.items():
+                if 'fts5' in tsql.lower() and re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*', tname):
+                    fts_table = tname
+                    break
+
+        fts_ok = False
+        if fts_table is not None:
+            fts_q = _fts5_safe_query(query)
+            if fts_q:
+                try:
+                    fts_cols = {r[1] for r in db.execute(f'PRAGMA table_info({fts_table})').fetchall()}
+                    if fts_table == 'messages_fts' or 'content' in fts_cols:
+                        sql = (
+                            f"SELECT m.session_id, {role_expr} AS role, {ts_expr} AS ts, m.content "
+                            f"FROM {fts_table} f "
+                            f"JOIN messages m ON m.id = f.rowid "
+                            f"{archive_join} "
+                            f"WHERE {fts_table} MATCH ? {archive_where} "
+                            f"ORDER BY bm25({fts_table}), m.id DESC LIMIT ?"
+                        )
+                        rows = db.execute(sql, (fts_q, limit + 1)).fetchall()
+                        search_mode = 'fts5'
+                        fts_ok = True
+                except Exception:
+                    fts_ok = False
+
+        if not fts_ok:
+            escaped = query.strip().replace('\\', '\\\\').replace('%', '\\%').replace('_', '\\_')
+            sql = (
+                f"SELECT m.session_id, {role_expr} AS role, {ts_expr} AS ts, m.content "
+                f"FROM messages m {archive_join} "
+                f"WHERE m.content LIKE ? ESCAPE '\\' {archive_where} "
+                f"ORDER BY m.id DESC LIMIT ?"
+            )
+            rows = db.execute(sql, (f'%{escaped}%', limit + 1)).fetchall()
+            search_mode = 'like'
+
+    if len(rows) > limit:
+        truncated = True
+        rows = rows[:limit]
+    results = []
+    budget = MAX_SESSION_TOTAL_CHARS
+    for r in rows:
+        sid = w.redact(str(r[0] or ''))
+        role = w.redact(str(r[1] or ''))
+        ts = w.redact(str(r[2] or '')) if r[2] is not None else ''
+        snippet = w.redact(_clip_snippet(str(r[3] or ''), query))
+        if len(snippet) > budget:
+            truncated = True
+            break
+        budget -= len(snippet)
+        results.append(dict(
+            session_id=sid,
+            role=role,
+            timestamp=ts,
+            snippet=snippet,
+            match_source=search_mode,
+        ))
+    return dict(
+        bot=name,
+        query=w.redact(query),
+        results=results,
+        count=len(results),
+        limit=limit,
+        include_archived=include_archived,
+        search_mode=search_mode,
+        truncated=truncated,
+        observed_at=w.now(),
+    )
+
+
+def _pending_memory_files(home):
+    found = []
+    for folder_name in ('memories', 'memory'):
+        folder = home / folder_name
+        if not folder.is_dir() or folder.is_symlink():
+            continue
+        for entry in sorted(folder.iterdir()):
+            if entry.is_symlink() or not entry.is_file():
+                continue
+            if entry.name == 'pending_memory.json' or (entry.name.startswith('pending') and entry.name.endswith('.json')):
+                found.append(entry)
+    return found
+
+
+def _load_pending_memory_items(home):
+    items = []
+    for path in _pending_memory_files(home):
+        try:
+            raw = path.read_text(encoding='utf-8')
+            data = json.loads(raw)
+        except (OSError, ValueError):
+            continue
+        if isinstance(data, list):
+            raw_list = data
+            container = 'list'
+            wrapper_key = None
+        elif isinstance(data, dict):
+            if isinstance(data.get('items'), list):
+                raw_list = data['items']
+                container = 'dict'
+                wrapper_key = 'items'
+            elif isinstance(data.get('pending'), list):
+                raw_list = data['pending']
+                container = 'dict'
+                wrapper_key = 'pending'
+            elif data.get('content') is not None:
+                raw_list = [data]
+                container = 'single'
+                wrapper_key = None
+            else:
+                continue
+        else:
+            continue
+        for idx, entry in enumerate(raw_list):
+            if not isinstance(entry, dict):
+                continue
+            item_id = str(entry.get('id') or entry.get('item_id') or f'{path.stem}-{idx}')
+            target = entry.get('target') or 'MEMORY.md'
+            if target not in MEMORY_FILES:
+                target = 'MEMORY.md'
+            content = str(entry.get('content') or entry.get('text') or '')
+            items.append(dict(
+                id=item_id,
+                target=target,
+                content=content,
+                reason=str(entry.get('reason') or ''),
+                created_at=str(entry.get('created_at') or ''),
+                source_file=path.name,
+                _path=path,
+                _container=container,
+                _wrapper_key=wrapper_key,
+                _raw_data=data,
+                _raw_index=idx,
+            ))
+    return items
+
+
+def _remove_pending_item(match):
+    path = match['_path']
+    container = match['_container']
+    raw_data = match['_raw_data']
+    idx = match['_raw_index']
+    if container == 'single':
+        path.unlink(missing_ok=True)
+        return
+    if container == 'list':
+        remaining = [item for i, item in enumerate(raw_data) if i != idx]
+        if not remaining:
+            path.unlink(missing_ok=True)
+        else:
+            b._atomic_write_text(path, json.dumps(remaining, indent=2) + '\n', 0o600)
+        return
+    key = match['_wrapper_key']
+    updated = dict(raw_data)
+    updated[key] = [item for i, item in enumerate(raw_data[key]) if i != idx]
+    if not updated[key]:
+        path.unlink(missing_ok=True)
+    else:
+        b._atomic_write_text(path, json.dumps(updated, indent=2) + '\n', 0o600)
+
+
+def review_pending_memory(bot: str, action: str = 'list', item_id: str | None = None, dry_run: bool = True) -> dict:
+    """List, approve, or reject queued pending memory entries safely."""
+    if action not in ('list', 'approve', 'reject'):
+        raise b.BridgeError("action must be 'list', 'approve', or 'reject'")
+    if type(dry_run) is not bool:
+        raise b.BridgeError('dry_run must be a boolean')
+    if action in ('approve', 'reject'):
+        if not isinstance(item_id, str) or not item_id.strip() or len(item_id) > 128:
+            raise b.BridgeError('item_id is required for approve/reject')
+    name, home = b._profile_home(bot)
+
+    def _public_item(it):
+        return dict(
+            id=w.redact(it['id']),
+            target=it['target'],
+            content=w.redact(it['content'][:2000]),
+            reason=w.redact(it['reason'][:300]),
+            created_at=w.redact(it['created_at']),
+            source_file=it['source_file'],
+        )
+
+    if action == 'list':
+        all_items = _load_pending_memory_items(home)
+        shown = [_public_item(it) for it in all_items[:50]]
+        return dict(
+            bot=name,
+            action='list',
+            items=shown,
+            count=len(shown),
+            total=len(all_items),
+            truncated=len(all_items) > 50,
+            observed_at=w.now(),
+        )
+
+    with nullcontext() if dry_run else b._profile_write_lock(home):
+        all_items = _load_pending_memory_items(home)
+        match = next((it for it in all_items if it['id'] == item_id), None)
+        if match is None:
+            return dict(
+                bot=name,
+                action=action,
+                item_id=item_id,
+                code='pending_item_not_found',
+                error='Pending memory item not found',
+                applied=False,
+            )
+        if dry_run:
+            return dict(
+                bot=name,
+                action=action,
+                item_id=item_id,
+                target=match['target'],
+                item=_public_item(match),
+                applied=False,
+            )
+        if action == 'reject':
+            _remove_pending_item(match)
+            w.record_audit(name, 'review_pending_memory:reject', 'operate', outcome='success')
+            return dict(bot=name, action='reject', item_id=item_id, target=match['target'], applied=True)
+        # approve
+        validate_content(match['content'], allow_empty=False)
+        target = match['target']
+        with directory(home, 'memories') as parent:
+            files = memory_files(parent)
+            previous = w.revision_for(files)
+            private_snapshot('memory_revisions', (name,), previous, files)
+            existing = files.get(target) or ''
+            sep = '\n\n' if existing and not existing.endswith('\n\n') else ('' if not existing else '')
+            if existing and not existing.endswith('\n'):
+                sep = '\n\n'
+            elif existing and existing.endswith('\n') and not existing.endswith('\n\n'):
+                sep = '\n'
+            new_content = existing + sep + match['content'].strip() + '\n'
+            if parent is None:
+                with directory(home, 'memories', create=True) as new_parent:
+                    b._atomic_write_text(new_parent / target, new_content, 0o600)
+            else:
+                os.chmod(parent, 0o700)
+                b._atomic_write_text(parent / target, new_content, 0o600)
+            files[target] = new_content
+            after_rev = w.revision_for(files)
+        _remove_pending_item(match)
+        audit(name, 'review_pending_memory:approve', previous, after_rev)
+        return dict(
+            bot=name,
+            action='approve',
+            item_id=item_id,
+            target=target,
+            applied=True,
+            previous_revision=previous,
+            memory_revision=after_rev,
+        )
+
+
+def reset_bot_skills(bot: str, skill_name: str | None = None, dry_run: bool = True) -> dict:
+    """Preview or reset stuck bundled skills and corrupted disabled_skills overrides."""
+    if type(dry_run) is not bool:
+        raise b.BridgeError('dry_run must be a boolean')
+    target_skill = None
+    if skill_name is not None:
+        if not isinstance(skill_name, str) or not skill_name.strip():
+            raise b.BridgeError('Invalid skill_name')
+        skill_parts(skill_name.strip())
+        target_skill = skill_name.strip()
+    name, home = b._profile_home(bot)
+    with nullcontext() if dry_run else b._profile_write_lock(home):
+        config = load_config(home)
+        before_disabled = _disabled_skills_from_config(config)
+        skills_cfg = config.get('skills')
+        corrupted = (
+            (skills_cfg is not None and not isinstance(skills_cfg, dict))
+            or (isinstance(skills_cfg, dict) and 'disabled_skills' in skills_cfg and not isinstance(skills_cfg.get('disabled_skills'), list))
+            or ('disabled_skills' in config and not isinstance(config.get('disabled_skills'), list))
+        )
+        if target_skill is not None:
+            after_disabled = [s for s in before_disabled if s != target_skill]
+            cleared = [s for s in before_disabled if s == target_skill]
+        else:
+            after_disabled = []
+            cleared = list(before_disabled)
+
+        marker_paths = []
+        skills_dir = home / 'skills'
+        if skills_dir.is_dir() and not skills_dir.is_symlink():
+            if target_skill is not None:
+                cand = skills_dir / target_skill / '.disabled'
+                if cand.is_file() and not cand.is_symlink():
+                    marker_paths.append(cand)
+            else:
+                for p in skills_dir.rglob('.disabled'):
+                    if p.is_file() and not p.is_symlink():
+                        marker_paths.append(p)
+
+        result = dict(
+            bot=name,
+            skill_name=target_skill,
+            before_disabled=before_disabled,
+            after_disabled=after_disabled,
+            cleared_skills=cleared,
+            corrupted_override_repaired=corrupted,
+            cleared_markers=[str(p.relative_to(home)) for p in marker_paths],
+            revision=w.profile_revision(home),
+            applied=False,
+        )
+        if dry_run:
+            return result
+        previous = w.snapshot(home)
+        if not isinstance(config.get('skills'), dict):
+            config['skills'] = {}
+        config['skills']['disabled'] = list(after_disabled)
+        if 'disabled_skills' in config['skills']:
+            config['skills']['disabled_skills'] = list(after_disabled)
+        config.pop('disabled_skills', None)
+        b._atomic_write_text(home / 'config.yaml', wave3.dump_yaml(config), 0o600)
+        for mp in marker_paths:
+            mp.unlink(missing_ok=True)
+        revision = w.profile_revision(home)
+        audit(name, 'reset_bot_skills', previous, revision)
+        return dict(result, applied=True, previous_revision=previous, revision=revision)
+
+
+def _plugin_catalog_roots():
+    roots = []
+    env_dir = os.environ.get('HERMES_PLUGIN_CATALOG_DIR')
+    if env_dir:
+        roots.append(Path(env_dir))
+    roots.extend([
+        b.HERMES_AGENT / 'plugin-catalog',
+        b.HOME / '.hermes' / 'plugin-catalog',
+        Path(__file__).resolve().parent / 'plugin-catalog',
+    ])
+    seen = set()
+    existing = []
+    for r in roots:
+        try:
+            resolved = r.resolve()
+        except OSError:
+            continue
+        if resolved in seen or not resolved.is_dir():
+            continue
+        seen.add(resolved)
+        existing.append(resolved)
+    return existing
+
+
+def _parse_plugin_manifest(plugin_dir: Path):
+    name = plugin_dir.name
+    meta = dict(name=name, category='general', description='', version='', tags=[])
+    for fname in ('plugin.json', 'manifest.json'):
+        fpath = plugin_dir / fname
+        if fpath.is_file() and not fpath.is_symlink() and fpath.stat().st_size <= 64 * 1024:
+            try:
+                data = json.loads(fpath.read_text(encoding='utf-8'))
+                if isinstance(data, dict):
+                    meta['name'] = str(data.get('name') or name)
+                    meta['category'] = str(data.get('category') or 'general')
+                    meta['description'] = str(data.get('description') or '')
+                    meta['version'] = str(data.get('version') or '')
+                    if isinstance(data.get('tags'), list):
+                        meta['tags'] = [str(t) for t in data['tags'][:10]]
+                    return meta
+            except (OSError, ValueError):
+                pass
+    for fname in ('plugin.yaml', 'plugin.yml'):
+        fpath = plugin_dir / fname
+        if fpath.is_file() and not fpath.is_symlink() and fpath.stat().st_size <= 64 * 1024:
+            try:
+                raw = fpath.read_text(encoding='utf-8')
+                if _pyyaml is not None:
+                    data = _pyyaml.safe_load(raw)
+                else:
+                    data = {}
+                    for line in raw.splitlines():
+                        if ':' in line and not line.lstrip().startswith('#'):
+                            k, v = line.split(':', 1)
+                            data[k.strip()] = _yaml_scalar(v)
+                if isinstance(data, dict):
+                    meta['name'] = str(data.get('name') or name)
+                    meta['category'] = str(data.get('category') or 'general')
+                    meta['description'] = str(data.get('description') or '')
+                    meta['version'] = str(data.get('version') or '')
+                    return meta
+            except Exception:
+                pass
+    readme = plugin_dir / 'README.md'
+    if readme.is_file() and not readme.is_symlink() and readme.stat().st_size <= 64 * 1024:
+        try:
+            for line in readme.read_text(encoding='utf-8').splitlines():
+                s = line.strip().lstrip('#').strip()
+                if s:
+                    meta['description'] = s[:200]
+                    break
+        except OSError:
+            pass
+    return meta
+
+
+def _scan_plugin_catalog():
+    roots = _plugin_catalog_roots()
+    if not roots:
+        return [], False
+    entries = []
+    seen_names = set()
+    for root in roots:
+        for child in sorted(root.iterdir()):
+            if child.is_symlink() or not child.is_dir() or child.name.startswith('.'):
+                continue
+            if not SAFE_PLUGIN_NAME_RE.fullmatch(child.name):
+                continue
+            if child.name in seen_names:
+                continue
+            seen_names.add(child.name)
+            meta = _parse_plugin_manifest(child)
+            meta['id'] = child.name
+            meta['source'] = str(root)
+            meta['_dir'] = child
+            entries.append(meta)
+    return entries, True
+
+
+def search_plugin_catalog(query: str = '', category: str | None = None, limit: int = 20) -> dict:
+    """Search the local Hermes plugin-catalog/ directory (read-only)."""
+    if not isinstance(query, str) or len(query) > 200:
+        raise b.BridgeError('query must be a string up to 200 characters')
+    if category is not None and (not isinstance(category, str) or len(category) > 64):
+        raise b.BridgeError('category must be a string up to 64 characters')
+    if type(limit) is not int or not (1 <= limit <= 100):
+        raise b.BridgeError('limit must be an integer between 1 and 100')
+    entries, available = _scan_plugin_catalog()
+    if not available:
+        return dict(
+            catalog_available=False,
+            query=w.redact(query),
+            category=category,
+            plugins=[],
+            count=0,
+            total=0,
+            note='No local plugin-catalog/ directory found on this host',
+            observed_at=w.now(),
+        )
+    q = query.strip().lower()
+    cat = category.strip().lower() if category else None
+    matched = []
+    for e in entries:
+        if cat and e['category'].lower() != cat:
+            continue
+        haystack = ' '.join([e['id'], e['name'], e['description'], e['category'], ' '.join(e.get('tags', []))]).lower()
+        if q and q not in haystack:
+            continue
+        matched.append(dict(
+            id=e['id'],
+            name=w.redact(e['name']),
+            category=w.redact(e['category']),
+            description=w.redact(e['description'][:300]),
+            version=w.redact(e['version']),
+            tags=w.redact(e.get('tags', [])),
+        ))
+    return dict(
+        catalog_available=True,
+        query=w.redact(query),
+        category=category,
+        plugins=matched[:limit],
+        count=min(len(matched), limit),
+        total=len(matched),
+        truncated=len(matched) > limit,
+        observed_at=w.now(),
+    )
+
+
+def _collect_safe_plugin_files(source_dir: Path):
+    files = []
+    total_bytes = 0
+    for root, dirs, filenames in os.walk(source_dir, followlinks=False):
+        dirs[:] = sorted(d for d in dirs if not d.startswith('.') and not (Path(root) / d).is_symlink())
+        for fname in sorted(filenames):
+            if fname.startswith('.'):
+                continue
+            fpath = Path(root) / fname
+            if fpath.is_symlink() or not fpath.is_file():
+                continue
+            if FORBIDDEN_RESOURCE_NAME_RE.search(fname):
+                continue
+            size = fpath.stat().st_size
+            if size > MAX_PLUGIN_FILE_BYTES:
+                raise b.BridgeError(f'Plugin file exceeds size limit: {fname}')
+            total_bytes += size
+            if total_bytes > MAX_PLUGIN_TOTAL_BYTES:
+                raise b.BridgeError('Plugin package exceeds total size limit')
+            rel = fpath.relative_to(source_dir)
+            files.append((rel, fpath.read_bytes()))
+            if len(files) > MAX_PLUGIN_INSTALL_FILES:
+                raise b.BridgeError('Plugin package exceeds file count limit')
+    return files
+
+
+def install_bot_plugin(bot: str, plugin_name: str, dry_run: bool = True) -> dict:
+    """Safely preview or install a static plugin from the local plugin catalog without executing code."""
+    if type(dry_run) is not bool:
+        raise b.BridgeError('dry_run must be a boolean')
+    if not isinstance(plugin_name, str) or not SAFE_PLUGIN_NAME_RE.fullmatch(plugin_name.strip()):
+        raise b.BridgeError('Invalid plugin_name')
+    pid = plugin_name.strip()
+    name, home = b._profile_home(bot)
+    entries, available = _scan_plugin_catalog()
+    if not available:
+        return dict(
+            bot=name,
+            plugin_name=pid,
+            code='catalog_unavailable',
+            error='No local plugin-catalog/ directory found on this host',
+            applied=False,
+        )
+    match = next((e for e in entries if e['id'] == pid or e['name'] == pid), None)
+    if match is None:
+        return dict(
+            bot=name,
+            plugin_name=pid,
+            code='plugin_not_found',
+            error=f'Plugin {pid!r} not found in local plugin catalog',
+            applied=False,
+        )
+    files = _collect_safe_plugin_files(match['_dir'])
+    target_dir = home / 'plugins' / match['id']
+    manifest_summary = dict(
+        id=match['id'],
+        name=w.redact(match['name']),
+        category=w.redact(match['category']),
+        version=w.redact(match['version']),
+        description=w.redact(match['description'][:300]),
+    )
+    if dry_run:
+        return dict(
+            bot=name,
+            plugin_name=match['id'],
+            manifest=manifest_summary,
+            file_count=len(files),
+            files=[str(rel) for rel, _ in files[:25]],
+            target_dir=str(target_dir),
+            will_register_in_config=True,
+            applied=False,
+        )
+    with b._profile_write_lock(home):
+        previous = w.snapshot(home)
+        target_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        for rel, data in files:
+            dest = target_dir / rel
+            dest.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+            dest.write_bytes(data)
+            os.chmod(dest, 0o600)
+        config = load_config(home)
+        plugins_cfg = config.get('plugins')
+        if not isinstance(plugins_cfg, dict):
+            plugins_cfg = config['plugins'] = {}
+        enabled = plugins_cfg.get('enabled')
+        if not isinstance(enabled, list):
+            enabled = []
+        if match['id'] not in enabled:
+            enabled.append(match['id'])
+        plugins_cfg['enabled'] = enabled
+        disabled = plugins_cfg.get('disabled')
+        if isinstance(disabled, list) and match['id'] in disabled:
+            plugins_cfg['disabled'] = [d for d in disabled if d != match['id']]
+        b._atomic_write_text(home / 'config.yaml', wave3.dump_yaml(config), 0o600)
+        revision = w.profile_revision(home)
+        audit(name, 'install_bot_plugin', previous, revision)
+    return dict(
+        bot=name,
+        plugin_name=match['id'],
+        manifest=manifest_summary,
+        file_count=len(files),
+        installed_dir=str(target_dir),
+        applied=True,
+        previous_revision=previous,
+        revision=revision,
+    )

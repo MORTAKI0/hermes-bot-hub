@@ -118,7 +118,7 @@ class BotInspectorTests(unittest.TestCase):
 
     def test_mcp_catalog_includes_inspect_bot(self):
         tools = asyncio.run(bridge.mcp.list_tools())
-        self.assertEqual(len(tools), 127)
+        self.assertEqual(len(tools), 135)
         names = {t.name for t in tools}
         self.assertIn('inspect_bot', names)
 
