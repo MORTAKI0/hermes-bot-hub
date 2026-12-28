@@ -1,0 +1,78 @@
+name: CI
+
+on:
+  push:
+    branches: [main, develop]
+  pull_request:
+    branches: [main, develop]
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+          cache: pip
+
+      - name: Install dependencies
+        run: python -m pip install --upgrade pip && pip install mcp pyyaml httpx pytest pytest-xdist
+
+      - name: Syntax check
+        run: python -m py_compile *.py
+
+      - name: Verify MCP tool catalog
+        run: |
+          python - <<'PY'
+          import asyncio, bridge
+          tools = asyncio.run(bridge.mcp.list_tools())
+          print(f"Registered MCP tools: {len(tools)}")
+          assert len(tools) >= 122, f"Expected >= 122 tools, got {len(tools)}"
+          PY
+
+      - name: Run unit test suite (parallel)
+        run: |
+          pytest -n auto -q \
+            test_wave1.py \
+            test_wave2.py \
+            test_wave3.py \
+            test_wave4.py \
+            test_wave5.py \
+            test_wave6.py \
+            test_wave7.py \
+            test_wave8.py \
+            test_wave9.py \
+            test_wave10.py \
+            test_wave11.py \
+            test_config_bundles.py \
+            test_capabilities.py \
+            test_mcp_connectors.py \
+            test_job_preview.py \
+            test_event_triggers.py \
+            test_script_jobs.py \
+            test_workflow_recipes.py \
+            test_clone_canary.py \
+            test_commitments.py \
+            test_context_audit.py \
+            test_delivery_canary.py \
+            test_external_heartbeat.py \
+            test_fleet_audit.py \
+            test_goal_blockers.py \
+            test_goals.py \
+            test_kanban_governance.py \
+            test_launch_readiness.py \
+            test_onboarding_progress.py \
+            test_plugin_updates.py \
+            test_replay_lab.py \
+            test_run_budgets.py \
+            test_run_timeline.py \
+            test_skill_drafts.py \
+            test_usage_attribution.py \
+            test_review_fixes.py \
+            test_readonly_sqlite.py
