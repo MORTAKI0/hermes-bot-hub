@@ -40,10 +40,17 @@ STORE_NAME = 'config_bundles.db'
 SNAPSHOT_GROUP = 'config_bundle_snapshots'
 LOCK_NAME = 'config_bundles.lock'
 
+MAX_MCP_CONNECTORS = 32
 ALLOWED_BUNDLE_KEYS = frozenset({
-    'soul', 'description', 'skills', 'skills_delete', 'routes', 'tools', 'schedules',
+    'title', 'avatar', 'soul', 'description', 'skills', 'skills_delete',
+    'routes', 'tools', 'mcp_connectors', 'schedules',
 })
 ROUTE_KEYS = frozenset({'provider', 'model', 'base_url'})
+PRIMARY_ROUTE_KEYS = frozenset({'provider', 'model', 'base_url', 'reasoning_effort', 'service_tier'})
+MCP_CONNECTOR_KEYS = frozenset({
+    'transport', 'command', 'args', 'url', 'env_refs', 'header_refs',
+    'enabled', 'tools_include', 'tools_exclude', 'platforms',
+})
 ROUTE_TOP_KEYS = frozenset({'primary', 'fallbacks', 'auxiliary'})
 TOOL_KEYS = frozenset({'enabled_toolsets', 'platform_toolsets', 'disabled_toolsets'})
 JOB_FIELDS = frozenset({
@@ -130,6 +137,8 @@ def _forbidden_key(key):
         return True
     if any(part in lowered for part in FORBIDDEN_PARTS):
         return True
+    if lowered == 'env_refs':
+        return False
     if lowered.startswith('.env') or lowered.startswith('env_') or lowered == 'env':
         return True
     if lowered.startswith('auth_') or lowered.endswith('_auth'):
@@ -242,11 +251,13 @@ def _normalize_toolset_list(value, field):
     return out
 
 
-def _normalize_route_entry(entry, *, allow_auto=False):
+def _normalize_route_entry(entry, *, allow_auto=False, allow_options=False):
     if not isinstance(entry, dict):
         _error('Route entries must be objects')
-    if set(entry) - ROUTE_KEYS:
-        _error('Route entries accept only provider, model, and base_url')
+    allowed_keys = PRIMARY_ROUTE_KEYS if allow_options else ROUTE_KEYS
+    if set(entry) - allowed_keys:
+        _error('Route entries accept only provider, model, and base_url'
+               + (' (plus reasoning_effort, service_tier on primary)' if allow_options else ''))
     provider = entry.get('provider')
     model = entry.get('model')
     base_url = entry.get('base_url', '')
@@ -264,6 +275,69 @@ def _normalize_route_entry(entry, *, allow_auto=False):
     out = dict(provider=provider, model=model)
     if 'base_url' in entry:
         out['base_url'] = base_url
+    if allow_options and 'reasoning_effort' in entry:
+        try:
+            out['reasoning_effort'] = b._validate_reasoning_effort(entry['reasoning_effort'])
+        except b.BridgeError as exc:
+            _error(str(exc))
+    if allow_options and 'service_tier' in entry:
+        try:
+            out['service_tier'] = b._validate_service_tier(entry['service_tier'])
+        except b.BridgeError as exc:
+            _error(str(exc))
+    return out
+
+
+def _normalize_mcp_connector(server_name, spec):
+    if not isinstance(server_name, str):
+        _error('Invalid mcp_connectors server name')
+    try:
+        mcp_connectors._validate_server_name(server_name)
+    except b.BridgeError as exc:
+        _error(str(exc))
+    if not isinstance(spec, dict):
+        _error('mcp_connectors entries must be objects')
+    if set(spec) - MCP_CONNECTOR_KEYS:
+        _error('mcp_connectors entry contains unsupported fields')
+    enabled = spec.get('enabled', False)
+    if type(enabled) is not bool:
+        _error('mcp_connectors enabled must be a boolean')
+    try:
+        chosen = mcp_connectors._validate_transport(
+            spec.get('transport', ''), spec.get('command', ''), spec.get('url', ''),
+        )
+        if chosen == 'http':
+            validated_url = mcp_connectors._validate_url(spec.get('url', ''))
+            validated_command = ''
+            validated_args = []
+        else:
+            validated_command = mcp_connectors._validate_command(spec.get('command', ''))
+            validated_args = mcp_connectors._validate_args(spec.get('args'))
+            validated_url = ''
+        validated_env = mcp_connectors._validate_env_refs(spec.get('env_refs'))
+        validated_headers = mcp_connectors._validate_header_refs(spec.get('header_refs'), chosen)
+        include = mcp_connectors._validate_patterns(spec.get('tools_include'), 'tools_include')
+        exclude = mcp_connectors._validate_patterns(spec.get('tools_exclude'), 'tools_exclude')
+        platforms = mcp_connectors._validate_platforms(spec.get('platforms'))
+    except b.BridgeError as exc:
+        _error(str(exc))
+    if enabled and not mcp_connectors._is_restricted(include):
+        _error('Enabled MCP connectors require a non-empty scoped tools_include filter without universal wildcards')
+    out = dict(
+        transport=chosen,
+        enabled=enabled,
+        env_refs=validated_env,
+        tools_include=include,
+        tools_exclude=exclude,
+    )
+    if chosen == 'http':
+        out['url'] = validated_url
+        out['header_refs'] = validated_headers
+    else:
+        out['command'] = validated_command
+        out['args'] = validated_args
+    if platforms is not None:
+        out['platforms'] = platforms
     return out
 
 
@@ -417,9 +491,20 @@ def _normalize_bundle(bundle):
         _error('Bundle is too large')
     _validate_json_tree(bundle)
     if set(bundle) - ALLOWED_BUNDLE_KEYS:
-        _error('Bundle contains unsupported fields; allowed: description, routes, schedules, '
-               'skills, skills_delete, soul, tools')
+        _error('Bundle contains unsupported fields; allowed: avatar, description, '
+               'mcp_connectors, routes, schedules, skills, skills_delete, soul, title, tools')
     normalized = {}
+    if 'title' in bundle:
+        if not isinstance(bundle['title'], str) or not bundle['title'].strip():
+            _error('title must be a non-empty string')
+        if len(bundle['title'].strip()) > b.MAX_TITLE_CHARS or '\n' in bundle['title']:
+            _error(f'title must be a single-line string of at most {b.MAX_TITLE_CHARS} characters')
+        normalized['title'] = bundle['title'].strip()
+    if 'avatar' in bundle:
+        try:
+            normalized['avatar'] = b._validate_avatar(bundle['avatar'])
+        except b.BridgeError as exc:
+            _error(str(exc))
     if 'soul' in bundle:
         if not isinstance(bundle['soul'], str):
             _error('soul must be a string')
@@ -473,7 +558,7 @@ def _normalize_bundle(bundle):
             _error('Routes accept only primary, fallbacks, and auxiliary')
         norm_routes = {}
         if 'primary' in routes:
-            norm_routes['primary'] = _normalize_route_entry(routes['primary'])
+            norm_routes['primary'] = _normalize_route_entry(routes['primary'], allow_options=True)
         if 'fallbacks' in routes:
             fallbacks = routes['fallbacks']
             if not isinstance(fallbacks, list) or len(fallbacks) > MAX_FALLBACKS:
@@ -548,6 +633,14 @@ def _normalize_bundle(bundle):
                 seen_ids.add(item['id'])
             norm_jobs.append(item)
         normalized['schedules'] = norm_jobs
+    if 'mcp_connectors' in bundle:
+        connectors = bundle['mcp_connectors']
+        if not isinstance(connectors, dict) or len(connectors) > MAX_MCP_CONNECTORS:
+            _error(f'mcp_connectors must be an object of at most {MAX_MCP_CONNECTORS} servers')
+        norm_connectors = {}
+        for srv_name, spec in connectors.items():
+            norm_connectors[srv_name] = _normalize_mcp_connector(srv_name, spec)
+        normalized['mcp_connectors'] = norm_connectors
     return normalized
 
 
@@ -1096,11 +1189,40 @@ def _safe_route_summary(route):
     }
 
 
+def _mcp_connectors_summary(config):
+    servers = config.get('mcp_servers') if isinstance(config, dict) else None
+    if not isinstance(servers, dict):
+        return {}
+    out = {}
+    for srv_name, entry in servers.items():
+        if len(out) >= MAX_MCP_CONNECTORS:
+            break
+        if not isinstance(srv_name, str) or not isinstance(entry, dict):
+            continue
+        surface = mcp_connectors._connector_surface(entry, config, srv_name, exists=True)
+        out[mcp_connectors._safe_name(srv_name, 64)] = {
+            'enabled': bool(surface.get('enabled')),
+            'transport': surface.get('transport'),
+            'restricted': bool(surface.get('restricted')),
+            'tools_filter': surface.get('tools_filter'),
+            'credential_refs': surface.get('credential_refs', []),
+        }
+    return out
+
+
 def _route_summary(config):
     try:
         primary = _safe_route_summary(w.config_route(config))
     except Exception:
         primary = {'provider': '', 'model': '', 'base_url': ''}
+    raw_model = config.get('model') if isinstance(config, dict) else None
+    if isinstance(raw_model, dict):
+        re_val = raw_model.get('reasoning_effort')
+        if isinstance(re_val, str) and re_val.strip():
+            primary['reasoning_effort'] = _safe_text(re_val.strip().lower(), 32)
+        st_val = raw_model.get('service_tier')
+        if isinstance(st_val, str) and st_val.strip():
+            primary['service_tier'] = _safe_text(st_val.strip().lower(), 32)
     fallbacks = []
     try:
         for key in ('fallback_providers', 'fallback_model'):
@@ -1316,8 +1438,43 @@ def _build_plan(name, home, normalized, before_state=None):
 
     if 'description' in normalized:
         meta_after['description'] = normalized['description'].strip()
-        if meta_after != meta_before:
-            target_files['profile.yaml'] = _serialize_yaml(meta_after, 'profile metadata')
+    if 'title' in normalized:
+        meta_after['display_name'] = normalized['title']
+        ui_meta = meta_after.get('ui_meta')
+        if not isinstance(ui_meta, dict):
+            ui_meta = {}
+        bots_meta = ui_meta.get('hermes-bots')
+        if not isinstance(bots_meta, dict):
+            bots_meta = {}
+        bots_meta['title'] = normalized['title']
+        ui_meta['hermes-bots'] = bots_meta
+        meta_after['ui_meta'] = ui_meta
+    if 'avatar' in normalized:
+        ui_meta = meta_after.get('ui_meta')
+        if not isinstance(ui_meta, dict):
+            ui_meta = {}
+        bots_meta = ui_meta.get('hermes-bots')
+        if not isinstance(bots_meta, dict):
+            bots_meta = {}
+        per_bot = bots_meta.get(name)
+        if not isinstance(per_bot, dict):
+            per_bot = {}
+        av = normalized['avatar']
+        if av:
+            bots_meta['avatar'] = dict(av)
+            per_bot['avatar'] = dict(av)
+            bots_meta[name] = per_bot
+        else:
+            bots_meta.pop('avatar', None)
+            per_bot.pop('avatar', None)
+            if per_bot:
+                bots_meta[name] = per_bot
+            else:
+                bots_meta.pop(name, None)
+        ui_meta['hermes-bots'] = bots_meta
+        meta_after['ui_meta'] = ui_meta
+    if meta_after != meta_before:
+        target_files['profile.yaml'] = _serialize_yaml(meta_after, 'profile metadata')
     if 'soul' in normalized:
         if normalized['soul'] != before_state['files']['SOUL.md']:
             target_files['SOUL.md'] = normalized['soul']
@@ -1350,6 +1507,26 @@ def _build_plan(name, home, normalized, before_state=None):
             removed_skills.append(skill)
 
     routes = normalized.get('routes', {})
+    if 'primary' in routes:
+        primary_spec = routes['primary']
+        if 'reasoning_effort' in primary_spec or 'service_tier' in primary_spec:
+            raw_m = config_after.get('model')
+            if isinstance(raw_m, str):
+                config_after['model'] = {'default': raw_m}
+            elif not isinstance(raw_m, dict):
+                config_after['model'] = {}
+            if 'reasoning_effort' in primary_spec:
+                re_val = primary_spec['reasoning_effort']
+                if re_val:
+                    config_after['model']['reasoning_effort'] = re_val
+                else:
+                    config_after['model'].pop('reasoning_effort', None)
+            if 'service_tier' in primary_spec:
+                st_val = primary_spec['service_tier']
+                if st_val:
+                    config_after['model']['service_tier'] = st_val
+                else:
+                    config_after['model'].pop('service_tier', None)
     if 'fallbacks' in routes:
         config_after['fallback_providers'] = copy.deepcopy(routes['fallbacks'])
         config_after.pop('fallback_model', None)
@@ -1405,6 +1582,28 @@ def _build_plan(name, home, normalized, before_state=None):
         if not isinstance(agent_cfg, dict):
             raise b.BridgeError('Invalid agent config')
         agent_cfg['disabled_toolsets'] = list(tools['disabled_toolsets'])
+    connectors_spec = normalized.get('mcp_connectors', {})
+    if connectors_spec:
+        servers = config_after.get('mcp_servers')
+        if servers is None:
+            servers = {}
+            config_after['mcp_servers'] = servers
+        if not isinstance(servers, dict):
+            raise b.BridgeError('Invalid mcp_servers configuration')
+        for srv_name, spec in connectors_spec.items():
+            if 'platforms' in spec:
+                mcp_connectors._apply_platform_membership(config_after, srv_name, spec['platforms'])
+            entry = dict(enabled=spec['enabled'])
+            if spec['transport'] == 'http':
+                entry['url'] = spec['url']
+                entry['headers'] = dict(spec.get('header_refs', {}))
+                entry['env'] = dict(spec.get('env_refs', {}))
+            else:
+                entry['command'] = spec['command']
+                entry['args'] = list(spec.get('args', []))
+                entry['env'] = dict(spec.get('env_refs', {}))
+            entry['tools'] = {'include': list(spec['tools_include']), 'exclude': list(spec['tools_exclude'])}
+            servers[srv_name] = entry
     if config_after != config_before:
         target_files['config.yaml'] = _serialize_yaml(config_after, 'profile config')
 
@@ -1426,6 +1625,24 @@ def _build_plan(name, home, normalized, before_state=None):
     routes_after = _route_summary(config_after)
     tools_before = _tools_summary(config_before)
     tools_after = _tools_summary(config_after)
+    mcp_before = _mcp_connectors_summary(config_before)
+    mcp_after = _mcp_connectors_summary(config_after)
+    def _meta_title(m):
+        u = m.get('ui_meta') if isinstance(m, dict) else None
+        hb = u.get('hermes-bots') if isinstance(u, dict) else None
+        t = hb.get('title') if isinstance(hb, dict) else None
+        if isinstance(t, str) and t.strip(): return t.strip()
+        dn = m.get('display_name') if isinstance(m, dict) else None
+        return dn.strip() if isinstance(dn, str) and dn.strip() else None
+    def _meta_avatar(m):
+        u = m.get('ui_meta') if isinstance(m, dict) else None
+        hb = u.get('hermes-bots') if isinstance(u, dict) else None
+        if not isinstance(hb, dict): return None
+        pb = hb.get(name) if isinstance(hb.get(name), dict) else {}
+        av = pb.get('avatar') if isinstance(pb.get('avatar'), dict) else hb.get('avatar')
+        return dict(av) if isinstance(av, dict) and av else None
+    title_before, title_after = _meta_title(meta_before), _meta_title(meta_after)
+    avatar_before, avatar_after = _meta_avatar(meta_before), _meta_avatar(meta_after)
     changed_route_keys = [key for key in ('primary', 'fallbacks', 'auxiliary')
                           if routes_before[key] != routes_after[key]]
     changed_tool_fields = [key for key in ('enabled_toolsets', 'platform_toolsets', 'disabled_toolsets')
@@ -1437,6 +1654,8 @@ def _build_plan(name, home, normalized, before_state=None):
     schedule_diff['after_count'] = len(new_jobs)
 
     changes = {
+        'title': _text_change(title_before, title_after),
+        'avatar': {'changed': avatar_before != avatar_after, 'before': avatar_before, 'after': avatar_after},
         'description': _text_change(
             meta_before.get('description') if isinstance(meta_before.get('description'), str) else None,
             meta_after.get('description') if isinstance(meta_after.get('description'), str) else None),
@@ -1460,6 +1679,11 @@ def _build_plan(name, home, normalized, before_state=None):
             'changed_fields': changed_tool_fields,
             'before': tools_before,
             'after': tools_after,
+        },
+        'mcp_connectors': {
+            'changed': mcp_before != mcp_after,
+            'before': mcp_before,
+            'after': mcp_after,
         },
         'schedules': schedule_diff,
     }
@@ -1487,6 +1711,10 @@ def _build_plan(name, home, normalized, before_state=None):
         },
     }
     changed_components = []
+    if changes['title']['changed']:
+        changed_components.append('title')
+    if changes['avatar']['changed']:
+        changed_components.append('avatar')
     if changes['description']['changed']:
         changed_components.append('description')
     if changes['soul']['changed']:
@@ -1497,9 +1725,11 @@ def _build_plan(name, home, normalized, before_state=None):
         changed_components.append('routes')
     if changes['tools']['changed']:
         changed_components.append('tools')
+    if changes['mcp_connectors']['changed']:
+        changed_components.append('mcp_connectors')
     if changes['schedules']['changed']:
         changed_components.append('schedules')
-    reload_components = {'routes', 'tools', 'schedules'} & set(changed_components)
+    reload_components = {'routes', 'tools', 'mcp_connectors', 'schedules'} & set(changed_components)
     gateway_note = GATEWAY_RELOAD_NOTE if reload_components else NO_RELOAD_NOTE
     return {
         'before_state': before_state,

@@ -1000,6 +1000,185 @@ def _profile_fields(home):
     return title, description, soul, model
 
 
+ALLOWED_AVATAR_KEYS = frozenset({
+    "style", "silhouette", "color", "accent", "background", "seed", "icon", "emoji", "label",
+})
+AVATAR_STYLES = frozenset({"blob", "geometric", "initials", "icon"})
+HEX_COLOR_RE = re.compile(r"^#[0-9a-fA-F]{6}$")
+COLOR_NAME_RE = re.compile(r"^[a-zA-Z0-9_-]{1,24}$")
+REASONING_EFFORTS = frozenset({"none", "low", "medium", "high", "xhigh"})
+SERVICE_TIERS = frozenset({"auto", "default", "flex", "priority", "fast"})
+
+
+def _validate_avatar(avatar):
+    if avatar is None:
+        return None
+    if not isinstance(avatar, dict):
+        raise BridgeError("avatar must be an object")
+    if len(avatar) > len(ALLOWED_AVATAR_KEYS):
+        raise BridgeError("avatar contains too many fields")
+    extra = set(avatar) - ALLOWED_AVATAR_KEYS
+    if extra:
+        raise BridgeError("avatar contains unsupported fields; allowed: " + ", ".join(sorted(ALLOWED_AVATAR_KEYS)))
+    cleaned = {}
+    for key, val in avatar.items():
+        if val is None:
+            continue
+        if not isinstance(val, str):
+            raise BridgeError(f"avatar.{key} must be a string")
+        text = val.strip()
+        if not text:
+            continue
+        if len(text) > 64 or any(ord(c) < 32 or ord(c) == 127 for c in text):
+            raise BridgeError(f"avatar.{key} must be a single-line string of at most 64 characters")
+        try:
+            text.encode("utf-8")
+        except UnicodeEncodeError:
+            raise BridgeError(f"avatar.{key} must be valid UTF-8") from None
+        lowered = text.lower()
+        if any(tok in lowered for tok in ("<", ">", "http://", "https://", "javascript:", "data:", "..", "/", "\\")):
+            raise BridgeError(f"avatar.{key} contains disallowed characters")
+        if key == "style":
+            if lowered not in AVATAR_STYLES:
+                raise BridgeError("avatar.style must be one of: " + ", ".join(sorted(AVATAR_STYLES)))
+            cleaned[key] = lowered
+        elif key in ("color", "accent", "background"):
+            if not (HEX_COLOR_RE.fullmatch(text) or COLOR_NAME_RE.fullmatch(text)):
+                raise BridgeError(f"avatar.{key} must be a #RRGGBB hex color or simple color name")
+            cleaned[key] = text
+        else:
+            cleaned[key] = text
+    return cleaned
+
+
+def _validate_reasoning_effort(value):
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise BridgeError("reasoning_effort must be a string")
+    text = value.strip().lower()
+    if text == "":
+        return ""
+    if text not in REASONING_EFFORTS:
+        raise BridgeError("reasoning_effort must be one of: " + ", ".join(sorted(REASONING_EFFORTS)))
+    return text
+
+
+def _validate_service_tier(value):
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise BridgeError("service_tier must be a string")
+    text = value.strip().lower()
+    if text == "":
+        return ""
+    if text not in SERVICE_TIERS:
+        raise BridgeError("service_tier must be one of: " + ", ".join(sorted(SERVICE_TIERS)))
+    return text
+
+
+def _profile_display_meta(home, bot_name=None):
+    meta = _yaml_load(home / "profile.yaml")
+    avatar = None
+    ui_meta = meta.get("ui_meta") if isinstance(meta, dict) else None
+    if isinstance(ui_meta, dict):
+        bots = ui_meta.get("hermes-bots")
+        if isinstance(bots, dict):
+            candidates = []
+            if bot_name and isinstance(bots.get(bot_name), dict):
+                candidates.append(bots[bot_name].get("avatar"))
+            candidates.append(bots.get("avatar"))
+            for raw in candidates:
+                if isinstance(raw, dict) and raw:
+                    try:
+                        valid = _validate_avatar(raw)
+                        if valid:
+                            avatar = valid
+                            break
+                    except BridgeError:
+                        continue
+    config = _yaml_load(home / "config.yaml")
+    raw_model = config.get("model") if isinstance(config, dict) else None
+    reasoning_effort = None
+    service_tier = None
+    if isinstance(raw_model, dict):
+        re_val = raw_model.get("reasoning_effort")
+        if isinstance(re_val, str) and re_val.strip().lower() in REASONING_EFFORTS:
+            reasoning_effort = re_val.strip().lower()
+        st_val = raw_model.get("service_tier")
+        if isinstance(st_val, str) and st_val.strip().lower() in SERVICE_TIERS:
+            service_tier = st_val.strip().lower()
+    return avatar, reasoning_effort, service_tier
+
+
+def _yaml_dump(data):
+    out = _run_hermes(
+        "import json, sys\nsys.dont_write_bytecode = True\nimport hermes_yaml as yaml\n"
+        "p = json.load(sys.stdin)\nprint(json.dumps({'content': yaml.safe_dump(p['data'], sort_keys=False)}))",
+        {"data": data},
+    )
+    if not isinstance(out, dict) or not isinstance(out.get("content"), str):
+        raise BridgeError("Cannot serialize YAML")
+    return out["content"]
+
+
+def _apply_ui_meta_avatar(home, name, avatar):
+    meta_path = home / "profile.yaml"
+    meta = _yaml_load(meta_path)
+    if not isinstance(meta, dict):
+        meta = {}
+    ui_meta = meta.get("ui_meta")
+    if not isinstance(ui_meta, dict):
+        ui_meta = {}
+    bots = ui_meta.get("hermes-bots")
+    if not isinstance(bots, dict):
+        bots = {}
+    per_bot = bots.get(name)
+    if not isinstance(per_bot, dict):
+        per_bot = {}
+    if avatar:
+        bots["avatar"] = dict(avatar)
+        per_bot["avatar"] = dict(avatar)
+        bots[name] = per_bot
+    else:
+        bots.pop("avatar", None)
+        per_bot.pop("avatar", None)
+        if per_bot:
+            bots[name] = per_bot
+        else:
+            bots.pop(name, None)
+    ui_meta["hermes-bots"] = bots
+    meta["ui_meta"] = ui_meta
+    serialized = _yaml_dump(meta)
+    _atomic_write_text(meta_path, serialized, 0o600)
+
+
+def _apply_model_options(home, reasoning_effort=None, service_tier=None):
+    if reasoning_effort is None and service_tier is None:
+        return
+    cfg_path = home / "config.yaml"
+    raw = _trusted_read_text(cfg_path, allow_missing=True) or "{}"
+    cfg = wave1.parse_config(raw)
+    if not isinstance(cfg, dict):
+        cfg = {}
+    raw_model = cfg.get("model")
+    if isinstance(raw_model, str):
+        cfg["model"] = {"default": raw_model}
+    elif not isinstance(raw_model, dict):
+        cfg["model"] = {}
+    if reasoning_effort is not None:
+        if reasoning_effort == "":
+            cfg["model"].pop("reasoning_effort", None)
+        else:
+            cfg["model"]["reasoning_effort"] = reasoning_effort
+    if service_tier is not None:
+        if service_tier == "":
+            cfg["model"].pop("service_tier", None)
+        else:
+            cfg["model"]["service_tier"] = service_tier
+    _atomic_write_text(cfg_path, _yaml_dump(cfg), 0o600)
+
+
 def _new_profile_id(bot):
     if not isinstance(bot, str):
         raise BridgeError('Bot ID must be a string')
@@ -1137,8 +1316,59 @@ async def read_conversation(
         raise BridgeError("offset must be a non-negative integer")
     if order not in ("oldest", "latest"):
         raise BridgeError("order must be 'oldest' or 'latest'")
+    name, home = _profile_home(bot)
+    if _usable_key(_existing_key(home)):
+        inc_flag = "true" if include_compacted else "false"
+        query = "/api/sessions/" + quote(session_id, safe="") + f"/messages?include_compacted={inc_flag}&limit={limit}&offset={offset}&order={order}"
+        try:
+            data = await _api(name, "GET", query, existing_only=True)
+        except Exception:
+            data = None
+        if isinstance(data, dict) and not data.get("error"):
+            raw_list = data.get("messages") if isinstance(data.get("messages"), list) else (
+                data.get("data") if isinstance(data.get("data"), list) else None
+            )
+            if raw_list is not None:
+                seen_keys = set()
+                budget = MAX_TOTAL_MESSAGE_CHARS
+                messages = []
+                for item in raw_list:
+                    if not isinstance(item, dict):
+                        continue
+                    content_text = item.get("content") if isinstance(item.get("content"), str) else ""
+                    content_hash = hashlib.sha256(content_text.encode("utf-8", errors="replace")).hexdigest()
+                    dedup_key = (item.get("id"), item.get("role"), item.get("timestamp"), item.get("tool_name"), content_hash)
+                    content_key = (item.get("role"), item.get("timestamp"), item.get("tool_name"), content_hash)
+                    if dedup_key in seen_keys or content_key in seen_keys:
+                        continue
+                    seen_keys.add(dedup_key)
+                    seen_keys.add(content_key)
+                    projected, budget = _message_projection(dict(item, content=content_text), budget)
+                    projected["session_id"] = item.get("session_id") or session_id
+                    if len(content_text) > len(projected["content"]):
+                        projected["truncated"] = True
+                    messages.append(projected)
+                total = data.get("total") if isinstance(data.get("total"), int) else len(messages)
+                more = bool(data.get("has_more")) if "has_more" in data else (offset + len(messages) < total)
+                return {
+                    "bot": name,
+                    "session_id": session_id,
+                    "lineage": data.get("lineage") if isinstance(data.get("lineage"), list) else [session_id],
+                    "messages": messages,
+                    "count": len(messages),
+                    "total": total,
+                    "offset": offset,
+                    "limit": limit,
+                    "order": order,
+                    "include_compacted": include_compacted,
+                    "deduplicated": True,
+                    "source": "gateway",
+                    "has_more": more,
+                    "next_offset": offset + len(messages) if more else None,
+                    "truncated": any(m.get("truncated", False) for m in messages),
+                }
     if include_compacted:
-        return {"code": "unsupported", "error": "Compacted display history requires Hermes display deduplication"}
+        return {"code": "unsupported", "error": "Compacted display history requires Hermes gateway or display deduplication"}
     with _read_store(bot) as (name, db):
         lineage = _continuation(db, session_id)
         if lineage is None:
@@ -1149,8 +1379,22 @@ async def read_conversation(
         rows = db.execute("SELECT id,session_id,role,substr(content,1,?) AS content,length(content) AS content_length,tool_name,timestamp,finish_reason,display_kind FROM messages WHERE " + where + " ORDER BY id " + ("DESC" if order == "latest" else "ASC") + " LIMIT ? OFFSET ?", (MAX_MESSAGE_CHARS+1, *lineage, limit, offset)).fetchall()
         if order == "latest": rows = rows[::-1]
         budget = MAX_TOTAL_MESSAGE_CHARS; messages = []
+        seen_lineage_rows = set()
+        deduplicated = False
         for row in rows:
             item = dict(row); raw_length = item.pop("content_length")
+            if len(lineage) > 1:
+                c_text = item.get("content") or ""
+                row_sig = (
+                    item.get("role"),
+                    item.get("timestamp"),
+                    item.get("tool_name"),
+                    hashlib.sha256(c_text.encode("utf-8", errors="replace")).hexdigest(),
+                )
+                if row_sig in seen_lineage_rows:
+                    deduplicated = True
+                    continue
+                seen_lineage_rows.add(row_sig)
             projected, budget = _message_projection(item, budget)
             projected["session_id"] = item["session_id"]
             if raw_length is not None and raw_length > len(projected["content"]): projected["truncated"] = True
@@ -1158,9 +1402,10 @@ async def read_conversation(
         more = offset + len(rows) < total
         return {"bot": name, "session_id": session_id, "lineage": lineage, "messages": messages,
                 "count": len(messages), "total": total, "offset": offset, "limit": limit, "order": order,
+                "include_compacted": False, "deduplicated": deduplicated, "source": "sqlite",
                 "has_more": more, "next_offset": offset + len(rows) if more else None,
                 "truncated": any(m.get("truncated", False) for m in messages),
-                "note": "Raw active stored rows in insertion order; compression copies may repeat and Hermes display deduplication is not applied."}
+                "note": "Read-only active stored rows; duplicate compression-lineage copies deduplicated."}
 
 
 CREATE_PROFILE_CODE = r'''
@@ -1525,6 +1770,7 @@ def get_bot_profile(bot: str) -> dict:
     """
     name, home = _profile_home(bot)
     title, description, soul, model = _profile_fields(home)
+    avatar, reasoning_effort, service_tier = _profile_display_meta(home, name)
     return {
         "bot": name,
         "id": name,
@@ -1532,6 +1778,9 @@ def get_bot_profile(bot: str) -> dict:
         "description": description,
         "soul": soul,
         "model": model,
+        "avatar": avatar,
+        "reasoning_effort": reasoning_effort,
+        "service_tier": service_tier,
         "revision": _profile_revision(home),
         "provider": wave1.route(home)['provider'],
     }
@@ -1547,11 +1796,15 @@ def create_bot(
     model: Optional[str] = None,
     dry_run: bool = False,
     request_id: str = "",
+    provider: Optional[str] = None,
+    reasoning_effort: Optional[str] = None,
+    service_tier: Optional[str] = None,
+    avatar: Optional[dict] = None,
 ) -> dict:
     """Create a new isolated Hermes bot profile without cloning sessions or credentials.
 
-    The profile ID is immutable. Metadata, SOUL.md, and model are applied after native
-    profile initialization. No gateway is activated and no conversation is started.
+    The profile ID is immutable. Metadata, SOUL.md, avatar, and model routing are applied
+    after native profile initialization. No gateway is activated and no conversation is started.
     """
     if type(dry_run) is not bool:
         raise BridgeError('dry_run must be a boolean')
@@ -1559,12 +1812,22 @@ def create_bot(
         raise BridgeError('request_id must be 1-255 visible ASCII characters')
     name = _new_profile_id(bot_id)
     _validate_profile_fields(title, description, soul, model, title_required=True)
+    if provider is not None:
+        if not isinstance(provider, str) or len(provider.strip()) > MAX_MODEL_CHARS or "\n" in provider:
+            raise BridgeError("provider must be a single-line identifier")
+        provider = provider.strip() or None
+    validated_reasoning = _validate_reasoning_effort(reasoning_effort)
+    validated_tier = _validate_service_tier(service_tier)
+    validated_avatar = _validate_avatar(avatar)
     creation_cfg = wave1.authorize_bot_creation(name)
-    if model is not None and not wave1.model_allowed(name, '', model):
-        raise BridgeError("Policy denies this model; create without a model then use set_bot_model")
+    if (provider is not None or model is not None) and not wave1.model_allowed(name, provider or '', model or ''):
+        raise BridgeError("Policy denies this provider/model")
     digest = None
     if request_id and not dry_run:
-        digest = hashlib.sha256(json.dumps(['create_bot', name, title, description, soul, model]).encode()).hexdigest()
+        digest_items = ['create_bot', name, title, description, soul, model]
+        if any(v is not None for v in (provider, validated_reasoning, validated_tier, validated_avatar)):
+            digest_items.extend([provider, validated_reasoning, validated_tier, validated_avatar])
+        digest = hashlib.sha256(json.dumps(digest_items, sort_keys=True).encode()).hexdigest()
         with wave2.database('operations') as db:
             existing = db.execute('SELECT payload_hash, status, result FROM operations WHERE bot=? AND request_id=?', (name, request_id)).fetchone()
         if existing is not None:
@@ -1593,6 +1856,10 @@ def create_bot(
             "description": description.strip() if isinstance(description, str) else description,
             "soul": soul,
             "model": model.strip() or None if isinstance(model, str) else model,
+            "provider": provider,
+            "reasoning_effort": validated_reasoning or None,
+            "service_tier": validated_tier or None,
+            "avatar": validated_avatar,
             "will_auto_register": bool((creation_cfg or {}).get("auto_register")),
         }
     if isinstance(title, str):
@@ -1677,7 +1944,30 @@ def create_bot(
             }
         raise BridgeError(message)
     final_home = home
+    post_errors = list(result.get("errors") or [])
+    if provider is not None and model:
+        try:
+            prepared = wave1.prepare_model(final_home, provider, model, '')
+            effective = wave1.config_route(wave1.parse_config(prepared))
+            if not wave1.model_allowed(name, effective['provider'], effective['model']):
+                raise BridgeError('Policy denies the validated provider/model')
+            _atomic_write_text(final_home / 'config.yaml', prepared, 0o600)
+        except Exception as exc:
+            post_errors.append(f"provider/model: {exc}")
+    if validated_reasoning is not None or validated_tier is not None:
+        try:
+            _apply_model_options(final_home, validated_reasoning, validated_tier)
+        except Exception as exc:
+            post_errors.append(f"model_options: {exc}")
+    if validated_avatar is not None:
+        try:
+            _apply_ui_meta_avatar(final_home, name, validated_avatar)
+        except Exception as exc:
+            post_errors.append(f"avatar: {exc}")
+    if post_errors:
+        result["errors"] = post_errors
     title, description, soul, model = _profile_fields(final_home)
+    final_avatar, final_reasoning, final_tier = _profile_display_meta(final_home, name)
     response = {
         "bot": name,
         "id": name,
@@ -1686,6 +1976,10 @@ def create_bot(
         "description": description,
         "soul": soul,
         "model": model,
+        "provider": wave1.route(final_home)['provider'],
+        "avatar": final_avatar,
+        "reasoning_effort": final_reasoning,
+        "service_tier": final_tier,
     }
     if result.get("errors"):
         response["errors"] = result["errors"]
@@ -1710,6 +2004,9 @@ def update_bot(
     model: Optional[str] = None,
     expected_revision: str = "",
     provider: Optional[str] = None,
+    avatar: Optional[dict] = None,
+    reasoning_effort: Optional[str] = None,
+    service_tier: Optional[str] = None,
 ) -> dict:
     """Patch an existing Hermes bot profile without changing its ID or unrelated settings.
 
@@ -1717,6 +2014,9 @@ def update_bot(
     supported. Partial write failures are reported in ``errors``.
     """
     _validate_profile_fields(title, description, soul, model)
+    validated_avatar = _validate_avatar(avatar)
+    validated_reasoning = _validate_reasoning_effort(reasoning_effort)
+    validated_tier = _validate_service_tier(service_tier)
     name, home = _profile_home(bot)
     if isinstance(title, str):
         title = title.strip() if title.strip() else ""
@@ -1756,6 +2056,15 @@ def update_bot(
             result['model'] = effective['model']
             result['provider'] = effective['provider']
             result.setdefault('applied', []).extend(['provider', 'model'])
+        if validated_avatar is not None and isinstance(result, dict) and result.get('ok'):
+            _apply_ui_meta_avatar(home, name, validated_avatar)
+            result.setdefault('applied', []).append('avatar')
+        if (validated_reasoning is not None or validated_tier is not None) and isinstance(result, dict) and result.get('ok'):
+            _apply_model_options(home, validated_reasoning, validated_tier)
+            if validated_reasoning is not None:
+                result.setdefault('applied', []).append('reasoning_effort')
+            if validated_tier is not None:
+                result.setdefault('applied', []).append('service_tier')
         current_revision = _profile_revision(home)
         _record_audit(name, 'update_bot', 'admin', current_revision, previous, current_revision,
                       outcome='partial_failure' if not isinstance(result, dict) or result.get('errors') or not result.get('ok') else 'success')
@@ -1773,6 +2082,9 @@ def update_bot(
         "description": result.get("description"),
         "soul": result.get("soul"),
         "model": result.get("model"),
+        "avatar": _profile_display_meta(home, name)[0],
+        "reasoning_effort": _profile_display_meta(home, name)[1],
+        "service_tier": _profile_display_meta(home, name)[2],
     }
     if result.get("errors"):
         response["errors"] = result["errors"]
@@ -1790,7 +2102,8 @@ for _tool_name, _tier in (
 
 for _tool_name, _tier in (
     ('ask_bot', 'operate'), ('get_bot_run', 'read'), ('stop_bot_run', 'operate'), ('steer_bot_run', 'operate'),
-    ('approve_bot_run', 'operate'), ('evaluate_alerts', 'read'), ('list_incidents', 'read'),
+    ('approve_bot_run', 'operate'), ('resolve_unknown_bot_run', 'operate'), ('clarify_bot_run', 'operate'),
+    ('evaluate_alerts', 'read'), ('list_incidents', 'read'),
 ):
     globals()[_tool_name] = mcp.tool()(_govern(_tier)(getattr(wave2, _tool_name)))
 
@@ -1805,6 +2118,7 @@ for _tool_name, _tier in (
 globals()['create_bot_from_template'] = mcp.tool()(_govern('admin', scoped=True)(getattr(wave3, 'create_bot_from_template')))
 
 for _tool_name, _tier in (
+    ('create_conversation', 'operate'),
     ('send_to_conversation', 'operate'), ('set_session_model', 'operate'),
     ('plan_hermes_upgrade', 'admin'), ('verify_hermes_upgrade', 'read'),
     ('get_alert_delivery_readiness', 'read'),
