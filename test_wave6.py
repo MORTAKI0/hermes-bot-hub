@@ -309,7 +309,7 @@ class SkillsCapabilitiesP02Tests(unittest.TestCase):
             mock.patch.object(bridge, '_yaml_load', side_effect=lambda p: _yaml.safe_load(p.read_text(encoding='utf-8')) or {} if p.exists() else {}),
             mock.patch.object(wave6.w, 'parse_config', side_effect=lambda raw: _yaml.safe_load(raw) or {}),
             mock.patch.object(wave3, 'dump_yaml', side_effect=lambda data: _yaml.safe_dump(data, sort_keys=False)),
-            mock.patch.object(wave6, '_gateway_get_json', return_value=None),
+            mock.patch.object(wave6, '_gateway_get_json_with_reason', return_value=(None, 'http_401')),
         ]
         for p in self.patches:
             p.start()
@@ -358,7 +358,7 @@ class SkillsCapabilitiesP02Tests(unittest.TestCase):
             wave6.copy_bot_skill('alpha', 'beta', 'radar-pack', overwrite=True, include_resources=True, dry_run=True)
 
     def test_gateway_discovery_and_model_routing_metadata(self):
-        with mock.patch.object(wave6, '_gateway_get_json', side_effect=lambda _n, _h, path: {'toolsets': ['web', 'browser']} if 'toolsets' in path else {'skills': [{'name': 'native-a'}]}):
+        with mock.patch.object(wave6, '_gateway_get_json_with_reason', side_effect=lambda _n, _h, path: ({'toolsets': ['web', 'browser']} if 'toolsets' in path else {'skills': [{'name': 'native-a'}]}, '')):
             ts = wave6.list_bot_toolsets('alpha')
             sk = wave6.list_bot_skills('alpha')
         self.assertEqual(ts['discovery_source'], 'local+gateway')
