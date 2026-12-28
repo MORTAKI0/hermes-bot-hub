@@ -9,6 +9,7 @@ import stat
 from urllib.parse import urlsplit
 
 import httpx
+import yaml as _pyyaml
 
 import wave1 as w
 import wave3
@@ -65,7 +66,11 @@ def _disabled_skills_from_config(config):
 
 def _safe_disabled_skills(home):
     try:
-        return _disabled_skills_from_config(load_config(home))
+        raw = read_text(home, 'config.yaml')
+        if not raw:
+            return []
+        parsed = _pyyaml.safe_load(raw)
+        return _disabled_skills_from_config(parsed if isinstance(parsed, dict) else {})
     except Exception:
         return []
 
